@@ -1596,6 +1596,102 @@ async function verifyResetScoreLifecycles(browser) {
   }
 }
 
+async function verifyAccountDeletionExit(browser) {
+  for (const outcome of ["success", "failure"]) {
+    const email = `delete-exit-${outcome}-${crypto.randomUUID()}@example.com`;
+    const registered = await api("/auth/register", null, {
+      name: "Disposable Deletion Player", email, password, accepted_terms: true,
+    });
+    const context = await browser.newContext({ viewport: { width: 390, height: 844 } });
+    const pending = [], routeErrors = [];
+    let accountDeleted = false;
+    const failureMessage = "Disposable deletion unavailable";
+    await context.route("**/*", async route => {
+      const request = route.request(), url = new URL(request.url());
+      if (url.origin !== new URL(base).origin) return route.abort();
+      if (url.pathname !== "/api/auth/account" || request.method() !== "DELETE") return route.continue();
+      try {
+        assert.deepEqual(request.postDataJSON(), { password });
+        const item = { route, response: null, released: false };
+        if (outcome === "success") {
+          item.response = await route.fetch();
+          assert.equal(item.response.status(), 200, "Real disposable account deletion succeeds");
+          accountDeleted = true;
+        }
+        pending.push(item);
+      } catch (error) { routeErrors.push(error.message); await route.abort(); }
+    });
+    const page = await context.newPage();
+    page.on("pageerror", error => errors.push(error.message));
+    try {
+      await page.goto(`${base}/login`);
+      await signIn(page, email);
+      await page.waitForURL(`${base}/profile`);
+      await page.getByTestId("profile-email").filter({ hasText: email }).waitFor();
+      await page.goto(`${base}/account`);
+      const button = page.getByTestId("delete-account-button");
+      await button.waitFor();
+      await page.getByTestId("delete-account-password-input").fill(password);
+      await page.getByTestId("delete-account-confirm-input").fill("DELETE");
+      const token = await page.evaluate(() => localStorage.getItem("rmc_token"));
+      assert(token, "Deletion starts in a real authenticated browser session");
+      page.once("dialog", dialog => dialog.accept());
+      await button.click();
+      for (let i = 0; i < 150 && !pending.length && !routeErrors.length; i++) await page.waitForTimeout(20);
+      assert.deepEqual(routeErrors, []);
+      assert.equal(pending.length, 1, "One deletion request is held before navigation");
+      assert(await button.isDisabled(), "Pending deletion cannot be submitted again");
+      assert.equal(await button.textContent(), "Deleting…");
+      await page.evaluate(() => { window.rmcDeletionDocument = "same-document"; });
+      await page.getByTestId("mobile-nav-library").click();
+      await page.waitForURL(`${base}/library`);
+      await page.getByTestId("game-card-chess").waitFor();
+      assert.equal(await page.getByTestId("delete-account-section").count(), 0);
+      assert.equal(await page.evaluate(() => window.rmcDeletionDocument), "same-document",
+        "Exit must unmount through SPA navigation, not reload away the pending callback");
+      assert.equal(await page.evaluate(() => localStorage.getItem("rmc_token")), token,
+        "Response remains pending until after Account Settings unmounts");
+      const delivered = page.waitForResponse(r => r.url() === `${base}/api/auth/account`
+        && r.request().method() === "DELETE");
+      pending[0].released = true;
+      await pending[0].route.fulfill(outcome === "success" ? { response: pending[0].response } : {
+        status: 503, contentType: "application/json", body: JSON.stringify({ detail: failureMessage }),
+      });
+      await (await delivered).finished();
+      if (outcome === "success") {
+        await page.waitForFunction(() => localStorage.getItem("rmc_token") === null);
+      }
+      await page.waitForTimeout(200); // Let React process the completed request and any stale UI writes.
+      assert.equal(new URL(page.url()).pathname, "/library", "Late deletion cannot redirect the new screen");
+      assert.equal(await page.evaluate(() => window.rmcDeletionDocument), "same-document");
+      assert(await page.getByTestId("game-card-chess").isVisible());
+      assert.equal(await page.getByText("Your account has been permanently deleted.", { exact: true }).count(), 0,
+        "Unmounted Account Settings cannot show a stale success toast");
+      assert.equal(await page.getByText(failureMessage, { exact: true }).count(), 0,
+        "Unmounted Account Settings cannot show a stale failure toast");
+      assert.equal(await page.evaluate(() => localStorage.getItem("rmc_token")), outcome === "success" ? null : token,
+        "Real success clears the session; isolated failure preserves it");
+      const account = await fetch(`${base}/api/auth/me`, {
+        headers: { Authorization: `Bearer ${registered.token}` },
+      });
+      assert.equal(account.status, outcome === "success" ? 401 : 200,
+        "Backend account state matches the deletion outcome");
+      assert.equal(pending.length, 1, "Navigation and response delivery cannot repeat deletion");
+      assert.deepEqual(routeErrors, []);
+      console.log(`PASS: compiled AccountSettings delayed ${outcome} after SPA exit, one request, no stale toast/redirect, correct session and backend account state`);
+    } finally {
+      for (const item of pending.filter(item => !item.released)) await item.route.abort().catch(() => {});
+      await context.close();
+      if (!accountDeleted) {
+        const deleted = await fetch(`${base}/api/auth/account`, { method: "DELETE",
+          headers: { "Content-Type": "application/json", Authorization: `Bearer ${registered.token}` },
+          body: JSON.stringify({ password }) });
+        assert.equal(deleted.status, 200, "Disposable deletion-exit account cleanup");
+      }
+    }
+  }
+}
+
 async function verifyProfileRefreshOrdering(browser) {
   const email = `refresh-order-${crypto.randomUUID()}@example.com`;
   const registered = await api("/auth/register", null, {
@@ -1827,6 +1923,7 @@ async function clickMove(page, action) {
     await verifyChessGuestCompletion(browser);
     await verifyChessDrawCompletion(browser);
     await verifyProfileRefreshOrdering(browser);
+    await verifyAccountDeletionExit(browser);
     await verifyAnonymousOnboarding(browser);
     const users = [];
     const stamp = Date.now();
