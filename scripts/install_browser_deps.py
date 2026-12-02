@@ -1,4 +1,4 @@
-"""Install Chromium OS dependencies using a temporary APT source snapshot.
+"""Install Chromium and video OS dependencies using a temporary APT source snapshot.
 
 The hosted runner's unrelated Microsoft Ubuntu feed can return HTTP 403.
 Exclude only that feed; retain all other sources and signature verification.
@@ -65,7 +65,10 @@ def main():
         config.write_text(f'Dir::Etc::sourcelist "{main_list}";\nDir::Etc::sourceparts "{parts}";\n')
         env = dict(os.environ, APT_CONFIG=str(config))
         subprocess.run([sys.argv[1], sys.argv[2], 'install-deps', 'chromium'], env=env, check=True)
-    print('PASS: browser OS dependencies installed; original APT sources untouched')
+        # The runner image does not guarantee FFmpeg/ffprobe. Reuse the same
+        # authenticated sources and indexes refreshed by Playwright install-deps.
+        subprocess.run(['apt-get', 'install', '-y', '--no-install-recommends', 'ffmpeg'], env=env, check=True)
+    print('PASS: browser/video OS dependencies installed; original APT sources untouched')
 
 
 if __name__ == '__main__':

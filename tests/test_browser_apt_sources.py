@@ -42,6 +42,34 @@ class SourceIsolation(unittest.TestCase):
             self.assertEqual((parts / 'microsoft.list').read_text(),original)
             self.assertTrue(snapshots)
             self.assertTrue(all(not p.exists() for p in snapshots))
+    def test_video_install_uses_same_snapshot_and_failure_propagates(self):
+        import os, sys, tempfile, subprocess
+        from unittest.mock import patch
+        for fail_video in (False, True):
+            with self.subTest(fail_video=fail_video), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp); parts = root / 'sources.list.d'; parts.mkdir()
+                original = 'deb http://archive.ubuntu.com/ubuntu noble main\\n'
+                (root / 'sources.list').write_text(original)
+                commands, configs = [], []
+                def remap(value):
+                    return root / str(value).removeprefix('/etc/apt/') if str(value).startswith('/etc/apt/') else Path(value)
+                def run(command, env, check):
+                    self.assertTrue(check)
+                    commands.append(command); configs.append(Path(env['APT_CONFIG']))
+                    self.assertTrue(configs[-1].exists())
+                    self.assertEqual((configs[-1].parent / 'sources.list').read_text(), original)
+                    if len(commands) == 2 and fail_video:
+                        raise subprocess.CalledProcessError(100, command)
+                with patch.object(deps,'Path',side_effect=remap), patch.object(os,'geteuid',return_value=0), patch.object(sys,'argv',['installer','/node','/cli']), patch.dict(os.environ,{},clear=True), patch.object(deps.subprocess,'run',side_effect=run):
+                    if fail_video:
+                        with self.assertRaises(subprocess.CalledProcessError): deps.main()
+                    else:
+                        deps.main()
+                self.assertEqual(commands, [['/node','/cli','install-deps','chromium'], ['apt-get','install','-y','--no-install-recommends','ffmpeg']])
+                self.assertEqual(configs[0], configs[1])
+                self.assertFalse(configs[0].parent.exists())
+                self.assertEqual((root / 'sources.list').read_text(), original)
+
     def test_no_signature_bypass(self):
         source = Path(deps.__file__).read_text()
         self.assertNotIn('AllowUnauthenticated',source)
