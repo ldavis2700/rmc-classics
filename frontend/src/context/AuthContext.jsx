@@ -123,6 +123,8 @@ export function AuthProvider({ children }) {
       setUser(null);
       return { ok: true };
     } catch (e) {
+      // A lost response or timeout cannot tell us whether deletion committed.
+      if (!e.response) return { ok: false, error: "Unable to confirm account deletion. Reload to check your account before trying again." };
       return { ok: false, error: formatApiErrorDetail(e.response?.data?.detail) || e.message };
     }
   };

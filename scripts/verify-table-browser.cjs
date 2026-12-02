@@ -1639,7 +1639,7 @@ async function verifyAccountDeletionLostResponse(browser) {
     assert(token);
     page.once("dialog", dialog => dialog.accept());
     await button.click();
-    await page.getByText("Network Error", { exact: true }).waitFor();
+    await page.getByText("Unable to confirm account deletion. Reload to check your account before trying again.", { exact: true }).waitFor();
     await page.waitForFunction(() => !document.querySelector('[data-testid="delete-account-button"]').disabled);
     assert.equal(new URL(page.url()).pathname, "/account");
     assert.equal(await page.getByText("Your account has been permanently deleted.", { exact: true }).count(), 0,

@@ -7,7 +7,7 @@ const source = fs.readFileSync(path.join(__dirname, '../frontend/src/context/Aut
 const start = source.indexOf('  const login = async');
 const end = source.indexOf('\n  return (', start);
 assert(start >= 0 && end > start);
-function deferred() { let resolve; const promise = new Promise(r => { resolve = r; }); return { promise, resolve }; }
+function deferred() { let resolve, reject; const promise = new Promise((r, j) => { resolve = r; reject = j; }); return { promise, resolve, reject }; }
 function harness(provider) {
   const requests = [], configured = [], deletions = [];
   const state = { token: null, user: null };
@@ -77,3 +77,37 @@ for (const action of ['login', 'register']) {
     assert.deepEqual(h.configured, ['original', 'suspend']);
   });
 }
+
+for (const [label, error] of [
+  ['lost response', new Error('Network Error')],
+  ['timeout', Object.assign(new Error('timeout'), { code: 'ECONNABORTED' })],
+]) {
+  test(`deletion ${label} reports uncertainty without clearing or retrying the session`, async () => {
+    const h = harness(); h.state.token = 'original-token'; h.state.user = { id: 'original' };
+    const pending = h.actions.deleteAccount('fixture');
+    h.deletions[0].reject(error);
+    const result = await pending;
+    assert.equal(result.ok, false);
+    assert.equal(result.error, 'Unable to confirm account deletion. Reload to check your account before trying again.');
+    assert.equal(h.state.token, 'original-token'); assert.equal(h.state.user.id, 'original');
+    assert.equal(h.deletions.length, 1); assert.deepEqual(h.configured, []);
+  });
+}
+test('deletion with a server response preserves its formatted error', async () => {
+  const h = harness(); h.state.token = 'original-token'; h.state.user = { id: 'original' };
+  const pending = h.actions.deleteAccount('fixture');
+  h.deletions[0].reject({ response: { status: 503, data: { detail: 'Unavailable' } } });
+  const result = await pending;
+  assert.equal(result.ok, false); assert.equal(result.error, 'Failed');
+  assert.equal(h.state.token, 'original-token'); assert.equal(h.deletions.length, 1);
+});
+test('uncertain old deletion cannot clear a newly signed-in account', async () => {
+  const h = harness(); h.state.token = 'original-token'; h.state.user = { id: 'original' };
+  const pending = h.actions.deleteAccount('fixture');
+  const login = h.actions.login('new@example.invalid', 'fixture');
+  h.requests[0].resolve(response('new')); assert.equal((await login).ok, true);
+  h.deletions[0].reject(new Error('Network Error'));
+  assert.equal((await pending).ok, false);
+  assert.equal(h.state.token, 'new-token'); assert.equal(h.state.user.id, 'new');
+  assert.deepEqual(h.configured, ['new']); assert.equal(h.deletions.length, 1);
+});
