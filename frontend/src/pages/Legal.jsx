@@ -29,7 +29,7 @@ function Shell({ eyebrow, title, children, lastUpdated = LAST_UPDATED }) {
 
 export function Privacy() {
   return (
-    <Shell eyebrow="PRIVACY POLICY" title="Your data, in plain English" lastUpdated="November 20, 2026">
+    <Shell eyebrow="PRIVACY POLICY" title="Your data, in plain English" lastUpdated="December 2, 2026">
       <p>
         RMC CLASSICS ("we", "us") builds a nostalgic collection of classic games at{" "}
         <a href="https://rmcclassics.com">rmcclassics.com</a>. This policy explains what we collect,
@@ -109,8 +109,8 @@ export function Privacy() {
 
       <h2>Children</h2>
       <p>
-        RMC CLASSICS is rated for ages 4+ and does not knowingly collect data from children under
-        13. If you are a parent or guardian and believe your child registered without consent,
+        Our Terms require users to be at least 13 to create an account. We do not knowingly
+        collect data from children under 13. If you are a parent or guardian and believe your child registered without consent,
         contact us and we will delete the account immediately.
       </p>
 
@@ -206,9 +206,9 @@ export function Terms() {
 
 export function Support() {
   return (
-    <Shell eyebrow="SUPPORT" title="Need a hand? We got you.">
+    <Shell eyebrow="SUPPORT" title="Need a hand? We got you." lastUpdated="December 2, 2026">
       <p>
-        Real humans, real replies. Most issues are answered within 24 hours.
+        Contact us for help with your account or to report a problem.
       </p>
 
       <h2>Contact us</h2>
@@ -217,7 +217,7 @@ export function Support() {
           <b>Email:</b> <a href={`mailto:${CONTACT_EMAIL}`}>{CONTACT_EMAIL}</a>
         </li>
         <li>
-          <b>Response time:</b> within 24 hours, Monday–Friday
+          <b>When contacting us:</b> describe the problem and include your device type. Do not send passwords or payment details.
         </li>
       </ul>
 
@@ -225,8 +225,8 @@ export function Support() {
 
       <h2>How do I reset my password?</h2>
       <p>
-        Email us from the address you registered with and we'll send a reset link within a few
-        minutes.
+        Contact us from the email address you registered with for help accessing your account.
+        Do not include your password in the message.
       </p>
 
       <h2>My score didn't save</h2>
