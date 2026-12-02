@@ -35,6 +35,59 @@ async function api(endpoint, token, body) {
   assert(response.ok, `${endpoint}: ${response.status} ${JSON.stringify(data)}`);
   return data;
 }
+async function verifyLoginAccountHelp(browser) {
+  for (const filled of [false, true]) {
+    const context = await browser.newContext({ viewport: { width: 390, height: 844 } });
+    const requests = [];
+    const sentinels = ["help-navigation-only@example.invalid", "NeverSendHelpPassword-2026!"];
+    try {
+      // This test must never contact external analytics or mail providers.
+      await context.route("**/*", (route) => {
+        if (new URL(route.request().url()).origin !== new URL(base).origin) return route.abort();
+        return route.continue();
+      });
+      const page = await context.newPage();
+      page.on("pageerror", (error) => errors.push(error.message));
+      page.on("request", (request) => requests.push({
+        url: request.url(), method: request.method(), body: request.postData() || "",
+      }));
+      await page.goto(`${base}/login`);
+      await page.getByTestId("login-email").waitFor();
+      if (filled) {
+        await page.getByTestId("login-email").fill(sentinels[0]);
+        await page.getByTestId("login-password").fill(sentinels[1]);
+      }
+      assert.equal(await page.getByTestId("login-terms-checkbox").isChecked(), false);
+      assert.equal(await page.getByTestId("login-submit").isDisabled(), true);
+      const help = page.getByTestId("login-account-help");
+      assert.equal(await help.getAttribute("href"), "/support");
+      assert.equal(await help.evaluate((element) => element.closest("form") === null), true);
+      if (filled) {
+        await help.focus();
+        await help.press("Enter");
+      } else {
+        await help.click();
+      }
+      await page.waitForURL(`${base}/support`);
+      await page.getByTestId("legal-title").filter({ hasText: "Need a hand?" }).waitFor();
+      await page.waitForLoadState("networkidle");
+      assert.equal(await page.locator('a[href="mailto:hello@rmcclassics.com"]').first().isVisible(), true);
+      const state = await page.evaluate(() => JSON.stringify(history.state));
+      for (const sentinel of sentinels) {
+        assert(!page.url().includes(sentinel) && !state.includes(sentinel));
+        assert(!requests.some((r) => (r.url + r.body).includes(sentinel)),
+          "Account help must not transmit entered credentials");
+      }
+      assert(!requests.some((r) => new URL(r.url).pathname.startsWith("/api/auth/")
+        && !["GET", "HEAD", "OPTIONS"].includes(r.method)),
+        "Account help must not submit an authentication request");
+    } finally {
+      await context.close();
+    }
+  }
+  console.log("PASS: login account help with empty/filled credentials and unchecked Terms; mouse/keyboard navigation; no credential transmission or auth submission");
+}
+
 async function signIn(page, email) {
   await page.getByTestId("login-email").fill(email);
   await page.getByTestId("login-password").fill(password);
@@ -2083,6 +2136,7 @@ async function clickMove(page, action) {
     if (process.env.RMC_VERIFY_CONFIGURED_ANALYTICS === "1") {
       await require("./verify-configured-analytics.cjs").verifyConfiguredAnalytics(browser, base);
     }
+    await verifyLoginAccountHelp(browser);
     await verifyGameHeaderControls(browser);
     await verifyMemoryScoreResponses(browser);
     await verifyResetScoreLifecycles(browser);
