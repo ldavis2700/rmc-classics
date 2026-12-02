@@ -93,6 +93,43 @@ If configuration validation fails, open the RMC Classics app's Codemagic environ
 8. Assess resubmission readiness from those receipts. Submission to Apple remains
    a separate authorized action; preparing this checklist does not submit the app.
 
+## Account-deletion device acceptance — December 1, 2026
+
+The CI baseline [b504d57](https://github.com/ldavis2700/rmc-classics/commit/b504d57dbd1d8b1c1e77f49b2f0733fb1e08a4cb)
+passed compiled-browser deletion consent, failure/retry, navigation-exit and
+lost-response recovery in [run46809597412](https://github.com/ldavis2700/rmc-classics/actions/runs/46809597412).
+The retained iOS archive is unsigned. These results do not complete the device
+checks below or establish deletion against the production database.
+
+Use a newly created disposable test account on the exact authorized signed
+candidate and verified compatible backend. Never delete the standing Apple
+reviewer account, an owner account, or an existing customer's account. Record the
+IPA checksum, version/build, processed TestFlight build ID, device/OS, frontend
+and backend deployment IDs, timestamp, and redacted evidence in PR59/HAE-12.
+Do not put passwords, tokens or account email addresses in public receipts.
+
+| Scenario | Acceptance and evidence |
+| --- | --- |
+| Consent and cancellation | Empty/incorrect DELETE confirmation or missing current password prevents submission. Dismissing the final prompt sends no deletion request and leaves the account usable. |
+| Confirmed success | Current password, DELETE and final confirmation lead to one successful deletion, a success message and sign-out. Relaunch must not restore the deleted account. Verify authorized backend deletion evidence and the documented retention rules; lack of a visible profile alone is insufficient. |
+| Navigate away while pending | If the user leaves Account Settings, a late response must not redirect the new screen or display a stale deletion toast. Confirmed success still invalidates that account's session. |
+| Lost response or timeout | The app says "Unable to confirm account deletion. Reload to check your account before trying again." It must not claim success or automatically repeat deletion. Reopen/reload to check current account state before any new explicitly confirmed attempt. |
+| Recovery and isolation | Revoked credentials clear when the backend rejects the refreshed session; later relaunch does not restore them. A different signed-in account and unrelated account/game/purchase records remain unaffected. |
+
+Do not induce outages, delay provider traffic or inject failures into production.
+Exercise controlled response loss, server errors and delayed navigation only on
+an authorized isolated backend with disposable data. Record that environment
+separately; isolated fault-injection results do not substitute for ordinary
+signed-device acceptance against the verified deployed release.
+
+An HTTP401 establishes invalid credentials, not by itself proof of permanent
+deletion: expired credentials can also return401. The CI lost-response scenario
+independently observes the real deletion's successful backend response before
+dropping the browser acknowledgement. For device evidence, reconcile the
+authorized backend result and retained-data policy before recording deletion as
+complete. If the operation's outcome is unresolved, retain that status and do not
+blindly retry or interpret an error as proof that nothing was deleted.
+
 ## Native integration evidence — November 18, 2026
 
 PR #57 head `70e48dc78e687c27373ec62d205a9094a5472201` is an ancestor of PR #58

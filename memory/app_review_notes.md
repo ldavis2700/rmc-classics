@@ -1,6 +1,6 @@
 # App Store Review Notes — RMC Classics candidate
 
-Updated November 11, 2026. Preparation only: **not ready to paste or submit** until
+Updated December 1, 2026. Preparation only: **not ready to paste or submit** until
 all evidence gates below pass for the selected signed build and deployed backend.
 This replaces the legacy 14-game draft and its unverified seeded-account claims.
 Never put reviewer passwords in this repository; enter fresh, verified credentials
@@ -18,7 +18,10 @@ only in the private App Store Connect App Review Information fields.
 - Spades has no native Game Center leaderboard ID. Do not promise that every game
   submits a native score. Provisioning and device verification remain separate.
 - Account Settings requires the current password, typing DELETE and a final
-  confirmation before permanent deletion. Use disposable test accounts for this.
+  confirmation before permanent deletion. Use disposable test accounts for this;
+  preserve the standing Apple reviewer account. If the response is lost or times
+  out, the app reports that deletion cannot be confirmed and advises reloading
+  to check the account before retrying. This is not a confirmed deletion result.
 - The existing consumable identifier is `rmc.freeze.pack5`. Confirm localized
   store price and availability on the selected build; do not hardcode an old price.
 
@@ -40,6 +43,11 @@ Source: `frontend/src/lib/games.js`, `frontend/src/lib/gameCenter.js`,
 | IAP submission | `rmc.freeze.pack5` review metadata/screenshot and association with the selected version verified in App Store Connect |
 | Visual evidence | Screenshots from the actual candidate/device sizes, correct 15-game catalog, reviewer recording covering safety, sharing and deletion |
 | Disclosures | Privacy labels, public policy and actual collected/account-linked data reconciled; do not call account-linked gameplay anonymous |
+
+Use the account-deletion device acceptance section in
+`docs/TESTFLIGHT_RELEASE_GATE.md` for cancellation, success, navigation-exit and
+uncertain-response recovery. Its CI evidence is not signed-device acceptance;
+record backend confirmation rather than inferring deletion solely from HTTP401.
 
 Retain the original review requirements in `docs/APPLE_REVIEW_2026-08-20.md`.
 The historical build-14 reference is not a current build-number authority: query
