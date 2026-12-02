@@ -278,6 +278,29 @@ signed-device acceptance remain separate release gates. Do not infer no data
 collection, no tracking, or Apple approval from successful compilation or the
 absence of an API name in a binary-string search.
 
+### Source reconciliation follow-up — December 1, 2026
+
+The November19 table above is historical evidence, not a current list of all
+unfixed source issues. On candidate f91384b, Legal.jsx and privacy.html both
+already describe account-linked RevenueCat transactions and PostHog/optional
+Google Analytics. Legal.jsx no longer asserts MongoDB Atlas, Cloudflare or
+encryption-at-rest provider configuration. Those source corrections do not
+verify infrastructure, deployed content or App Store privacy answers.
+
+The remaining static-page omission found in this review was concrete:
+privacy.html lacked the routed policy's online-table data/retention description,
+permanent in-app account-deletion path, limited retained-record explanation and
+support/export contact. These sections are now aligned with Legal.jsx. The
+standalone file remains a separately maintained page; this is not full policy
+deduplication or proof that the hosting provider serves it.
+
+Before release, identify the exact privacy URL in App Store Connect and the
+verified hosting routes. Check both /privacy and /privacy.html if exposed,
+including fresh direct navigation, native presentation and support links.
+Reconcile the complete served policy and actual data flows with store disclosures.
+Source alignment does not establish no tracking, a particular age rating,
+production retention execution, support response times or Apple acceptance.
+
 ### Google Analytics navigation acceptance — November 20, 2026
 
 The optional GA helper now supplies category-only reporting URLs, an empty
