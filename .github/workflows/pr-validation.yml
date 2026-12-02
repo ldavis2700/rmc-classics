@@ -212,6 +212,7 @@ jobs:
           python tests/test_ios_readiness_guard.py
           python tests/test_screenshot_capture_guard.py
           python tests/test_screenshot_capture_browser.py
+          python tests/test_video_capture_guard.py
           grep -q 'release-source.txt' codemagic.yaml
 
       - name: Package tested web bundle and source receipt
@@ -264,6 +265,7 @@ jobs:
           path: ${{ runner.temp }}/rmc-app-captures/
           if-no-files-found: error
           retention-days: 14
+
 
 
 

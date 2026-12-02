@@ -73,36 +73,31 @@ npx cap open ios         # opens Xcode
 - Android launcher icons: `/app/frontend/appstore-assets/android/` (mdpi → xxxhdpi + Play Store 512×512)
 - PWA/home-screen icons: `/app/frontend/public/icons/` (72–512px, wired into manifest.json)
 
-**✅ Screenshots already generated** (Feb 2026):
-Auto-captured via Playwright at all required Apple device sizes. Pick 3–6 best from each folder to upload:
-- `/app/frontend/appstore-assets/screenshots/iphone-6.7/` — 1290×2796 (iPhone 15 Pro Max)
-- `/app/frontend/appstore-assets/screenshots/iphone-6.5/` — 1284×2778 (iPhone 14 Plus)
-- `/app/frontend/appstore-assets/screenshots/iphone-5.5/` — 1242×2208 (iPhone 8 Plus)
-- `/app/frontend/appstore-assets/screenshots/ipad-pro-12.9/` — 2048×2732 (iPad Pro)
-- Regenerate anytime: `python3 /app/scripts/generate_screenshots.py`
+**Existing screenshot and video files are historical references, not upload-ready evidence.**
 
-**✅ App Preview video already generated** (Feb 2026):
-- 20 seconds · 1080×1920 · H.264 · 30fps · Silent · Apple-uploadable
-- Location: `/app/frontend/appstore-assets/app-preview.mp4`
-- Regenerate anytime: `python3 /app/scripts/generate_video.py`
+See [asset provenance](../frontend/appstore-assets/README.md). The repository contains
+28 screenshot PNGs (seven views across four size-labelled directories) and
+app-preview.mp4. No capture receipt beside these files binds them to the current
+candidate, a signed build or a verified deployed backend. Their dimensions and
+contents must be inspected before reuse; directory names are not device evidence.
 
-**You still need to create:**
+The current source catalog contains 15 games, including Spades and Tumble Tower.
+The historical 13-game copy below must not be pasted into current store metadata.
 
-| Asset | Size | Notes |
-|---|---|---|
-| iPhone 6.7" screenshots | 1290×2796 | 3–10 shots. Portrait |
-| iPhone 6.5" screenshots | 1242×2688 or 1284×2778 | 3–10 shots |
-| iPhone 5.5" screenshots | 1242×2208 | 3–10 shots (for older devices) |
-| iPad Pro 12.9" screenshots | 2048×2732 | 3–10 shots |
-| Optional: App preview video | 15–30 sec | .mov, portrait |
+For new browser references, use an authorized test origin and a new output
+directory. Screenshot capture requires SCREENSHOT_BASE_URL,
+SCREENSHOT_LOGIN_EMAIL, SCREENSHOT_LOGIN_PASSWORD and SCREENSHOT_OUT_DIR.
+Guest video capture requires VIDEO_BASE_URL and VIDEO_OUT_DIR:
+`python3 scripts/generate_video.py`. No default site or account is selected.
+Video output is browser-reference.mp4 with a checksum receipt only after success.
+Failed captures must not be promoted; use a new directory for a corrected attempt.
 
-**Screenshot suggestions:**
-1. Home / HeroReel landing
-2. Library — grid of 13 games
-3. Chess mid-game
-4. Leaderboard (global)
-5. Daily Challenge complete + XP earned
-6. Friend Battle in progress
+These helpers do not produce signed-device proof or approve Apple media formats.
+The video is trimmed/scaled/padded browser footage; manually inspect every scene.
+Resolve the required display groups and accepted media specifications from the
+actual App Store record and current official guidance when preparing the signed
+candidate. The IAP review screenshot and physical-device remediation recording
+are separate evidence; follow [the release gate](../docs/TESTFLIGHT_RELEASE_GATE.md).
 
 ### 6. App Store Connect metadata
 
@@ -337,3 +332,4 @@ Reply to the reviewer in App Review Resolution Center — most first-time reject
 | Submit for review | 10 min |
 | Apple review | 24-48 hours |
 | **Total to live** | **~4-6 days** |
+
