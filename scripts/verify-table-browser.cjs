@@ -1596,6 +1596,85 @@ async function verifyResetScoreLifecycles(browser) {
   }
 }
 
+async function verifyAccountDeletionLostResponse(browser) {
+  const email = `delete-lost-response-${crypto.randomUUID()}@example.com`;
+  const registered = await api("/auth/register", null, {
+    name: "Disposable Lost Response", email, password, accepted_terms: true,
+  });
+  const context = await browser.newContext({ viewport: { width: 390, height: 844 } });
+  const routeErrors = [];
+  let requests = 0, committedDeletes = 0, accountDeleted = false;
+  await context.route("**/*", async route => {
+    const request = route.request(), url = new URL(request.url());
+    if (url.origin !== new URL(base).origin) return route.abort();
+    if (url.pathname !== "/api/auth/account" || request.method() !== "DELETE") return route.continue();
+    requests += 1;
+    try {
+      assert.equal(requests, 1, "A lost response must not automatically repeat deletion");
+      assert.deepEqual(request.postDataJSON(), { password });
+      const response = await route.fetch();
+      assert.equal(response.status(), 200, "Deletion commits on the real disposable backend");
+      committedDeletes += 1;
+      accountDeleted = true;
+      // Drop only the response, after the real server has committed the operation.
+      await route.abort("connectionfailed");
+    } catch (error) { routeErrors.push(error.message); await route.abort(); }
+  });
+  const page = await context.newPage();
+  page.on("pageerror", error => errors.push(error.message));
+  const accountStatus = async () => (await fetch(`${base}/api/auth/me`, {
+    headers: { Authorization: `Bearer ${registered.token}` },
+  })).status;
+  try {
+    await page.goto(`${base}/login`);
+    await signIn(page, email);
+    await page.waitForURL(`${base}/profile`);
+    await page.getByTestId("profile-email").filter({ hasText: email }).waitFor();
+    await page.goto(`${base}/account`);
+    const button = page.getByTestId("delete-account-button");
+    await button.waitFor();
+    await page.getByTestId("delete-account-confirm-input").fill("DELETE");
+    await page.getByTestId("delete-account-password-input").fill(password);
+    const token = await page.evaluate(() => localStorage.getItem("rmc_token"));
+    assert(token);
+    page.once("dialog", dialog => dialog.accept());
+    await button.click();
+    await page.getByText("Network Error", { exact: true }).waitFor();
+    await page.waitForFunction(() => !document.querySelector('[data-testid="delete-account-button"]').disabled);
+    assert.equal(new URL(page.url()).pathname, "/account");
+    assert.equal(await page.getByText("Your account has been permanently deleted.", { exact: true }).count(), 0,
+      "A lost acknowledgement must not be reported as confirmed success");
+    assert.equal(await page.evaluate(() => localStorage.getItem("rmc_token")), token,
+      "Network failure alone does not establish session expiry");
+    assert.equal(await accountStatus(), 401, "The independently checked account is already deleted");
+    assert.equal(requests, 1);
+    assert.equal(committedDeletes, 1);
+    const refreshed = page.waitForResponse(response =>
+      new URL(response.url()).pathname === "/api/auth/me" && response.request().method() === "GET");
+    await page.reload();
+    assert.equal((await refreshed).status(), 401);
+    await page.getByTestId("login-email").waitFor();
+    await page.waitForFunction(() => localStorage.getItem("rmc_token") === null);
+    await page.reload();
+    await page.getByTestId("login-email").waitFor();
+    assert.equal(await page.evaluate(() => localStorage.getItem("rmc_token")), null);
+    assert.equal(await page.getByTestId("profile-email").count(), 0);
+    assert.equal(await accountStatus(), 401);
+    assert.equal(requests, 1, "Reload recovery must not replay the destructive request");
+    assert.equal(committedDeletes, 1);
+    assert.deepEqual(routeErrors, []);
+    console.log("PASS: compiled AccountSettings committed deletion with lost response; no false success or automatic retry; reload clears revoked session without resurrection");
+  } finally {
+    await context.close();
+    if (!accountDeleted) {
+      const deleted = await fetch(`${base}/api/auth/account`, { method: "DELETE",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${registered.token}` },
+        body: JSON.stringify({ password }) });
+      assert.equal(deleted.status, 200, "Disposable lost-response account cleanup");
+    }
+  }
+}
+
 async function verifyAccountDeletionRetry(browser) {
   const email = `delete-retry-${crypto.randomUUID()}@example.com`;
   const registered = await api("/auth/register", null, {
@@ -2021,6 +2100,7 @@ async function clickMove(page, action) {
     await verifyProfileRefreshOrdering(browser);
     await verifyAccountDeletionExit(browser);
     await verifyAccountDeletionRetry(browser);
+    await verifyAccountDeletionLostResponse(browser);
     await verifyAnonymousOnboarding(browser);
     const users = [];
     const stamp = Date.now();
