@@ -1596,6 +1596,102 @@ async function verifyResetScoreLifecycles(browser) {
   }
 }
 
+async function verifyAccountDeletionRetry(browser) {
+  const email = `delete-retry-${crypto.randomUUID()}@example.com`;
+  const registered = await api("/auth/register", null, {
+    name: "Disposable Deletion Retry", email, password, accepted_terms: true,
+  });
+  const context = await browser.newContext({ viewport: { width: 390, height: 844 } });
+  const routeErrors = [];
+  let requests = 0, committedDeletes = 0, accountDeleted = false;
+  const failureMessage = "Disposable deletion temporarily unavailable";
+  await context.route("**/*", async route => {
+    const request = route.request(), url = new URL(request.url());
+    if (url.origin !== new URL(base).origin) return route.abort();
+    if (url.pathname !== "/api/auth/account" || request.method() !== "DELETE") return route.continue();
+    requests += 1;
+    try {
+      assert.deepEqual(request.postDataJSON(), { password });
+      if (requests === 1) return await route.fulfill({
+        status: 503, contentType: "application/json", body: JSON.stringify({ detail: failureMessage }),
+      });
+      assert.equal(requests, 2, "Only the explicit retry may reach the deletion backend");
+      const response = await route.fetch();
+      assert.equal(response.status(), 200);
+      committedDeletes += 1;
+      accountDeleted = true;
+      await route.fulfill({ response });
+    } catch (error) { routeErrors.push(error.message); await route.abort(); }
+  });
+  const page = await context.newPage();
+  page.on("pageerror", error => errors.push(error.message));
+  const accountStatus = async () => (await fetch(`${base}/api/auth/me`, {
+    headers: { Authorization: `Bearer ${registered.token}` },
+  })).status;
+  try {
+    await page.goto(`${base}/login`);
+    await signIn(page, email);
+    await page.waitForURL(`${base}/profile`);
+    await page.getByTestId("profile-email").filter({ hasText: email }).waitFor();
+    await page.goto(`${base}/account`);
+    const button = page.getByTestId("delete-account-button");
+    await button.waitFor();
+    assert(await button.isDisabled(), "Empty confirmation cannot delete");
+    await page.getByTestId("delete-account-confirm-input").fill("DELETE");
+    assert(await button.isDisabled(), "Confirmation still requires a password");
+    await page.getByTestId("delete-account-password-input").fill(password);
+    await page.getByTestId("delete-account-confirm-input").fill("KEEP");
+    assert(await button.isDisabled(), "Incorrect confirmation cannot delete");
+    await page.getByTestId("delete-account-confirm-input").fill("DELETE");
+    const token = await page.evaluate(() => localStorage.getItem("rmc_token"));
+    assert(token);
+    const cancel = async expectedRequests => {
+      const dialog = page.waitForEvent("dialog");
+      const click = button.click();
+      const confirmation = await dialog;
+      assert.equal(confirmation.type(), "confirm");
+      await confirmation.dismiss();
+      await click;
+      await page.waitForTimeout(200);
+      assert.equal(requests, expectedRequests, "Cancelling confirmation sends no DELETE request");
+      assert(await button.isEnabled(), "Cancelled deletion leaves the form usable");
+      assert.equal(new URL(page.url()).pathname, "/account");
+      assert.equal(await page.evaluate(() => localStorage.getItem("rmc_token")), token);
+      assert.equal(await accountStatus(), 200);
+    };
+    await cancel(0);
+    page.once("dialog", dialog => dialog.accept());
+    await button.click();
+    await page.getByText(failureMessage, { exact: true }).waitFor();
+    await page.waitForFunction(() => !document.querySelector('[data-testid="delete-account-button"]').disabled);
+    assert.equal(requests, 1, "Failed deletion must not retry automatically");
+    assert.equal(committedDeletes, 0);
+    assert.equal(new URL(page.url()).pathname, "/account");
+    assert.equal(await page.evaluate(() => localStorage.getItem("rmc_token")), token);
+    assert.equal(await accountStatus(), 200);
+    assert.equal(await page.getByText("Your account has been permanently deleted.", { exact: true }).count(), 0);
+    await cancel(1); // A failed attempt must not consume the next confirmation.
+    page.once("dialog", dialog => dialog.accept());
+    await button.click();
+    await page.waitForURL(`${base}/`);
+    await page.getByText("Your account has been permanently deleted.", { exact: true }).waitFor();
+    await page.waitForFunction(() => localStorage.getItem("rmc_token") === null);
+    assert.equal(await accountStatus(), 401);
+    assert.equal(requests, 2);
+    assert.equal(committedDeletes, 1, "Only one successful deletion is committed");
+    assert.deepEqual(routeErrors, []);
+    console.log("PASS: compiled AccountSettings confirmation guards/cancel, mounted 503 recovery, fresh confirmation and explicit successful retry; one committed deletion and cleared session");
+  } finally {
+    await context.close();
+    if (!accountDeleted) {
+      const deleted = await fetch(`${base}/api/auth/account`, { method: "DELETE",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${registered.token}` },
+        body: JSON.stringify({ password }) });
+      assert.equal(deleted.status, 200, "Disposable deletion-retry account cleanup");
+    }
+  }
+}
+
 async function verifyAccountDeletionExit(browser) {
   for (const outcome of ["success", "failure"]) {
     const email = `delete-exit-${outcome}-${crypto.randomUUID()}@example.com`;
@@ -1924,6 +2020,7 @@ async function clickMove(page, action) {
     await verifyChessDrawCompletion(browser);
     await verifyProfileRefreshOrdering(browser);
     await verifyAccountDeletionExit(browser);
+    await verifyAccountDeletionRetry(browser);
     await verifyAnonymousOnboarding(browser);
     const users = [];
     const stamp = Date.now();
