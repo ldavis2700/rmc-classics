@@ -88,6 +88,73 @@ async function verifyLoginAccountHelp(browser) {
   console.log("PASS: login account help with empty/filled credentials and unchecked Terms; mouse/keyboard navigation; no credential transmission or auth submission");
 }
 
+async function verifyRegistrationPasswordRetry(browser) {
+  const context = await browser.newContext({ viewport: { width: 390, height: 844 } });
+  const email = `password-retry-${crypto.randomUUID()}@example.com`;
+  const name = "Password Retry Player";
+  const oversized = "é".repeat(37);
+  const corrected = "é".repeat(36);
+  let token = null;
+  let submissions = 0;
+  try {
+    await context.route("**/*", (route) => new URL(route.request().url()).origin === new URL(base).origin
+      ? route.continue() : route.abort());
+    const page = await context.newPage();
+    page.on("pageerror", (error) => errors.push(error.message));
+    page.on("request", (request) => {
+      if (new URL(request.url()).pathname === "/api/auth/register" && request.method() === "POST") submissions += 1;
+    });
+    await page.goto(`${base}/register`);
+    await page.getByTestId("register-name").fill(name);
+    await page.getByTestId("register-email").fill(email);
+    await page.getByTestId("register-password").fill(oversized);
+    await page.getByTestId("register-terms-checkbox").check();
+    const rejected = page.waitForResponse((r) => new URL(r.url()).pathname === "/api/auth/register"
+      && r.request().method() === "POST");
+    await page.getByTestId("register-submit").click();
+    assert.equal((await rejected).status(), 400);
+    await page.getByText("Password is too long. Please choose a shorter password.", { exact: true }).waitFor();
+    await page.waitForFunction(() => !document.querySelector('[data-testid="register-submit"]').disabled);
+    assert.equal(new URL(page.url()).pathname, "/register");
+    assert.equal(await page.getByTestId("register-name").inputValue(), name);
+    assert.equal(await page.getByTestId("register-email").inputValue(), email);
+    assert.equal(await page.getByTestId("register-password").inputValue(), oversized);
+    assert.equal(await page.getByTestId("register-terms-checkbox").isChecked(), true);
+    assert.equal(await page.evaluate(() => localStorage.getItem("rmc_token")), null);
+    await page.waitForLoadState("networkidle");
+    assert.equal(submissions, 1, "Rejected registration must not automatically retry");
+    const login = await fetch(`${base}/api/auth/login`, { method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ email, password: oversized, accepted_terms: true }) });
+    assert.equal(login.status, 401, "Rejected password must not create a usable account");
+    await page.getByTestId("register-password").fill(corrected);
+    const accepted = page.waitForResponse((r) => new URL(r.url()).pathname === "/api/auth/register"
+      && r.request().method() === "POST");
+    await page.getByTestId("register-submit").click();
+    const response = await accepted;
+    assert.equal(response.status(), 200);
+    const data = await response.json();
+    token = data.token;
+    assert.equal(typeof token, "string");
+    await page.waitForURL(`${base}/library`);
+    assert.equal(submissions, 2);
+    assert.equal(await page.evaluate(() => localStorage.getItem("rmc_token")), token);
+    assert.equal((await api("/auth/me", token)).user.email, email);
+  } finally {
+    try {
+      if (token) {
+        const deleted = await fetch(`${base}/api/auth/account`, { method: "DELETE",
+          headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+          body: JSON.stringify({ password: corrected }) });
+        assert.equal(deleted.status, 200, "Remove only this disposable registration fixture");
+        const revoked = await fetch(`${base}/api/auth/me`, { headers: { Authorization: `Bearer ${token}` } });
+        assert.equal(revoked.status, 401);
+      }
+    } finally { await context.close(); }
+  }
+  console.log("PASS: oversized Unicode registration rejects without session or automatic retry; form and Terms preserved; corrected 72-byte password registers; disposable account deleted and token revoked");
+}
+
 async function signIn(page, email) {
   await page.getByTestId("login-email").fill(email);
   await page.getByTestId("login-password").fill(password);
@@ -2137,6 +2204,7 @@ async function clickMove(page, action) {
       await require("./verify-configured-analytics.cjs").verifyConfiguredAnalytics(browser, base);
     }
     await verifyLoginAccountHelp(browser);
+    await verifyRegistrationPasswordRetry(browser);
     await verifyGameHeaderControls(browser);
     await verifyMemoryScoreResponses(browser);
     await verifyResetScoreLifecycles(browser);
