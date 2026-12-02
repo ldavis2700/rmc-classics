@@ -383,6 +383,10 @@ class SubmitScoreIn(BaseModel):
 async def register(body: RegisterIn):
     if not body.accepted_terms:
         raise HTTPException(status_code=400, detail="You must accept the Terms of Use and Privacy Policy")
+    # bcrypt 4.x ignores bytes beyond 72. Reject new ambiguous credentials,
+    # while retaining legacy verification for login and account deletion.
+    if len(body.password.encode("utf-8")) > 72:
+        raise HTTPException(status_code=400, detail="Password is too long. Please choose a shorter password.")
     email = body.email.lower().strip()
     existing = await db.users.find_one({"email": email})
     if existing:
