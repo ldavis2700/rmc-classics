@@ -216,6 +216,24 @@ jobs:
           python tests/test_video_capture_completion.py
           grep -q 'release-source.txt' codemagic.yaml
 
+      - name: Verify synthetic browser video pipeline
+        timeout-minutes: 5
+        env:
+          RMC_CAPTURE_CANDIDATE: ${{ github.event.pull_request.head.sha || github.sha }}
+          RMC_VIDEO_FIXTURE_DIR: ${{ runner.temp }}/rmc-video-fixture
+        run: |
+          command -v ffmpeg
+          command -v ffprobe
+          python tests/test_video_capture_browser.py
+
+      - name: Retain synthetic video pipeline evidence
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: rmc-synthetic-video-fixture-${{ github.event.pull_request.head.sha || github.sha }}
+          path: ${{ runner.temp }}/rmc-video-fixture/
+          if-no-files-found: error
+          retention-days: 7
+
       - name: Package tested web bundle and source receipt
         env:
           RMC_BROWSER_ACCEPTANCE: ${{ runner.temp }}/rmc-browser-acceptance.json
@@ -266,6 +284,7 @@ jobs:
           path: ${{ runner.temp }}/rmc-app-captures/
           if-no-files-found: error
           retention-days: 14
+
 
 
 
