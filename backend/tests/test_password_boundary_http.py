@@ -13,6 +13,9 @@ from mongomock_motor import AsyncMongoMockClient
 import pytest
 from unittest.mock import AsyncMock
 from test_battle_websocket_unit import playing_room
+from fastapi.testclient import TestClient
+from starlette.websockets import WebSocketDisconnect
+from types import SimpleNamespace
 
 
 @pytest.fixture
@@ -38,6 +41,111 @@ def server(monkeypatch):
 
 def payload(password, email="password-fixture@example.com"):
     return dict(email=email, password=password, name="Boundary Player", accepted_terms=True)
+
+
+def asgi_battle_player(server, client):
+    response = client.post("/api/auth/register", json=payload("asgi-fixture-password"))
+    assert response.status_code == 200
+    user = response.json()["user"]
+    room = playing_room()
+    room["host_id"] = user["id"]
+    server._battle_rooms["ABC123"] = room
+    return user, response.json()["token"], room
+
+
+@pytest.mark.parametrize("case,code", [
+    ("missing", 4401), ("malformed", 4401), ("expired", 4401),
+    ("wrong_type", 4401), ("missing_sub", 4401), ("unknown_user", 4401),
+    ("database_failure", 1011), ("outsider", 4403), ("missing_room", 4404),
+])
+def test_battle_asgi_rejects_invalid_connections(server, monkeypatch, case, code):
+    with TestClient(server.app) as client:
+        user, token, room = asgi_battle_player(server, client)
+        before = deepcopy(room)
+        room_id = "ABC123"
+        claims = server.pyjwt.decode(token, server.get_jwt_secret(), algorithms=[server.JWT_ALGORITHM])
+        if case == "malformed":
+            token = "not-a-jwt"
+        elif case in {"expired", "wrong_type", "missing_sub", "unknown_user"}:
+            if case == "expired":
+                claims["exp"] = 1
+            elif case == "wrong_type":
+                claims["type"] = "refresh"
+            elif case == "missing_sub":
+                claims.pop("sub")
+            else:
+                claims["sub"] = "nonexistent-fixture"
+            token = server.pyjwt.encode(claims, server.get_jwt_secret(), algorithm=server.JWT_ALGORITHM)
+        elif case == "database_failure":
+            failed_lookup = AsyncMock(side_effect=RuntimeError("synthetic outage"))
+            monkeypatch.setattr(server, "db", SimpleNamespace(
+                name=server.db.name, users=SimpleNamespace(find_one=failed_lookup)))
+        elif case == "outsider":
+            room["host_id"] = "other-player"
+            before = deepcopy(room)
+        elif case == "missing_room":
+            room_id = "ABSENT"
+        url = "/api/ws/battle/" + room_id
+        if case != "missing":
+            url += "?token=" + token
+        with pytest.raises(WebSocketDisconnect) as caught:
+            with client.websocket_connect(url) as socket:
+                socket.receive_json()
+        assert caught.value.code == code
+        if case == "database_failure":
+            failed_lookup.assert_awaited_once()
+        assert room == before
+        assert not server._battle_connections.get("ABC123")
+        assert not server._battle_tokens
+
+
+@pytest.mark.parametrize("event", ["move", "broadcast"])
+@pytest.mark.parametrize("state", ["deleted", "disabled", "terms", "rotated"])
+def test_battle_asgi_connected_session_revocation(server, state, event):
+    with TestClient(server.app) as client:
+        user, token, room = asgi_battle_player(server, client)
+        async def set_fields(fields):
+            await server.db.users.update_one({"id": user["id"]}, {"$set": fields})
+        if state == "rotated":
+            client.portal.call(set_fields, {"role": "moderation_operator", "operator_session_id": "before"})
+            token = server.create_access_token(user["id"], user["email"], "before")
+        before = deepcopy(room)
+        with client.websocket_connect("/api/ws/battle/ABC123?token=" + token) as socket:
+            assert socket.receive_json()["type"] == "state"
+            async def revoke():
+                if state == "deleted":
+                    await server.db.users.delete_one({"id": user["id"]})
+                else:
+                    field, value = {"disabled": ("disabled", True), "terms": ("terms_version", "old"),
+                                    "rotated": ("operator_session_id", "after")}[state]
+                    await set_fields({field: value})
+            client.portal.call(revoke)
+            if event == "move":
+                socket.send_json({"type": "move", "col": 2})
+            else:
+                client.portal.call(server.broadcast_battle_state, "ABC123")
+            with pytest.raises(WebSocketDisconnect) as caught:
+                socket.receive_json()
+            assert caught.value.code == (4403 if state == "terms" else 4401)
+        assert room == before
+    assert not server._battle_connections.get("ABC123")
+    assert not server._battle_tokens
+
+
+def test_battle_asgi_valid_player_recovers_and_moves_once(server):
+    with TestClient(server.app) as client:
+        user, token, room = asgi_battle_player(server, client)
+        with client.websocket_connect("/api/ws/battle/ABC123?token=" + token) as socket:
+            assert socket.receive_json()["type"] == "state"
+            socket.send_text("invalid JSON")
+            assert socket.receive_json() == {"type": "error", "detail": "Invalid message"}
+            socket.send_json({"type": "ping"})
+            assert socket.receive_json() == {"type": "pong"}
+            socket.send_json({"type": "move", "col": 2})
+            assert socket.receive_json()["type"] == "state"
+            assert room["moves"] == 1 and room["board"][5][2] == 1
+    assert not server._battle_connections.get("ABC123")
+    assert not server._battle_tokens
 
 
 @pytest.mark.parametrize("state", ["deleted", "disabled", "terms", "rotated"])

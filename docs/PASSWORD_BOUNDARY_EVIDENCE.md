@@ -51,3 +51,12 @@ The candidate now uses get_current_user through battle_socket_user at connection
 Sixteen new cases run the actual handler, real JWT/account checks and in-memory MongoDB with a synthetic socket: deleted, disabled, stale-Terms and rotated-operator states at connection, incoming move, malformed JSON and outgoing broadcast. They assert close codes, no additional state delivery, unchanged game board, and connection/token cleanup. All16 fail against parent c767337. Existing malformed-input recovery and valid-move tests remain in the suite with an explicit authorized-user stub; the new tests exercise real authorization.
 
 Revocation is checked at these activity boundaries; no idle timer or instantaneous cross-process disconnect is claimed. A mutation racing immediately after an authorization check is outside this check's atomic boundary. No new background service or polling schedule was introduced. All backend replicas must run this enforcement; old-code rollback removes it. Real-network, deployed multiplayer and physical-device acceptance remain separate gates.
+
+
+## In-process ASGI WebSocket acceptance — December 2, 2026
+
+Eighteen additional TestClient cases exercise FastAPI routing, Starlette WebSocket transport, actual JWT validation and the isolated account database. Nine connection cases cover absent/malformed/expired/wrong-type/missing-subject tokens, nonexistent users, forced database lookup failure, a nonparticipant and a missing room. Expected close codes are4401/1011/4403/4404 respectively, without board mutation or retained connection/token entries. The outage fixture explicitly asserts that its failing lookup was awaited.
+
+Eight connected-session cases revoke deleted/disabled/stale-Terms/rotated-operator accounts after the initial state message, then trigger either a move or an outbound broadcast. Each receives the expected close frame, receives no subsequent state, leaves the board unchanged and cleans connection/token references. A healthy-player case verifies malformed JSON recovery, ping/pong, exactly one valid move and normal disconnect cleanup.
+
+These tests use real in-process ASGI WebSocket messages, not a TCP listener, deployed endpoint or native device. They do not establish idle disconnect timing, cross-process room delivery, production latency or capacity. Existing workflows already run the expanded HTTP test file; no new service or workflow is needed.
