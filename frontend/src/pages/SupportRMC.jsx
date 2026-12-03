@@ -109,7 +109,7 @@ export default function SupportRMC() {
           {[
             ["Contextual by default", "Placement is based on the RMC CLASSICS experience—not sensitive traits or cross-app tracking."],
             ["Reviewed before launch", "Creative and destination links require approval. No campaign activates from this inquiry."],
-            ["Truthful measurement", "We can report first-party placement activity, but we do not promise traffic, clicks, conversions, or revenue."],
+            ["Truthful measurement", "Where measurement is available, reports cover first-party placement activity. We do not promise traffic, clicks, conversions, or revenue."],
           ].map(([title, detail]) => (
             <article key={title} className="rounded-2xl border border-white/10 bg-white/5 p-5">
               <h3 className="font-display text-base font-black uppercase text-white">{title}</h3>

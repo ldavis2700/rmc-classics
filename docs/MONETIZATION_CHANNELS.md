@@ -1,10 +1,10 @@
 # RMC Classics Monetization Channel Register
 
-Updated 2026-08-13. Core games remain playable without payment. Competitive outcomes, matchmaking priority, and scores are not for sale.
+Updated 2026-12-03. Core games remain playable without payment. Competitive outcomes, matchmaking priority, and scores are not for sale.
 
 | Channel | Implementation state | Activation dependency |
 | --- | --- | --- |
-| Streak Freeze 5-Pack | Implemented | Existing App Store / RevenueCat product |
+| Streak Freeze 5-Pack | Purchase UI implemented; signed-device and store acceptance unverified | Validate configured product, local price, purchase, restore and backend credit on the release candidate |
 | Founding Membership | Approved interest pilot linked from Home and Support RMC | Validate demand, then approve price, benefits, entitlement, and store product |
 | Direct sponsorships | Code-ready, disabled by default | Signed advertiser, approved creative/link, env configuration |
 | Affiliate offers | Code-ready, disabled by default | Approved program/link and disclosure review |
@@ -12,11 +12,11 @@ Updated 2026-08-13. Core games remain playable without payment. Competitive outc
 | Tournament/event passes | Planned | Event rules, product IDs, eligibility and prize compliance |
 | Physical merchandise | Planned | Supplier, fulfillment, returns, external checkout |
 | Gift memberships | Planned | Membership launch plus gifting/refund design |
-| Game/brand licensing | Lead capture ready | Contract, scope, pricing, rights review |
+| Game/brand licensing | User-initiated email inquiry link | Contract, scope, pricing, rights review |
 
 ## Sponsor and affiliate configuration
 
-The home placement renders only when a complete campaign is configured. No third-party ad SDK is installed.
+A campaign card renders only when the selected enabled campaign has a name and URL. Otherwise the home placement offers inquiry details without claiming available inventory. Public sponsor/affiliate channel cards say “inquire”; these labels are not evidence of active campaigns, settled revenue or verified audience reach. No third-party ad SDK is installed.
 
 - `REACT_APP_SPONSOR_ENABLED=true`
 - `REACT_APP_SPONSOR_NAME`
@@ -30,7 +30,7 @@ The home placement renders only when a complete campaign is configured. No third
 Direct sponsorship takes precedence when both are enabled. All external links use `rel="sponsored"`. Personalized advertising remains off unless the player explicitly opts in. The initial implementation does not transmit the preference to a third party and does not enable cross-app tracking.
 
 
-## Live revenue destinations
+## Candidate purchase and inquiry destinations
 
 - The Streak Freeze channel links authenticated players directly to the existing iOS purchase card on Profile.
 - The Founding Membership experiment links to the approved pilot at `https://rmc-classics-founding-pilot-ashy.vercel.app/`.
@@ -40,3 +40,9 @@ Direct sponsorship takes precedence when both are enabled. All external links us
 - Funnel events contain only product ID, placement, platform, outcome stage, and a boolean indicating whether account credit changed. They exclude Apple transaction IDs, RevenueCat customer data, payment details, email addresses, and raw error messages.
 - Measure unique players where possible: store-to-checkout rate, checkout completion rate, cancellation rate, failure rate, activation-pending rate, and restore success rate. Treat `freeze_pack_purchase_completed` as product telemetry—not settlement or payout evidence; App Store Connect financial reports remain authoritative.
 - The Founding pilot remains interest-only and must not be described as a paid membership until pricing, benefits, billing, entitlement, refunds, and store requirements are approved and implemented.
+
+## December 3 candidate copy audit
+
+The founding pilot is interest-only. Sponsor and affiliate inquiries do not create purchases or activate campaigns. Their public channel labels no longer claim “ready”; the empty campaign card requests confirmation of scope and availability. Existing campaign enablement, purchase routes, pilot URL, disclosures and mailto destinations are unchanged. The existing inventory-details analytics event now records `inventory_status=inquiry_only`; historical `available` values were UI metadata, not verified capacity or sales. The legacy DOM test selector is retained for compatibility.
+
+Prior candidate 321e8aa native artifacts were verified to target `https://rmcclassics.com/api`. Connected Vercel inventory still identifies only the founding pilot for RMC; actual main-game deployment, signed-device purchase/restore and Apple review evidence remain unverified. No revenue, active advertiser or functioning inquiry mailbox is established by this copy or by a click event.

@@ -24,9 +24,9 @@ export function setAdPreference(preference) {
 
 export const REVENUE_CHANNELS = [
   { name: "Streak Freeze Packs", status: "check in app", detail: "Five one-time streak protections. Check Profile in the mobile app for availability and your store’s price", action: "freeze_pack" },
-  { name: "Founding Membership", status: "testing", detail: "Help shape optional member benefits through our interest pilot", action: "founding_pilot" },
-  { name: "Sponsor Placements", status: "ready", detail: "Direct-sold, clearly labeled inventory" },
-  { name: "Affiliate Offers", status: "ready", detail: "Commission-earning partner links" },
+  { name: "Founding Membership", status: "interest only", detail: "Help shape optional member benefits through our interest pilot. No paid membership is offered here", action: "founding_pilot" },
+  { name: "Sponsor Placements", status: "inquire", detail: "Request a placement preview. Scope and availability require confirmation" },
+  { name: "Affiliate Offers", status: "inquire", detail: "Discuss a potential partner offer. Approval and availability require confirmation" },
   { name: "Cosmetic Theme Packs", status: "planned", detail: "Non-competitive visual upgrades" },
   { name: "Tournament Passes", status: "planned", detail: "Optional paid events and leagues" },
   { name: "Physical Merchandise", status: "planned", detail: "Retro apparel and collectibles" },
