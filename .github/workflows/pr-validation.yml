@@ -150,6 +150,7 @@ jobs:
           python tests/test_browser_apt_sources.py
           sudo "$(command -v python)" scripts/install_browser_deps.py "$(command -v node)" "$RMC_PLAYWRIGHT_MODULE/cli.js"
           node "$RMC_PLAYWRIGHT_MODULE/cli.js" install chromium
+          node --test tests/test_table_portrait_capture.cjs
           python scripts/run_table_browser_test.py
 
       - name: Protect Apple Review remediation

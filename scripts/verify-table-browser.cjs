@@ -10,6 +10,8 @@ const base = process.env.RMC_BROWSER_TEST_URL || "http://127.0.0.1:8765";
 assert(["127.0.0.1", "localhost"].includes(new URL(base).hostname), "Use only a disposable local test backend");
 const password = "DisposableTableTest-2026!";
 const errors = [];
+const { captureTablePortraits } = require("./capture-table-portraits.cjs");
+const tablePortraitCaptures = {};
 const tableCaptures = {};
 const landscapeCaptures = {};
 let unavailableStoreCapture = null;
@@ -23,6 +25,7 @@ async function captureTableState(page, name) {
   assert.equal(bytes.readUInt32BE(16), 390);
   assert.equal(bytes.readUInt32BE(20), 844);
   tableCaptures[name + ".png"] = bytes;
+  Object.assign(tablePortraitCaptures, await captureTablePortraits(page, base, name));
 }
 const labels = { C: "clubs", D: "diamonds", H: "hearts", S: "spades" };
 const ranks = { 11: "J", 12: "Q", 13: "K", 14: "A" };
@@ -276,6 +279,13 @@ async function captureActualApp(browser, user) {
       tableFiles[name] = { sha256: crypto.createHash("sha256").update(bytes).digest("hex"),
         width: 390, height: 844, scope: "actual-online-table-disposable-ci-browser-only" };
     }
+    assert.equal(Object.keys(tablePortraitCaptures).length, 6, "Require phone/tablet portraits for all three table states");
+    const tablePortraitFiles = {};
+    for (const [name, { bytes, metadata }] of Object.entries(tablePortraitCaptures)) {
+      fs.mkdirSync(path.dirname(path.join(output, name)), { recursive: true });
+      fs.writeFileSync(path.join(output, name), bytes);
+      tablePortraitFiles[name] = metadata;
+    }
     assert(unavailableStoreCapture, "Require unavailable-store fixture capture");
     const storeName = "12-store-unavailable-fixture.png";
     fs.writeFileSync(path.join(output, storeName), unavailableStoreCapture);
@@ -300,12 +310,12 @@ async function captureActualApp(browser, user) {
       account_type: "synthetic-disposable-test-account",
       web_manifest_sha256: crypto.createHash("sha256").update(manifest).digest("hex"),
       signed_device_validation: false, production_deployment_verified: false,
-      resubmission_ready: false, landscape_captures: landscapeFiles, files_sha256: files, table_captures: tableFiles, store_fixture: storeFixture,
+      resubmission_ready: false, landscape_captures: landscapeFiles, files_sha256: files, table_captures: tableFiles, table_portrait_captures: tablePortraitFiles, store_fixture: storeFixture,
       tablet_captures: { scope: "tablet-sized-chromium-layout-only", width: 2064, height: 2752,
         viewport_width: 1032, viewport_height: 1376, device_scale_factor: 2,
         actual_ipad_validated: false, files_sha256: tabletFiles },
     }, null, 2) + "\n");
-    console.log("PASS: eight phone and eight tablet-sized app views, three online tables, one simulated store and twelve landscape captures; dimensions and hashes; disposable CI only");
+    console.log("PASS: eight phone and eight tablet-sized app views, three online tables plus six phone/tablet portraits, one simulated store and twelve landscape captures; dimensions and hashes; disposable CI only");
   } finally {
     if (tabletContext) await tabletContext.close();
     await context.close();
