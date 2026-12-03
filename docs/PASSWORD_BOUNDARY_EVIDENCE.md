@@ -29,3 +29,16 @@ Eight valid-boundary scenarios cover new and existing operators with 72-byte ASC
 The existing PR workflow already runs this HTTP test file; no additional workflow or service is required. Local suite: 25 passed. Hosted acceptance of this test expansion must be recorded against its commit separately.
 
 Provider deployment, signed-device tests and Apple release evidence remain separate gates. In-process tests and unsigned build checks do not establish deployed or physical-device acceptance.
+
+
+## Operator session revocation — December 2, 2026
+
+An isolated actual-app audit on 6e0bfff reproduced old-password rejection (HTTP401) but continued moderation access with the pre-rotation token (HTTP200). Access tokens expire after seven days. Disabling the account rejected that token (HTTP401). No production accounts or tokens were used.
+
+The candidate now stores a random operator_session_id on provisioned operator accounts and embeds it in operator login JWTs. The shared authenticated HTTP dependency requires an exact match for moderation operators. Startup replaces the identifier when credentials change, the account is re-enabled/promoted, or the identifier is missing; unchanged-password restarts retain it. Returning to an earlier password generates a new identifier and cannot revive older sessions. Public user responses do not include this identifier. Ordinary-player token format and legacy password verification remain unchanged.
+
+The actual-app HTTP regression covers legacy operator tokens without the claim, unchanged restart, password rotation, both old and fresh tokens, restoration of a previous password, and account re-enablement. The existing 25 password/startup cases remain applicable. Initial expanded suite:26 passed; final operator-specific validation recorded in the canonical receipt.
+
+Rollout constraint: existing operator sessions must sign in again after upgrading. Every backend replica serving authenticated HTTP must enforce the new check; a mixed rollout or rollback to older code can accept old tokens again. Coordinate this with the existing synchronized deployment/rollback gate. Startup credential configuration must be consistent across replicas. No provider setting, credential or production database was changed here.
+
+Scope: this protects HTTP endpoints using get_current_user, including moderation and table routes. The separate battle WebSocket authenticates directly from JWT and needs a separate revocation/account-state audit, including already-connected sockets. No claim of global session revocation or signed-device/deployed acceptance is made.

@@ -217,13 +217,15 @@ def get_jwt_secret() -> str:
     return os.environ["JWT_SECRET"]
 
 
-def create_access_token(user_id: str, email: str) -> str:
+def create_access_token(user_id: str, email: str, operator_session_id: Optional[str] = None) -> str:
     payload = {
         "sub": user_id,
         "email": email,
         "exp": datetime.now(timezone.utc) + timedelta(minutes=ACCESS_TOKEN_MINUTES),
         "type": "access",
     }
+    if operator_session_id is not None:
+        payload["operator_session_id"] = operator_session_id
     return pyjwt.encode(payload, get_jwt_secret(), algorithm=JWT_ALGORITHM)
 
 
@@ -279,6 +281,11 @@ async def get_current_user(
         user = await db.users.find_one({"id": payload["sub"]}, {"_id": 0})
         if not user or user.get("disabled"):
             raise HTTPException(status_code=401, detail="User not found")
+        if user.get("role") == "moderation_operator" and (
+            not user.get("operator_session_id")
+            or payload.get("operator_session_id") != user["operator_session_id"]
+        ):
+            raise HTTPException(status_code=401, detail="Operator session expired; sign in again")
         if (
             user.get("role") != "moderation_operator"
             and (
@@ -436,7 +443,10 @@ async def login(body: LoginIn):
         user["terms_accepted_at"] = accepted_at
         user["terms_version"] = TERMS_VERSION
 
-    token = create_access_token(user["id"], user["email"])
+    token = create_access_token(
+        user["id"], user["email"],
+        user.get("operator_session_id") if user.get("role") == "moderation_operator" else None,
+    )
     return {"user": public_user(user), "token": token}
 
 
@@ -1599,6 +1609,11 @@ async def startup():
             "role": "moderation_operator",
             "disabled": False,
         }
+        # Revoke privileged sessions on credential changes, not ordinary restarts.
+        if not existing or existing.get("disabled") or existing.get("role") != "moderation_operator" or not existing.get("operator_session_id") or not verify_password(
+            admin_password, existing.get("password_hash", "")
+        ):
+            operator_fields["operator_session_id"] = str(uuid.uuid4())
         if not existing:
             await db.users.insert_one({
                 "id": str(uuid.uuid4()),

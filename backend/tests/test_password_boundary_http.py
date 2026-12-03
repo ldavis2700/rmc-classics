@@ -131,6 +131,48 @@ async def database_snapshot(db):
     }
 
 
+def test_operator_rotation_revokes_old_sessions_but_restart_preserves_them(server, monkeypatch):
+    async def run():
+        email = "rotation-fixture@example.com"
+        monkeypatch.setenv("ADMIN_EMAIL", email)
+        monkeypatch.setenv("ADMIN_PASSWORD", "old-synthetic-password")
+        await server.startup()
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app), base_url="http://test") as client:
+            async def sign_in(password):
+                response = await client.post("/api/auth/login", json=payload(password, email))
+                assert response.status_code == 200
+                return {"Authorization": "Bearer " + response.json()["token"]}
+
+            old_headers = await sign_in("old-synthetic-password")
+            operator = await server.db.users.find_one({"email": email})
+            legacy_token = server.create_access_token(operator["id"], email)
+            legacy_headers = {"Authorization": "Bearer " + legacy_token}
+            assert (await client.get("/api/safety/moderation/reports", headers=legacy_headers)).status_code == 401
+            await server.startup()
+            assert (await client.get("/api/safety/moderation/reports", headers=old_headers)).status_code == 200
+            assert (await server.db.users.find_one({"email": email}))["operator_session_id"] == operator["operator_session_id"]
+            monkeypatch.setenv("ADMIN_PASSWORD", "new-synthetic-password")
+            await server.startup()
+            assert (await client.post("/api/auth/login", json=payload("old-synthetic-password", email))).status_code == 401
+            assert (await client.get("/api/safety/moderation/reports", headers=old_headers)).status_code == 401
+            assert (await client.get("/api/auth/me", headers=old_headers)).status_code == 401
+            new_headers = await sign_in("new-synthetic-password")
+            assert (await client.get("/api/safety/moderation/reports", headers=new_headers)).status_code == 200
+            # Returning to a previous password must not revive its earlier token.
+            monkeypatch.setenv("ADMIN_PASSWORD", "old-synthetic-password")
+            await server.startup()
+            assert (await client.get("/api/safety/moderation/reports", headers=old_headers)).status_code == 401
+            assert (await client.get("/api/safety/moderation/reports", headers=new_headers)).status_code == 401
+            restored_headers = await sign_in("old-synthetic-password")
+            assert (await client.get("/api/safety/moderation/reports", headers=restored_headers)).status_code == 200
+            await server.db.users.update_one({"email": email}, {"$set": {"disabled": True}})
+            await server.startup()
+            assert (await client.get("/api/safety/moderation/reports", headers=restored_headers)).status_code == 401
+            reenabled_headers = await sign_in("old-synthetic-password")
+            assert (await client.get("/api/safety/moderation/reports", headers=reenabled_headers)).status_code == 200
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("existing_operator", [False, True])
 @pytest.mark.parametrize("password", ["a" * 73, "é" * 37, "🔐" * 19, "a" * 71 + "é"])
 def test_invalid_operator_startup_preserves_database(server, monkeypatch, existing_operator, password):
