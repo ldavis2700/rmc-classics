@@ -34,7 +34,13 @@ async function captureTablePortraits(page, base, name) {
       assert.equal(new URL(page.url()).origin, origin);
       assert(await page.locator("html").evaluate(el => el.scrollWidth <= innerWidth),
         "Portrait table must not overflow horizontally");
-      const bytes = await page.screenshot({ type: "png", fullPage: false, animations: "disabled", scale: "device" });
+      assert.equal(await page.evaluate(() => devicePixelRatio), profile.deviceScaleFactor);
+      // Playwright uses the context's original DPR for screenshot scaling.
+      // Capture the emulated Chromium surface directly; never resize image bytes.
+      const screenshot = await session.send("Page.captureScreenshot", {
+        format: "png", fromSurface: true, captureBeyondViewport: false,
+      });
+      const bytes = Buffer.from(screenshot.data, "base64");
       const width = profile.width * profile.deviceScaleFactor;
       const height = profile.height * profile.deviceScaleFactor;
       assert.equal(bytes.readUInt32BE(16), width);

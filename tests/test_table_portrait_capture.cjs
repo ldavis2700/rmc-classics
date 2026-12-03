@@ -26,7 +26,18 @@ test("portrait capture sizes, hashes, isolation and viewport recovery", { timeou
           await page.evaluate(() => { window.fixtureSentinel = "unchanged"; scrollTo(0, 100); });
           const initialRequests = requests;
           if (scenario === "overflow") await page.addStyleTag({ content: "body { min-width: 1600px }" });
-          if (scenario === "screenshot failure") page.screenshot = async () => { throw Error("injected capture failure"); };
+          if (scenario === "screenshot failure") {
+            const newSession = context.newCDPSession.bind(context);
+            context.newCDPSession = async target => {
+              const session = await newSession(target);
+              const send = session.send.bind(session);
+              session.send = async (method, params) => {
+                if (method === "Page.captureScreenshot") throw Error("injected capture failure");
+                return send(method, params);
+              };
+              return session;
+            };
+          }
           const result = captureTablePortraits(page,
             scenario === "remote origin" ? "https://example.invalid" : "http://127.0.0.1:9999", "fixture");
           if (scenario !== "success") await assert.rejects(result, scenario === "overflow"
