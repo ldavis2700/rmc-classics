@@ -45,6 +45,7 @@ def load_handler(room):
     logger = Mock()
     scope = {'WebSocket': Socket, 'WebSocketDisconnect': Disconnected,
              '_battle_rooms': {'ABC123': room}, '_battle_connections': connections,
+             '_battle_tokens': {}, 'battle_socket_user': AsyncMock(return_value={'id': 'host'}),
              'pyjwt': SimpleNamespace(decode=lambda *args, **kwargs: {'sub': 'host'}),
              'get_jwt_secret': lambda: 'test-only', 'JWT_ALGORITHM': 'HS256',
              'datetime': datetime, 'timezone': timezone, 'BATTLE_COLS': 7, 'BATTLE_ROWS': 6,
@@ -112,3 +113,4 @@ class BattleWebSocketTests(unittest.TestCase):
 
     def test_valid_move_after_bad_input_is_applied_once(self):
         check_valid_move_after_bad_input_is_applied_once()
+

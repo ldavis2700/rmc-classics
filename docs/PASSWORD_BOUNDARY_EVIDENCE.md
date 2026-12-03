@@ -42,3 +42,12 @@ The actual-app HTTP regression covers legacy operator tokens without the claim, 
 Rollout constraint: existing operator sessions must sign in again after upgrading. Every backend replica serving authenticated HTTP must enforce the new check; a mixed rollout or rollback to older code can accept old tokens again. Coordinate this with the existing synchronized deployment/rollback gate. Startup credential configuration must be consistent across replicas. No provider setting, credential or production database was changed here.
 
 Scope: this protects HTTP endpoints using get_current_user, including moderation and table routes. The separate battle WebSocket authenticates directly from JWT and needs a separate revocation/account-state audit, including already-connected sockets. No claim of global session revocation or signed-device/deployed acceptance is made.
+
+
+## Battle WebSocket account/session enforcement — December 2, 2026
+
+The candidate now uses get_current_user through battle_socket_user at connection, after every received message (including malformed JSON), and before each outbound room broadcast. Deleted/disabled accounts and rotated operator sessions close4401; stale Terms acceptance closes4403. Database/authentication infrastructure errors fail closed with1011. Connection token references are removed on disconnect or rejected broadcast and are never logged by this helper.
+
+Sixteen new cases run the actual handler, real JWT/account checks and in-memory MongoDB with a synthetic socket: deleted, disabled, stale-Terms and rotated-operator states at connection, incoming move, malformed JSON and outgoing broadcast. They assert close codes, no additional state delivery, unchanged game board, and connection/token cleanup. All16 fail against parent c767337. Existing malformed-input recovery and valid-move tests remain in the suite with an explicit authorized-user stub; the new tests exercise real authorization.
+
+Revocation is checked at these activity boundaries; no idle timer or instantaneous cross-process disconnect is claimed. A mutation racing immediately after an authorization check is outside this check's atomic boundary. No new background service or polling schedule was introduced. All backend replicas must run this enforcement; old-code rollback removes it. Real-network, deployed multiplayer and physical-device acceptance remain separate gates.

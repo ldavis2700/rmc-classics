@@ -11,6 +11,8 @@ import httpx
 import motor.motor_asyncio
 from mongomock_motor import AsyncMongoMockClient
 import pytest
+from unittest.mock import AsyncMock
+from test_battle_websocket_unit import playing_room
 
 
 @pytest.fixture
@@ -36,6 +38,64 @@ def server(monkeypatch):
 
 def payload(password, email="password-fixture@example.com"):
     return dict(email=email, password=password, name="Boundary Player", accepted_terms=True)
+
+
+@pytest.mark.parametrize("state", ["deleted", "disabled", "terms", "rotated"])
+@pytest.mark.parametrize("phase", ["connect", "message", "broadcast", "malformed"])
+def test_battle_revoked_accounts_receive_no_further_state_or_moves(server, state, phase):
+    async def run():
+        await seed_startup_accounts(server, False)
+        uid = "startup-player"
+        session = "synthetic-session" if state == "rotated" else None
+        if session:
+            await server.db.users.update_one({"id": uid}, {"$set": {
+                "role": "moderation_operator", "operator_session_id": session}})
+        token = server.create_access_token(uid, "startup-player@example.com", session)
+        room = playing_room()
+        room["host_id"] = uid
+        server._battle_rooms["ABC123"] = room
+        before = deepcopy(room)
+
+        async def revoke():
+            if state == "deleted":
+                await server.db.users.delete_one({"id": uid})
+            else:
+                field, value = {"disabled": ("disabled", True), "terms": ("terms_version", "old"),
+                                "rotated": ("operator_session_id", "replacement-session")}[state]
+                await server.db.users.update_one({"id": uid}, {"$set": {field: value}})
+
+        class Socket:
+            def __init__(self):
+                self.accept = AsyncMock()
+                self.close = AsyncMock()
+                self.sent = []
+                self.received = False
+
+            async def send_json(self, message):
+                self.sent.append(deepcopy(message))
+
+            async def receive_json(self):
+                if self.received:
+                    raise server.WebSocketDisconnect()
+                self.received = True
+                await revoke()
+                if phase == "malformed":
+                    raise ValueError("synthetic invalid JSON")
+                if phase == "broadcast":
+                    await server.broadcast_battle_state("ABC123")
+                    raise server.WebSocketDisconnect()
+                return {"type": "move", "col": 2}
+
+        socket = Socket()
+        if phase == "connect":
+            await revoke()
+        await server.ws_battle(socket, "ABC123", token)
+        socket.close.assert_awaited_once_with(code=4403 if state == "terms" else 4401)
+        assert len(socket.sent) == (0 if phase == "connect" else 1)
+        assert room == before
+        assert not server._battle_connections.get("ABC123")
+        assert socket not in server._battle_tokens
+    asyncio.run(run())
 
 
 @pytest.mark.parametrize("password", ["a" * 73, "é" * 37, "🔐" * 19, "a" * 71 + "é"])

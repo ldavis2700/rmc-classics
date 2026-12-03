@@ -750,6 +750,23 @@ BATTLE_ROWS = 6
 BATTLE_COLS = 7
 _battle_rooms: Dict[str, Dict[str, Any]] = {}
 _battle_connections: Dict[str, set] = {}  # room_id -> set of WebSocket
+_battle_tokens: Dict[WebSocket, str] = {}
+
+
+async def battle_socket_user(websocket: WebSocket, token: str):
+    """Use the HTTP account/session policy before any battle data or action."""
+    try:
+        return await get_current_user(
+            websocket, HTTPAuthorizationCredentials(scheme="Bearer", credentials=token)
+        )
+    except HTTPException as exc:
+        await websocket.close(code=4403 if exc.status_code == 403 else 4401)
+    except KeyError:
+        await websocket.close(code=4401)
+    except Exception:
+        # Fail closed on unavailable account state; never log query-string tokens.
+        await websocket.close(code=1011)
+    return None
 
 
 async def broadcast_battle_state(room_id: str):
@@ -763,11 +780,16 @@ async def broadcast_battle_state(room_id: str):
     dead = []
     for ws in list(conns):
         try:
+            token = _battle_tokens.get(ws)
+            if not token or not await battle_socket_user(ws, token):
+                dead.append(ws)
+                continue
             await ws.send_json(payload)
         except Exception:
             dead.append(ws)
     for ws in dead:
         conns.discard(ws)
+        _battle_tokens.pop(ws, None)
 
 
 def _empty_board():
@@ -975,12 +997,10 @@ async def ws_battle(websocket: WebSocket, room_id: str, token: str = Query(None)
     if not token:
         await websocket.close(code=4401)
         return
-    try:
-        payload = pyjwt.decode(token, get_jwt_secret(), algorithms=[JWT_ALGORITHM])
-        user_id = payload["sub"]
-    except Exception:
-        await websocket.close(code=4401)
+    user = await battle_socket_user(websocket, token)
+    if not user:
         return
+    user_id = user["id"]
     rid = room_id.upper()
     room = _battle_rooms.get(rid)
     if not room:
@@ -992,6 +1012,7 @@ async def ws_battle(websocket: WebSocket, room_id: str, token: str = Query(None)
         return
     conns = _battle_connections.setdefault(rid, set())
     conns.add(websocket)
+    _battle_tokens[websocket] = token
     try:
         # send initial state
         await websocket.send_json({"type": "state", "room": _public_room(room)})
@@ -999,8 +1020,12 @@ async def ws_battle(websocket: WebSocket, room_id: str, token: str = Query(None)
             try:
                 data = await websocket.receive_json()
             except ValueError:
+                if not await battle_socket_user(websocket, token):
+                    break
                 await websocket.send_json({"type": "error", "detail": "Invalid message"})
                 continue
+            if not await battle_socket_user(websocket, token):
+                break
             if not isinstance(data, dict):
                 await websocket.send_json({"type": "error", "detail": "Invalid message"})
                 continue
@@ -1048,6 +1073,7 @@ async def ws_battle(websocket: WebSocket, room_id: str, token: str = Query(None)
         logger.warning("WS battle error: %s", e)
     finally:
         conns.discard(websocket)
+        _battle_tokens.pop(websocket, None)
 
 
 @api.post("/battle/{room_id}/rematch")
