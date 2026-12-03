@@ -101,3 +101,80 @@ def test_legacy_long_password_can_login_and_delete_without_rehash(server):
             assert await server.db.users.count_documents({}) == 0
             assert (await client.get("/api/auth/me", headers=headers)).status_code == 401
     asyncio.run(run())
+
+
+async def seed_startup_accounts(server, existing_operator):
+    """Synthetic established player and optionally a configured operator."""
+    player = {
+        "id": "startup-player", "email": "startup-player@example.com",
+        "name": "Established Player", "password_hash": server.hash_password("player-fixture-password"),
+        "xp": 123, "total_wins": 7, "stats": {"chess": {"wins": 7}},
+        "terms_accepted_at": "2026-01-01T00:00:00+00:00", "terms_version": server.TERMS_VERSION,
+    }
+    await server.db.users.insert_one(player)
+    if existing_operator:
+        await server.db.users.insert_one({
+            **player, "_id": "operator-record", "id": "startup-operator",
+            "email": "startup-operator@example.com", "role": "moderation_operator",
+            "password_hash": server.hash_password("old-operator-fixture"), "disabled": True,
+        })
+    await server.db.game_events.insert_one({"id": "preserved-event", "user_id": player["id"], "score": 7})
+
+
+async def database_snapshot(db):
+    return {
+        name: {
+            "documents": deepcopy(await db[name].find({}).sort("_id", 1).to_list(length=None)),
+            "indexes": deepcopy(await db[name].index_information()),
+        }
+        for name in sorted(await db.list_collection_names())
+    }
+
+
+@pytest.mark.parametrize("existing_operator", [False, True])
+@pytest.mark.parametrize("password", ["a" * 73, "é" * 37, "🔐" * 19, "a" * 71 + "é"])
+def test_invalid_operator_startup_preserves_database(server, monkeypatch, existing_operator, password):
+    async def run():
+        await seed_startup_accounts(server, existing_operator)
+        before = await database_snapshot(server.db)
+        monkeypatch.setenv("ADMIN_EMAIL", "startup-operator@example.com")
+        monkeypatch.setenv("ADMIN_PASSWORD", password)
+        with pytest.raises(RuntimeError, match="^ADMIN_PASSWORD must not exceed 72 UTF-8 bytes$"):
+            await server.startup()
+        # Includes hashes, account metadata, event records, indexes and collection names.
+        assert await database_snapshot(server.db) == before
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("existing_operator", [False, True])
+@pytest.mark.parametrize("password", ["a" * 72, "é" * 36, "🔐" * 18, " " + "a" * 70 + " "])
+def test_boundary_operator_startup_provisions_usable_credentials(server, monkeypatch, existing_operator, password):
+    async def run():
+        await seed_startup_accounts(server, existing_operator)
+        player_before = deepcopy(await server.db.users.find_one({"id": "startup-player"}))
+        event_before = deepcopy(await server.db.game_events.find_one({"id": "preserved-event"}))
+        monkeypatch.setenv("ADMIN_EMAIL", "startup-operator@example.com")
+        monkeypatch.setenv("ADMIN_PASSWORD", password)
+        await server.startup()
+        operator = await server.db.users.find_one({"email": "startup-operator@example.com"})
+        assert operator["role"] == "moderation_operator" and operator["disabled"] is False
+        assert bcrypt.checkpw(password.encode(), operator["password_hash"].encode())
+        if existing_operator:
+            assert operator["id"] == "startup-operator" and operator["xp"] == 123
+        else:
+            assert operator["provisioned_by_config"] is True
+        assert await server.db.users.count_documents({}) == 2
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app), base_url="http://test") as client:
+            old = await client.post("/api/auth/login", json=payload("old-operator-fixture", operator["email"]))
+            assert old.status_code == 401 and "token" not in old.json()
+            logged = await client.post("/api/auth/login", json=payload(password, operator["email"]))
+            assert logged.status_code == 200 and "password_hash" not in logged.json()["user"]
+            headers = {"Authorization": "Bearer " + logged.json()["token"]}
+            assert (await client.get("/api/safety/moderation/reports", headers=headers)).status_code == 200
+            player_login = await client.post("/api/auth/login", json=payload("player-fixture-password", player_before["email"]))
+            assert player_login.status_code == 200
+            player_headers = {"Authorization": "Bearer " + player_login.json()["token"]}
+            assert (await client.get("/api/safety/moderation/reports", headers=player_headers)).status_code == 403
+        assert await server.db.users.find_one({"id": "startup-player"}) == player_before
+        assert await server.db.game_events.find_one({"id": "preserved-event"}) == event_before
+    asyncio.run(run())

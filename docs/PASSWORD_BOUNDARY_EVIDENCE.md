@@ -20,4 +20,12 @@ Five startup tests pass using the actual extracted startup/validation functions 
 
 Deployment impact: a backend configured with an oversized ADMIN_PASSWORD will refuse startup until an authorized operator supplies a compliant value. This has not been checked against production configuration; no secret was read or rotated. Do not silently truncate or normalize the setting. Legacy account login/deletion verification remains unchanged.
 
-Provider deployment, signed-device tests and Apple release evidence remain separate gates. These startup tests are isolated function tests, not deployed acceptance.
+## Full-app operator startup regression coverage
+
+The existing in-process HTTP suite now runs 25 cases, including 16 operator-startup scenarios against the actual FastAPI application with isolated in-memory MongoDB. Eight oversized ASCII/accent/emoji/mixed cases cover both missing and existing operator accounts. Rejected startup preserves the complete seeded database snapshot: account hashes and metadata, game-event records, indexes and collection names. Removing the guard makes all eight rejection cases fail.
+
+Eight valid-boundary scenarios cover new and existing operators with 72-byte ASCII/accent/emoji and space-padded passwords. Startup provisions usable credentials without changing the established player's record or game event. Old operator credentials are rejected; the exact configured password logs in, and its token can access moderation. The ordinary player's unchanged password still logs in, but that token receives HTTP403 from moderation. Existing operator identity and XP remain intact; new accounts are marked as configuration-provisioned. All fixtures are synthetic; dotenv loading and external MongoDB construction are intercepted before importing the app.
+
+The existing PR workflow already runs this HTTP test file; no additional workflow or service is required. Local suite: 25 passed. Hosted acceptance of this test expansion must be recorded against its commit separately.
+
+Provider deployment, signed-device tests and Apple release evidence remain separate gates. In-process tests and unsigned build checks do not establish deployed or physical-device acceptance.
