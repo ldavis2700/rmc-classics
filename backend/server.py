@@ -1571,6 +1571,8 @@ def validate_startup_configuration():
         raise RuntimeError("ADMIN_EMAIL and ADMIN_PASSWORD must be configured together")
     if admin_email and len(admin_password) < 12:
         raise RuntimeError("ADMIN_PASSWORD must be at least 12 characters")
+    if admin_email and len(admin_password.encode("utf-8")) > 72:
+        raise RuntimeError("ADMIN_PASSWORD must not exceed 72 UTF-8 bytes")
 
 
 @app.on_event("startup")

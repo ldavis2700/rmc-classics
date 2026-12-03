@@ -41,6 +41,27 @@ class StartupConfigurationTests(unittest.TestCase):
             with self.subTest(settings=list(settings)):
                 self.assert_startup_rejected({'JWT_SECRET': 'fixture-secret', **settings}, 'ADMIN_')
 
+    def test_oversized_operator_password_rejected_before_database(self):
+        for password in ("a" * 73, "é" * 37, "🔐" * 19, "a" * 71 + "é"):
+            with self.subTest(byte_length=len(password.encode("utf-8"))):
+                env = {"JWT_SECRET": "fixture-secret", "ADMIN_EMAIL": "operator@example.invalid",
+                       "ADMIN_PASSWORD": password}
+                with patch.dict(os.environ, env, clear=True):
+                    with self.assertRaisesRegex(RuntimeError, "72 UTF-8 bytes") as caught:
+                        asyncio.run(namespace["startup"]())
+                    self.assertNotIn(password, str(caught.exception))
+                    self.assertEqual(os.environ["ADMIN_PASSWORD"], password)
+
+    def test_operator_byte_boundary_is_accepted_without_normalization(self):
+        for password in ("a" * 72, "é" * 36, "🔐" * 18, "a" * 70 + "é",
+                         " fixture-password "):
+            with self.subTest(byte_length=len(password.encode("utf-8"))):
+                env = {"JWT_SECRET": "fixture-secret", "ADMIN_EMAIL": "operator@example.invalid",
+                       "ADMIN_PASSWORD": password}
+                with patch.dict(os.environ, env, clear=True):
+                    namespace["validate_startup_configuration"]()
+                    self.assertEqual(os.environ["ADMIN_PASSWORD"], password)
+
     def test_valid_configuration_preserves_exact_secret(self):
         secret = ' fixture-secret-with-preserved-whitespace '
         for operator in ({}, {'ADMIN_EMAIL': 'operator@example.invalid',
