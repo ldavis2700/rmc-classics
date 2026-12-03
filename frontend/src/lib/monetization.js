@@ -10,6 +10,26 @@ export const MONETIZATION = {
   affiliateUrl: process.env.REACT_APP_AFFILIATE_URL || "",
 };
 
+/** Select only the explicitly enabled campaign; invalid sponsors do not activate affiliates. */
+export function getActiveCampaign(config = MONETIZATION) {
+  const type = config.sponsorEnabled === true
+    ? "sponsor"
+    : config.affiliateEnabled === true ? "affiliate" : null;
+  if (!type) return null;
+  const name = typeof config[type + "Name"] === "string" ? config[type + "Name"].trim() : "";
+  const rawUrl = config[type + "Url"];
+  if (!name || typeof rawUrl !== "string" || /[\u0000-\u001f\u007f\\]/.test(rawUrl)) return null;
+  const url = rawUrl.trim();
+  if (!/^https:\/\//i.test(url)) return null;
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol !== "https:" || !parsed.hostname || parsed.username || parsed.password) return null;
+    return { type, name, copy: typeof config[type + "Copy"] === "string" ? config[type + "Copy"] : "", url: parsed.href };
+  } catch {
+    return null;
+  }
+}
+
 const AD_PREFERENCE_KEY = "rmc_ad_preference_v1";
 
 export function getAdPreference() {

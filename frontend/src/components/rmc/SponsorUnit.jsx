@@ -1,15 +1,11 @@
 import { useEffect } from "react";
 import { Link } from "react-router-dom";
 import { ExternalLink, Handshake } from "lucide-react";
-import { MONETIZATION, getAdPreference } from "@/lib/monetization";
+import { getActiveCampaign, getAdPreference } from "@/lib/monetization";
 import { trackEvent } from "@/lib/analytics";
 
 export default function SponsorUnit({ placement = "home" }) {
-  const campaign = MONETIZATION.sponsorEnabled
-    ? { type: "sponsor", name: MONETIZATION.sponsorName, copy: MONETIZATION.sponsorCopy, url: MONETIZATION.sponsorUrl }
-    : MONETIZATION.affiliateEnabled
-      ? { type: "affiliate", name: MONETIZATION.affiliateName, copy: MONETIZATION.affiliateCopy, url: MONETIZATION.affiliateUrl }
-      : null;
+  const campaign = getActiveCampaign();
 
   useEffect(() => {
     if (!campaign?.name || !campaign?.url) return;
