@@ -2,6 +2,7 @@ import importlib.util
 import ast
 import asyncio
 import json
+from io import BytesIO
 from pathlib import Path
 import tempfile
 import unittest
@@ -68,8 +69,35 @@ class ReleaseEndpointGuardTests(unittest.TestCase):
 
     def test_network_failure_is_not_success(self):
         with patch.object(gate, 'build_opener') as opener:
-            opener.return_value.open.side_effect = gate.URLError('unavailable')
-            with self.assertRaises(gate.GateError): gate.fetch(ORIGIN)
+            opener.return_value.open.side_effect = gate.URLError('private-network-detail')
+            with self.assertRaises(gate.GateError) as caught:
+                gate.fetch(ORIGIN)
+            self.assertEqual(str(caught.exception), 'Endpoint request failed (URLError)')
+
+    def test_http_failure_reports_only_status(self):
+        for status in (401, 403, 404, 429, 500, 503):
+            with self.subTest(status=status), patch.object(gate, 'build_opener') as opener:
+                body = BytesIO(b'private-response-body')
+                opener.return_value.open.side_effect = gate.HTTPError(
+                    ORIGIN + '/?token=private-query', status, 'private-reason',
+                    {'Location': 'https://private.example/?token=secret',
+                     'Set-Cookie': 'private-cookie'}, body)
+                with self.assertRaises(gate.GateError) as caught:
+                    gate.fetch(ORIGIN)
+                self.assertEqual(str(caught.exception), f'Endpoint request failed (HTTP {status})')
+                self.assertEqual(body.tell(), 0)
+
+    def test_redirect_failure_does_not_disclose_destination(self):
+        with patch.object(gate, 'build_opener') as opener:
+            def redirect(*args, **kwargs):
+                gate.NoRedirect().redirect_request(
+                    None, None, 302, 'private-reason', {},
+                    'https://private.example/?token=secret')
+            opener.return_value.open.side_effect = redirect
+            with self.assertRaises(gate.GateError) as caught:
+                gate.fetch(ORIGIN)
+            self.assertEqual(str(caught.exception),
+                             'Redirect rejected; verify the canonical deployment route')
 
     def test_matching_source_still_does_not_prove_provider_or_resubmission(self):
         expected = gate.candidate_backend_fingerprint()

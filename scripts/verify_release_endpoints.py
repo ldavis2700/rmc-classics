@@ -55,7 +55,11 @@ def fetch(url):
             if len(body) > MAX_BYTES:
                 raise GateError('Response exceeds the preflight size limit')
             return response.headers.get_content_type(), body.decode('utf-8')
-    except (HTTPError, URLError, TimeoutError, UnicodeError) as exc:
+    except HTTPError as exc:
+        # Numeric status distinguishes access/routing failures without exposing
+        # response bodies, headers, reason phrases, or redirect destinations.
+        raise GateError(f'Endpoint request failed (HTTP {exc.code})') from exc
+    except (URLError, TimeoutError, UnicodeError) as exc:
         # Do not print response bodies, headers, or potentially sensitive redirects.
         raise GateError(f'Endpoint request failed ({type(exc).__name__})') from exc
 
