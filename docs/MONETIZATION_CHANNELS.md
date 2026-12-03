@@ -56,3 +56,11 @@ Run `node --test tests/test_campaign_configuration.mjs` for the configuration re
 ## Founding pilot override safety
 
 Home and Support RMC share the validated `MONETIZATION.foundingPilotUrl`. An absent, blank, malformed, non-HTTPS or credential-bearing override falls back to the existing `https://rmc-classics-founding-pilot-ashy.vercel.app/` interest pilot. Control characters and backslashes are rejected. Valid absolute HTTPS overrides are normalized while retaining path, query and fragment. This validates syntax only; operators must still verify destination ownership, content, redirects and approval before changing configuration. No automatic navigation, request or checkout is added. Campaign URL validation shares the same parser and retains its separate null/inquiry fallback.
+
+## Rendered pilot-link regression checks
+
+Run `cd frontend && CI=true npm test -- --watchAll=false --runInBand --testPathPattern=Pilot.links.test.jsx`. PR validation runs this suite alongside the existing campaign-rendering checks.
+
+The suite renders the real Home and Support RMC pages with real configuration-module evaluation for missing, script, credential-bearing, insecure and valid HTTPS overrides. It verifies the rendered URL and new-tab protection, no automatic outbound click event or window opening, explicit-click attribution, and unchanged advertising preference. Home's existing offer-view impression, saved control cohort, saved dismissal, dismissal across remount and signed-in click attribution are preserved.
+
+Decorative components, authentication, sound and analytics are mocked; link default navigation is prevented. These React/jsdom checks do not prove external destination reachability, real browser navigation, consented analytics delivery, purchase behavior, deployment or signed-device acceptance.

@@ -82,6 +82,12 @@ jobs:
           CI: 'true'
         run: npm test -- --watchAll=false --runInBand --testPathPattern=SponsorUnit.test.jsx
 
+      - name: Verify rendered pilot interest links
+        working-directory: frontend
+        env:
+          CI: 'true'
+        run: npm test -- --watchAll=false --runInBand --testPathPattern=Pilot.links.test.jsx
+
       - name: Verify API request timeout
         working-directory: frontend
         run: node scripts/verify-api-timeout.mjs
