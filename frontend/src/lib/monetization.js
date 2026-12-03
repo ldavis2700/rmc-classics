@@ -1,5 +1,20 @@
+const DEFAULT_FOUNDING_PILOT_URL = "https://rmc-classics-founding-pilot-ashy.vercel.app/";
+
+function validatedHttpsUrl(rawUrl) {
+  if (typeof rawUrl !== "string" || /[\u0000-\u001f\u007f\\]/.test(rawUrl)) return null;
+  const url = rawUrl.trim();
+  if (!/^https:\/\//i.test(url)) return null;
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol !== "https:" || !parsed.hostname || parsed.username || parsed.password) return null;
+    return parsed.href;
+  } catch {
+    return null;
+  }
+}
+
 export const MONETIZATION = {
-  foundingPilotUrl: process.env.REACT_APP_FOUNDING_PILOT_URL || "https://rmc-classics-founding-pilot-ashy.vercel.app/",
+  foundingPilotUrl: validatedHttpsUrl(process.env.REACT_APP_FOUNDING_PILOT_URL) || DEFAULT_FOUNDING_PILOT_URL,
   sponsorEnabled: process.env.REACT_APP_SPONSOR_ENABLED === "true",
   sponsorName: process.env.REACT_APP_SPONSOR_NAME || "",
   sponsorCopy: process.env.REACT_APP_SPONSOR_COPY || "",
@@ -17,17 +32,9 @@ export function getActiveCampaign(config = MONETIZATION) {
     : config.affiliateEnabled === true ? "affiliate" : null;
   if (!type) return null;
   const name = typeof config[type + "Name"] === "string" ? config[type + "Name"].trim() : "";
-  const rawUrl = config[type + "Url"];
-  if (!name || typeof rawUrl !== "string" || /[\u0000-\u001f\u007f\\]/.test(rawUrl)) return null;
-  const url = rawUrl.trim();
-  if (!/^https:\/\//i.test(url)) return null;
-  try {
-    const parsed = new URL(url);
-    if (parsed.protocol !== "https:" || !parsed.hostname || parsed.username || parsed.password) return null;
-    return { type, name, copy: typeof config[type + "Copy"] === "string" ? config[type + "Copy"] : "", url: parsed.href };
-  } catch {
-    return null;
-  }
+  const url = validatedHttpsUrl(config[type + "Url"]);
+  if (!name || !url) return null;
+  return { type, name, copy: typeof config[type + "Copy"] === "string" ? config[type + "Copy"] : "", url };
 }
 
 const AD_PREFERENCE_KEY = "rmc_ad_preference_v1";

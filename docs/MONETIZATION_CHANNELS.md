@@ -52,3 +52,7 @@ Prior candidate 321e8aa native artifacts were verified to target `https://rmccla
 Campaign links require an explicitly enabled campaign, a nonblank name, and an absolute HTTPS URL without embedded username/password, control characters or backslashes. Invalid or incomplete configuration shows the inquiry card and emits no campaign impression. Sponsor precedence is preserved: an enabled but invalid sponsor does not silently activate an affiliate. URL validation does not verify destination ownership, content, redirects, approval or conversions; those remain release checks. No campaign was enabled by this change.
 
 Run `node --test tests/test_campaign_configuration.mjs` for the configuration regression suite; it is included in PR validation. Rendered browser/device acceptance remains separate.
+
+## Founding pilot override safety
+
+Home and Support RMC share the validated `MONETIZATION.foundingPilotUrl`. An absent, blank, malformed, non-HTTPS or credential-bearing override falls back to the existing `https://rmc-classics-founding-pilot-ashy.vercel.app/` interest pilot. Control characters and backslashes are rejected. Valid absolute HTTPS overrides are normalized while retaining path, query and fragment. This validates syntax only; operators must still verify destination ownership, content, redirects and approval before changing configuration. No automatic navigation, request or checkout is added. Campaign URL validation shares the same parser and retains its separate null/inquiry fallback.
