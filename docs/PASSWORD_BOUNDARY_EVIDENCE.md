@@ -60,3 +60,12 @@ Eighteen additional TestClient cases exercise FastAPI routing, Starlette WebSock
 Eight connected-session cases revoke deleted/disabled/stale-Terms/rotated-operator accounts after the initial state message, then trigger either a move or an outbound broadcast. Each receives the expected close frame, receives no subsequent state, leaves the board unchanged and cleans connection/token references. A healthy-player case verifies malformed JSON recovery, ping/pong, exactly one valid move and normal disconnect cleanup.
 
 These tests use real in-process ASGI WebSocket messages, not a TCP listener, deployed endpoint or native device. They do not establish idle disconnect timing, cross-process room delivery, production latency or capacity. Existing workflows already run the expanded HTTP test file; no new service or workflow is needed.
+
+
+## Two connected players and scoring isolation — December 2, 2026
+
+Eight additional ASGI cases keep both players connected while revoking the guest account/session before the host's move. Deleted, disabled, stale-Terms and rotated-operator cases are each exercised for an ordinary move and a winning move. The healthy host receives exactly the expected board update; the revoked guest receives a close frame instead of state. The connection/token registries retain only the healthy peer until normal disconnect.
+
+The board changes by one cell and the move counter by one. Healthy-host connect4 plays/wins and total plays/wins are zero for ordinary moves and one for the terminal win. A subsequent ping succeeds; a repeat move receives Not your turn or Battle not active, leaving the complete host account record and board unchanged. This proves connection isolation and no duplicate application in these ordered scenarios; it does not prove concurrent scoring across processes or award correctness after an infrastructure crash. An ordinary game still waits for the other player's turn; no replacement-player or automatic-forfeit behavior is asserted.
+
+Focused local result:8 passed,60 existing HTTP cases deselected (previous candidate's full hosted checks passed). Synthetic in-process ASGI and in-memory MongoDB only. No production account mutation, deployment or signed-device evidence.

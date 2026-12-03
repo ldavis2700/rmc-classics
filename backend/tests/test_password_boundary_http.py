@@ -149,6 +149,73 @@ def test_battle_asgi_valid_player_recovers_and_moves_once(server):
 
 
 @pytest.mark.parametrize("state", ["deleted", "disabled", "terms", "rotated"])
+@pytest.mark.parametrize("winning_move", [False, True])
+def test_battle_two_peers_isolate_revocation_and_apply_result_once(server, state, winning_move):
+    with TestClient(server.app) as client:
+        host, host_token, room = asgi_battle_player(server, client)
+        guest_response = client.post("/api/auth/register", json=payload(
+            "guest-fixture-password", "guest-fixture@example.com"))
+        assert guest_response.status_code == 200
+        guest = guest_response.json()["user"]
+        guest_token = guest_response.json()["token"]
+        room["guest_id"] = guest["id"]
+        async def guest_fields(fields):
+            await server.db.users.update_one({"id": guest["id"]}, {"$set": fields})
+        if state == "rotated":
+            client.portal.call(guest_fields, {"role": "moderation_operator", "operator_session_id": "before"})
+            guest_token = server.create_access_token(guest["id"], guest["email"], "before")
+        if winning_move:
+            room["board"][5] = [1, 1, 1, 0, 2, 2, 2]
+            room["moves"] = 6
+        before_board = deepcopy(room["board"])
+        with client.websocket_connect("/api/ws/battle/ABC123?token=" + host_token) as healthy:
+            assert healthy.receive_json()["type"] == "state"
+            with client.websocket_connect("/api/ws/battle/ABC123?token=" + guest_token) as revoked:
+                assert revoked.receive_json()["type"] == "state"
+                assert len(server._battle_connections["ABC123"]) == 2
+                async def revoke_guest():
+                    if state == "deleted":
+                        await server.db.users.delete_one({"id": guest["id"]})
+                    else:
+                        field, value = {"disabled": ("disabled", True), "terms": ("terms_version", "old"),
+                                        "rotated": ("operator_session_id", "after")}[state]
+                        await guest_fields({field: value})
+                client.portal.call(revoke_guest)
+                healthy.send_json({"type": "move", "col": 3})
+                state_message = healthy.receive_json()
+                assert state_message["type"] == "state"
+                with pytest.raises(WebSocketDisconnect) as caught:
+                    revoked.receive_json()
+                assert caught.value.code == (4403 if state == "terms" else 4401)
+                assert len(server._battle_connections["ABC123"]) == 1
+                assert len(server._battle_tokens) == 1
+                expected_board = deepcopy(before_board)
+                expected_board[5][3] = 1
+                assert room["board"] == expected_board
+                assert room["moves"] == (7 if winning_move else 1)
+                assert room["status"] == ("ended" if winning_move else "playing")
+                async def account_snapshot():
+                    return deepcopy(await server.db.users.find_one({"id": host["id"]}))
+                account = client.portal.call(account_snapshot)
+                assert account["stats"]["connect4"]["plays"] == int(winning_move)
+                assert account["stats"]["connect4"]["wins"] == int(winning_move)
+                assert account["total_plays"] == int(winning_move)
+                assert account["total_wins"] == int(winning_move)
+                # The healthy connection remains usable, but cannot replay a move
+                # after victory or while waiting for the other player's turn.
+                healthy.send_json({"type": "ping"})
+                assert healthy.receive_json() == {"type": "pong"}
+                healthy.send_json({"type": "move", "col": 3})
+                assert healthy.receive_json() == {"type": "error", "detail": (
+                    "Battle not active" if winning_move else "Not your turn")}
+                assert room["board"] == expected_board
+                assert room["moves"] == (7 if winning_move else 1)
+                assert client.portal.call(account_snapshot) == account
+    assert not server._battle_connections.get("ABC123")
+    assert not server._battle_tokens
+
+
+@pytest.mark.parametrize("state", ["deleted", "disabled", "terms", "rotated"])
 @pytest.mark.parametrize("phase", ["connect", "message", "broadcast", "malformed"])
 def test_battle_revoked_accounts_receive_no_further_state_or_moves(server, state, phase):
     async def run():
