@@ -24,6 +24,12 @@ function wsUrlFor(roomId) {
 export default function BattlePlay() {
   const { roomId } = useParams();
   const { user } = useAuth();
+  // Route/account changes must discard the previous room's state and effects.
+  return <BattleSession key={JSON.stringify([roomId, user?.id])} roomId={roomId} user={user} />;
+}
+
+function BattleSession({ roomId, user }) {
+  const userId = user?.id;
   const navigate = useNavigate();
   const [room, setRoom] = useState(null);
   const [error, setError] = useState(null);
@@ -33,6 +39,11 @@ export default function BattlePlay() {
   const [rematchBusy, setRematchBusy] = useState(false);
   const wsRef = useRef(null);
   const pollRef = useRef(null);
+  const active = useRef(false);
+  useEffect(() => {
+    active.current = true;
+    return () => { active.current = false; };
+  }, []);
 
   const isHost = room && user && room.host_id === user.id;
   const isGuest = room && user && room.guest_id === user.id;
@@ -41,8 +52,10 @@ export default function BattlePlay() {
   const fetchRoom = useCallback(async () => {
     try {
       const { data } = await api.get(`/battle/${roomId}`);
+      if (!active.current) return;
       setRoom(data);
     } catch (e) {
+      if (!active.current) return;
       setError(formatApiErrorDetail(e.response?.data?.detail) || "Battle not found");
       if (pollRef.current) clearInterval(pollRef.current);
     }
@@ -50,17 +63,21 @@ export default function BattlePlay() {
 
   // Initial join
   useEffect(() => {
-    if (!user) return;
+    if (!userId) return;
+    let cancelled = false;
     (async () => {
       try {
         const { data } = await api.post(`/battle/${roomId}/join`);
+        if (cancelled) return;
         setRoom(data);
         setJoined(true);
       } catch (e) {
+        if (cancelled) return;
         setError(formatApiErrorDetail(e.response?.data?.detail) || "Cannot join battle");
       }
     })();
-  }, [roomId, user]);
+    return () => { cancelled = true; };
+  }, [roomId, userId]);
 
   // WebSocket connection
   useEffect(() => {
@@ -75,6 +92,7 @@ export default function BattlePlay() {
           setWsOpen(true);
         };
         ws.onmessage = (ev) => {
+          if (cancelled) return;
           try {
             const msg = JSON.parse(ev.data);
             if (msg.type === "state" && msg.room) setRoom(msg.room);
@@ -82,8 +100,8 @@ export default function BattlePlay() {
           } catch (e) { /* ignore */ }
         };
         ws.onclose = () => {
-          setWsOpen(false);
           if (cancelled) return;
+          setWsOpen(false);
           // start polling fallback
           if (!pollRef.current) {
             pollRef.current = setInterval(() => {
@@ -128,8 +146,10 @@ export default function BattlePlay() {
     }
     try {
       const { data } = await api.post(`/battle/${roomId}/move`, { col });
+      if (!active.current) return;
       setRoom(data);
     } catch (e) {
+      if (!active.current) return;
       toast.error(formatApiErrorDetail(e.response?.data?.detail));
     }
   };
@@ -177,11 +197,13 @@ export default function BattlePlay() {
     sfx.click();
     try {
       const { data } = await api.post(`/battle/${roomId}/rematch`);
+      if (!active.current) return;
       navigate(`/battle/${data.id}`);
     } catch (e) {
+      if (!active.current) return;
       toast.error(formatApiErrorDetail(e.response?.data?.detail));
     } finally {
-      setRematchBusy(false);
+      if (active.current) setRematchBusy(false);
     }
   };
 
@@ -333,3 +355,4 @@ function PlayerCard({ label, name, color, active, you }) {
     </div>
   );
 }
+
