@@ -784,6 +784,12 @@ async def broadcast_battle_state(room_id: str):
             if not token or not await battle_socket_user(ws, token):
                 dead.append(ws)
                 continue
+            # Account lookup can yield while blocking/deletion removes the room.
+            # Reusing the ID must not deliver the previous room's state.
+            if _battle_rooms.get(room_id) is not room:
+                dead.append(ws)
+                await ws.close(code=4404)
+                continue
             await ws.send_json(payload)
         except Exception:
             dead.append(ws)
