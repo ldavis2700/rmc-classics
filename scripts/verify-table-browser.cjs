@@ -38,6 +38,81 @@ async function api(endpoint, token, body) {
   assert(response.ok, `${endpoint}: ${response.status} ${JSON.stringify(data)}`);
   return data;
 }
+
+async function verifyBattleJoinNavigation(browser) {
+  const email = `battle-navigation-${crypto.randomUUID()}@example.com`;
+  const registered = await api("/auth/register", null, {
+    name: "Disposable Battle Player", email, password, accepted_terms: true,
+  });
+  const context = await browser.newContext({ viewport: { width: 390, height: 844 } });
+  const pending = [], routeErrors = [];
+  let heldPath = null;
+  await context.route("**/*", async route => {
+    const request = route.request(), url = new URL(request.url());
+    if (url.origin !== new URL(base).origin) return route.abort();
+    if (url.pathname !== heldPath || request.method() !== "POST") return route.continue();
+    try {
+      const response = await route.fetch();
+      assert.equal(response.status(), 200, "Held join must succeed against the real backend");
+      pending.push({ route, response, released: false });
+    } catch (error) { routeErrors.push(error.message); await route.abort(); }
+  });
+  const page = await context.newPage();
+  page.setDefaultTimeout(10000);
+  page.on("pageerror", error => errors.push(error.message));
+  // Exercise BrowserRouter's history listener while retaining the same document.
+  const navigateWithinApp = pathname => page.evaluate(pathname => {
+    window.history.pushState({}, "", pathname);
+    window.dispatchEvent(new PopStateEvent("popstate"));
+  }, pathname);
+  try {
+    await page.goto(`${base}/login`);
+    await signIn(page, email);
+    await page.waitForURL(`${base}/profile`);
+    await page.evaluate(() => { window.__battleNavigationDocument = "retained"; });
+    for (const status of [200, 503]) {
+      const oldRoom = await api("/battle/create", registered.token, {});
+      const nextRoom = await api("/battle/create", registered.token, {});
+      heldPath = `/api/battle/${oldRoom.id}/join`;
+      const offset = pending.length;
+      await navigateWithinApp(`/battle/${oldRoom.id}`);
+      for (let i = 0; i < 100 && pending.length === offset && !routeErrors.length; i++) {
+        await page.waitForTimeout(20);
+      }
+      assert.deepEqual(routeErrors, []);
+      assert.equal(pending.length, offset + 1, "Old room join was intercepted");
+      assert(await page.getByText("LOADING BATTLE…", { exact: true }).isVisible());
+      await navigateWithinApp(`/battle/${nextRoom.id}`);
+      await page.waitForFunction(id => document.querySelector('[data-testid="battle-room-id"]')?.textContent === id, nextRoom.id);
+      const delivered = page.waitForResponse(r => new URL(r.url()).pathname === heldPath && r.request().method() === "POST");
+      const item = pending[offset];
+      item.released = true;
+      await item.route.fulfill(status === 200 ? { response: item.response } : {
+        status, contentType: "application/json", body: JSON.stringify({ detail: "Obsolete battle join fixture" }),
+      });
+      await delivered;
+      // Include the automatic rematch effect's 600ms navigation window.
+      await page.waitForTimeout(800);
+      assert.equal(await page.getByTestId("battle-room-id").textContent(), nextRoom.id);
+      assert.equal(new URL(page.url()).pathname, `/battle/${nextRoom.id}`);
+      assert.equal(await page.getByText("Obsolete battle join fixture", { exact: true }).count(), 0);
+      assert.equal(await page.evaluate(() => window.__battleNavigationDocument), "retained");
+    }
+    assert.deepEqual(routeErrors, []);
+    console.log("PASS: same-document battle navigation ignores delayed old join success and error against disposable API");
+  } finally {
+    for (const item of pending.filter(item => !item.released)) {
+      await item.route.abort().catch(() => {});
+    }
+    await context.close();
+    const deleted = await fetch(`${base}/api/auth/account`, {
+      method: "DELETE", headers: { "Content-Type": "application/json", Authorization: `Bearer ${registered.token}` },
+      body: JSON.stringify({ password }),
+    });
+    assert.equal(deleted.status, 200, "Disposable battle account cleanup");
+  }
+}
+
 async function verifyLoginAccountHelp(browser) {
   for (const filled of [false, true]) {
     const context = await browser.newContext({ viewport: { width: 390, height: 844 } });
@@ -2213,6 +2288,7 @@ async function clickMove(page, action) {
     if (process.env.RMC_VERIFY_CONFIGURED_ANALYTICS === "1") {
       await require("./verify-configured-analytics.cjs").verifyConfiguredAnalytics(browser, base);
     }
+    await verifyBattleJoinNavigation(browser);
     await verifyLoginAccountHelp(browser);
     await verifyRegistrationPasswordRetry(browser);
     await verifyGameHeaderControls(browser);
