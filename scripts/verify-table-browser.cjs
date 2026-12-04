@@ -39,6 +39,106 @@ async function api(endpoint, token, body) {
   return data;
 }
 
+
+async function verifyBattlePollRecovery(browser) {
+  for (const staleStatus of [200, 503]) {
+    const accounts = [];
+    const context = await browser.newContext({ viewport: { width: 390, height: 844 } });
+    const pending = [], routeErrors = [];
+    let pollPath = null, pollCount = 0;
+    try {
+      for (const role of ["host", "guest"]) {
+        const email = `battle-recovery-${role}-${crypto.randomUUID()}@example.com`;
+        accounts.push({ email, ...await api("/auth/register", null, {
+          name: `Recovery ${role}`, email, password, accepted_terms: true,
+        }) });
+      }
+      const room = await api("/battle/create", accounts[0].token, {});
+      await api(`/battle/${room.id}/join`, accounts[1].token, {});
+      pollPath = `/api/battle/${room.id}`;
+      await context.route("**/*", async route => {
+        const request = route.request(), url = new URL(request.url());
+        if (url.origin !== new URL(base).origin) return route.abort();
+        if (url.pathname !== pollPath || request.method() !== "GET") return route.continue();
+        pollCount += 1;
+        if (pollCount !== 1) return route.continue();
+        try {
+          const response = await route.fetch();
+          assert.equal(response.status(), 200);
+          assert.equal((await response.json()).moves, 0, "Held poll predates legal move");
+          pending.push({ route, response, released: false });
+        } catch (error) { routeErrors.push(error.message); await route.abort(); }
+      });
+      await context.addInitScript(() => {
+        const NativeSocket = window.WebSocket;
+        window.__battleRecovery = { rejectConnections: false, sockets: [], lastState: null };
+        window.WebSocket = class extends NativeSocket {
+          constructor(url, protocols) {
+            const target = new URL(url, location.href);
+            if (window.__battleRecovery.rejectConnections) {
+              // Real local server rejects this absent endpoint; no fake open/message events.
+              target.pathname = "/api/ws/disposable-recovery-unavailable";
+            }
+            super(target.href, protocols);
+            window.__battleRecovery.sockets.push(this);
+            this.addEventListener("message", event => {
+              try {
+                const message = JSON.parse(event.data);
+                if (message.type === "state") window.__battleRecovery.lastState = message.room;
+              } catch (_) {}
+            });
+          }
+        };
+      });
+      const page = await context.newPage();
+      page.setDefaultTimeout(10000);
+      page.on("pageerror", error => errors.push(error.message));
+      await page.goto(`${base}/login`);
+      await signIn(page, accounts[0].email);
+      await page.goto(`${base}/battle/${room.id}`);
+      await page.waitForFunction(id => window.__battleRecovery.lastState?.id === id, room.id);
+      await page.evaluate(() => {
+        window.__battleRecovery.rejectConnections = true;
+        for (const socket of window.__battleRecovery.sockets) socket.close();
+      });
+      for (let i = 0; i < 300 && pending.length === 0 && !routeErrors.length; i++) await page.waitForTimeout(20);
+      assert.deepEqual(routeErrors, []);
+      assert.equal(pending.length, 1, "Fallback poll was held during outage");
+      const moved = await api(`/battle/${room.id}/move`, accounts[0].token, { col: 0 });
+      assert.equal(moved.moves, 1);
+      await page.evaluate(() => { window.__battleRecovery.rejectConnections = false; });
+      await page.waitForFunction(() => window.__battleRecovery.lastState?.moves === 1 &&
+        window.__battleRecovery.sockets.some(socket => socket.readyState === WebSocket.OPEN));
+      await page.getByText("Moves: 1", { exact: true }).waitFor();
+      const delivered = page.waitForResponse(response => new URL(response.url()).pathname === pollPath &&
+        response.request().method() === "GET");
+      pending[0].released = true;
+      await pending[0].route.fulfill(staleStatus === 200 ? { response: pending[0].response } : {
+        status: staleStatus, contentType: "application/json", body: JSON.stringify({ detail: "Obsolete recovered poll fixture" }),
+      });
+      await delivered;
+      const recoveredPollCount = pollCount;
+      await page.waitForTimeout(3500);
+      assert.equal(pollCount, recoveredPollCount, "Live socket stops fallback polling");
+      assert(await page.getByText("Moves: 1", { exact: true }).isVisible());
+      assert.equal(await page.getByTestId("battle-room-id").textContent(), room.id);
+      assert.equal(await page.getByText("Obsolete recovered poll fixture", { exact: true }).count(), 0);
+      assert.deepEqual(routeErrors, []);
+    } finally {
+      for (const item of pending.filter(item => !item.released)) await item.route.abort().catch(() => {});
+      await context.close();
+      for (const account of accounts) {
+        const response = await fetch(`${base}/api/auth/account`, {
+          method: "DELETE", headers: { "Content-Type": "application/json", Authorization: `Bearer ${account.token}` },
+          body: JSON.stringify({ password }),
+        });
+        assert.equal(response.status, 200, "Disposable recovery account cleanup");
+      }
+    }
+  }
+  console.log("PASS: real local WebSocket recovery preserves legal move over stale poll success/error and stops fallback polling");
+}
+
 async function verifyBattleJoinNavigation(browser) {
   const email = `battle-navigation-${crypto.randomUUID()}@example.com`;
   const registered = await api("/auth/register", null, {
@@ -2289,6 +2389,7 @@ async function clickMove(page, action) {
       await require("./verify-configured-analytics.cjs").verifyConfiguredAnalytics(browser, base);
     }
     await verifyBattleJoinNavigation(browser);
+    await verifyBattlePollRecovery(browser);
     await verifyLoginAccountHelp(browser);
     await verifyRegistrationPasswordRetry(browser);
     await verifyGameHeaderControls(browser);
