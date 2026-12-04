@@ -45,7 +45,8 @@ async function captureTablePortraits(page, base, name) {
       const height = profile.height * profile.deviceScaleFactor;
       assert.equal(bytes.readUInt32BE(16), width);
       assert.equal(bytes.readUInt32BE(20), height);
-      captures[profile.folder + "/" + name + ".png"] = {
+      const overviewKey = profile.folder + "/" + name + ".png";
+      captures[overviewKey] = {
         bytes,
         metadata: {
           sha256: crypto.createHash("sha256").update(bytes).digest("hex"),
@@ -56,6 +57,43 @@ async function captureTablePortraits(page, base, name) {
           resubmission_ready: false,
         },
       };
+      const focus = profile.folder === "phone-tables" && (
+        name === "09-spades-online-bidding" ? page.getByRole("group", { name: "Your bid (0 = nil)", exact: true }) :
+        name === "11-dominoes-online-hand" ? page.getByTestId("dominoes-hand") : null);
+      if (focus) {
+        const scroll = await page.evaluate(() => ({ x: scrollX, y: scrollY }));
+        try {
+          await focus.evaluate(el => el.scrollIntoView({ block: "center", behavior: "instant" }));
+          await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+          assert(await focus.evaluate(el => {
+            const r = el.getBoundingClientRect();
+            const header = document.querySelector("header")?.getBoundingClientRect();
+            const nav = document.querySelector('[data-testid="mobile-nav-home"]')?.closest("nav")?.getBoundingClientRect();
+            const top = Math.max(0, header?.bottom || 0);
+            const bottom = Math.min(innerHeight, nav?.top ?? innerHeight);
+            return r.width > 0 && r.height > 0 && r.left >= 0 && r.right <= innerWidth &&
+              r.top >= top && r.bottom <= bottom &&
+              [[r.left + 1, r.top + 1], [r.right - 1, r.bottom - 1]].every(([x, y]) => {
+                const hit = document.elementFromPoint(x, y);
+                return hit === el || el.contains(hit);
+              });
+          }), "Focused table controls must fit unobscured above navigation");
+          const focused = await session.send("Page.captureScreenshot", {
+            format: "png", fromSurface: true, captureBeyondViewport: false,
+          });
+          const focusBytes = Buffer.from(focused.data, "base64");
+          assert.equal(focusBytes.readUInt32BE(16), width);
+          assert.equal(focusBytes.readUInt32BE(20), height);
+          captures[profile.folder + "/" + name + "-controls.png"] = {
+            bytes: focusBytes,
+            metadata: { ...captures[overviewKey].metadata,
+              sha256: crypto.createHash("sha256").update(focusBytes).digest("hex"),
+              framing: "controls-centered-by-scrolling", overview_file: overviewKey },
+          };
+        } finally {
+          await page.evaluate(({ x, y }) => scrollTo(x, y), scroll);
+        }
+      }
     }
     return captures;
   } finally {
@@ -74,3 +112,4 @@ async function captureTablePortraits(page, base, name) {
   }
 }
 module.exports = { captureTablePortraits };
+
