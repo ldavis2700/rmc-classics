@@ -1,7 +1,7 @@
 # RMC Classics runtime destinations and domain changes
 
-Last checked December 2, 2026 Pacific against integration candidate
-`dba1295f8882536278d1545a8ff99229242471cc`.
+Last checked December 4, 2026 Pacific against integration candidate
+`6f5f8568fc146be1b8cbb29e486fb2e10db68ac9`.
 Current release evidence belongs to PR #59 and Linear HAE-12. This guide is not deployment or resubmission approval.
 
 ## What the source establishes
@@ -24,6 +24,38 @@ The configured origin is **not** proof of an active hosting account, deployed co
 - Both connected Railway accounts returned the same four projects: apex-ultra-isolated, haeven-isolated-smoke-validation, giving-cat and jubilant-passion. This inventory does not identify an RMC runtime. Do not repurpose another app's service.
 - Emergent plugin discovery returned no match. An authenticated current RMC Emergent project/deployment and its database are not established through available connected records.
 - Read-only lookup probes of `https://rmcclassics.com/api/`, `https://rmcclassics.com/api/release` and the historical Emergent `/api/` address were inaccessible via that lookup service. No HTTP status, source fingerprint or provider identity was recovered. This is **unverified availability**, not a finding that the origin is down.
+
+## Domain lookup evidence — December 4, 2026
+
+Authenticated Vercel DNS configuration lookup for `rmcclassics.com`, scoped to
+team `team_Pq6j0TvljUmrDjXtGTqlyTlr`, returned:
+
+| Field | Observed result |
+| --- | --- |
+| Nameservers | `pdns1.registrar-servers.com`, `pdns2.registrar-servers.com` |
+| A records | `162.159.142.117`, `172.66.2.113` |
+| CNAME records | Empty list |
+| Service type | `external` |
+| Configured by | `null` |
+| Vercel configuration assessment | `misconfigured: true` |
+
+The same team's apex-domain/project lookup returned HTTP 404 `not_found`,
+"Domain not found." This establishes only that the connected team did not
+resolve an owned apex-domain record through that endpoint. It does not prove
+the domain is unregistered, that no other Vercel account hosts it, or that the
+main game is unavailable.
+
+Vercel's recommended `76.76.21.21` / `cname.vercel-dns.com` values are suggestions
+for hosting on Vercel, **not approved replacement records**. Its misconfiguration
+flag must not be generalized into an outage diagnosis for an externally hosted
+domain. The observed A records and nameservers do not identify the authenticated
+origin project, database or deployed commit. Preserve existing DNS until those
+bindings and a rollback are verified.
+
+Read-only retrieval of `https://rmcclassics.com/api/release` and
+`https://rmcclassics.com/privacy-policy` through the available lookup service
+returned "not accessible via this tool"; neither provided an origin HTTP status
+or release identity. No DNS, hosting, routing or account setting was changed.
 
 ## Required binding before a release or domain change
 
