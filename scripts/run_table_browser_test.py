@@ -78,7 +78,7 @@ class SPA(StaticFiles):
                 raise
             return FileResponse(build / "index.html")
 app.mount("/", SPA(directory=build, html=True))
-uvicorn.run(app, fd=int(os.environ["RMC_TEST_LISTENER"]), log_level="warning")
+uvicorn.run(app, fd=int(os.environ["RMC_TEST_LISTENER"]), ws="wsproto", log_level="warning")
 ''')
         # Do not inherit payment credentials or production API/DB settings.
         env = {key: value for key, value in os.environ.items()
