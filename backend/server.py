@@ -1022,9 +1022,17 @@ async def ws_battle(websocket: WebSocket, room_id: str, token: str = Query(None)
             except ValueError:
                 if not await battle_socket_user(websocket, token):
                     break
+                if _battle_rooms.get(rid) is not room:
+                    await websocket.close(code=4404)
+                    break
                 await websocket.send_json({"type": "error", "detail": "Invalid message"})
                 continue
             if not await battle_socket_user(websocket, token):
+                break
+            # Blocking/deletion may remove this room during the awaited account
+            # check. A reused ID must not authorize the stale room object either.
+            if _battle_rooms.get(rid) is not room:
+                await websocket.close(code=4404)
                 break
             if not isinstance(data, dict):
                 await websocket.send_json({"type": "error", "detail": "Invalid message"})

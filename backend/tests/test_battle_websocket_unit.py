@@ -106,6 +106,42 @@ def check_valid_move_after_bad_input_is_applied_once():
 
 
 class BattleWebSocketTests(unittest.TestCase):
+    def test_removed_or_replaced_room_cannot_receive_socket_actions(self):
+        for replaced in (False, True):
+            for message in ({'type': 'move', 'col': 3}, {'type': 'ping'}, ValueError('bad JSON')):
+                with self.subTest(replaced=replaced, message=message):
+                    async def scenario():
+                        room = playing_room()
+                        room['board'][5][:3] = [1, 1, 1]
+                        before = deepcopy(room)
+                        handler, connections, broadcast, award, logger = load_handler(room)
+                        scope = handler.__globals__
+                        replacement = playing_room()
+                        calls = 0
+                        async def authenticate(*args):
+                            nonlocal calls
+                            calls += 1
+                            if calls == 2:
+                                # Blocking/deletion can remove a room while account
+                                # lookup is awaiting; ID reuse must not revive it.
+                                scope['_battle_rooms'].pop('ABC123')
+                                if replaced:
+                                    scope['_battle_rooms']['ABC123'] = replacement
+                            return {'id': 'host'}
+                        scope['battle_socket_user'].side_effect = authenticate
+                        socket = Socket([message])
+                        await handler(socket, 'ABC123', 'test-token')
+                        self.assertEqual(room, before)
+                        self.assertEqual(replacement, playing_room())
+                        socket.close.assert_awaited_once_with(code=4404)
+                        self.assertEqual(len(socket.sent), 1)
+                        award.assert_not_awaited()
+                        broadcast.assert_not_awaited()
+                        self.assertFalse(connections['ABC123'])
+                        self.assertNotIn(socket, scope['_battle_tokens'])
+                        logger.warning.assert_not_called()
+                    asyncio.run(scenario())
+
     def test_invalid_messages_preserve_board_and_connection(self):
         for message in INVALID_MESSAGES:
             with self.subTest(message=message):
@@ -113,4 +149,3 @@ class BattleWebSocketTests(unittest.TestCase):
 
     def test_valid_move_after_bad_input_is_applied_once(self):
         check_valid_move_after_bad_input_is_applied_once()
-
