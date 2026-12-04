@@ -1100,7 +1100,10 @@ async def rematch_battle(room_id: str, user: dict = Depends(get_current_user)):
     if user["id"] != old["host_id"] and user["id"] != old.get("guest_id"):
         raise HTTPException(status_code=403, detail="Not a player in this battle")
     if old.get("rematch_id"):
-        return _public_room(_battle_rooms.get(old["rematch_id"], old))
+        rematch = _battle_rooms.get(old["rematch_id"])
+        if rematch is None:
+            raise HTTPException(status_code=410, detail="Rematch is no longer available; create a new battle")
+        return _public_room(rematch)
     # Preserve prior host role for the person who won (or original host if draw)
     new_host_id = old["host_id"]
     new_host_name = old["host_name"]
