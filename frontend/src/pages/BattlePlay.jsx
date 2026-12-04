@@ -39,6 +39,9 @@ function BattleSession({ roomId, user }) {
   const [rematchBusy, setRematchBusy] = useState(false);
   const wsRef = useRef(null);
   const pollRef = useRef(null);
+  const pollRevision = useRef(0);
+  const pollRequest = useRef(0);
+  const appliedPoll = useRef(0);
   const active = useRef(false);
   useEffect(() => {
     active.current = true;
@@ -50,14 +53,19 @@ function BattleSession({ roomId, user }) {
   const myTurn = room && ((isHost && room.turn === "host") || (isGuest && room.turn === "guest"));
 
   const fetchRoom = useCallback(async () => {
+    if (!active.current || wsRef.current?.readyState === WebSocket.OPEN) return;
+    const revision = pollRevision.current;
+    const request = ++pollRequest.current;
     try {
       const { data } = await api.get(`/battle/${roomId}`);
-      if (!active.current) return;
+      if (!active.current || revision !== pollRevision.current || request < appliedPoll.current) return;
+      appliedPoll.current = request;
       setRoom(data);
     } catch (e) {
-      if (!active.current) return;
+      if (!active.current || revision !== pollRevision.current || request < appliedPoll.current) return;
+      appliedPoll.current = request;
       setError(formatApiErrorDetail(e.response?.data?.detail) || "Battle not found");
-      if (pollRef.current) clearInterval(pollRef.current);
+      if (pollRef.current) { clearInterval(pollRef.current); pollRef.current = null; }
     }
   }, [roomId]);
 
@@ -88,19 +96,27 @@ function BattleSession({ roomId, user }) {
         const ws = new WebSocket(wsUrlFor(roomId));
         wsRef.current = ws;
         ws.onopen = () => {
-          if (cancelled) { ws.close(); return; }
+          if (cancelled || wsRef.current !== ws) { ws.close(); return; }
+          // A live socket supersedes both the fallback timer and its pending responses.
+          pollRevision.current += 1;
+          if (pollRef.current) { clearInterval(pollRef.current); pollRef.current = null; }
           setWsOpen(true);
         };
         ws.onmessage = (ev) => {
-          if (cancelled) return;
+          if (cancelled || wsRef.current !== ws) return;
           try {
             const msg = JSON.parse(ev.data);
-            if (msg.type === "state" && msg.room) setRoom(msg.room);
+            if (msg.type === "state" && msg.room) {
+              pollRevision.current += 1;
+              setError(null);
+              setRoom(msg.room);
+            }
             else if (msg.type === "error") toast.error(msg.detail || "Error");
           } catch (e) { /* ignore */ }
         };
         ws.onclose = () => {
-          if (cancelled) return;
+          if (cancelled || wsRef.current !== ws) return;
+          wsRef.current = null;
           setWsOpen(false);
           // start polling fallback
           if (!pollRef.current) {
@@ -114,12 +130,13 @@ function BattleSession({ roomId, user }) {
         ws.onerror = () => { /* handled by close */ };
       } catch (e) {
         // fallback to polling
-        pollRef.current = setInterval(fetchRoom, POLL_MS);
+        if (!pollRef.current) pollRef.current = setInterval(fetchRoom, POLL_MS);
       }
     };
     openWs();
     return () => {
       cancelled = true;
+      pollRevision.current += 1;
       if (wsRef.current) wsRef.current.close();
       if (pollRef.current) { clearInterval(pollRef.current); pollRef.current = null; }
     };

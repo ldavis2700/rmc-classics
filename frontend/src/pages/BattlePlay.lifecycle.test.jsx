@@ -181,3 +181,76 @@ test("current-room rematch still navigates and current join failure still displa
   await render("B");
   expect(container.textContent).toContain("Old room unavailable");
 });
+
+test.each(["success", "failure"])("reconnected socket supersedes an in-flight poll %s and stops polling", async (outcome) => {
+  const pending = deferred();
+  api.post.mockResolvedValueOnce({ data: room("A") });
+  api.get.mockReturnValueOnce(pending.promise);
+  await render();
+  await act(async () => { sockets[0].onclose(); jest.advanceTimersByTime(3000); });
+  expect(api.get).toHaveBeenCalledTimes(1);
+  const recovered = sockets[1];
+  await act(async () => {
+    recovered.readyState = WebSocket.OPEN;
+    recovered.onopen();
+    recovered.onmessage({ data: JSON.stringify({ type: "state", room: room("A", { moves: 9 }) }) });
+  });
+  if (outcome === "success") await settle(pending, room("A", { moves: 2 }));
+  else await reject(pending);
+  expect(container.textContent).toContain("Moves: 9");
+  expect(container.textContent).not.toContain("Old room unavailable");
+  await act(async () => jest.advanceTimersByTime(6000));
+  expect(api.get).toHaveBeenCalledTimes(1);
+  // Another outage must start a new fallback interval after the first was cleared.
+  api.get.mockResolvedValue({ data: room("A", { moves: 10 }) });
+  await act(async () => { recovered.readyState = 3; recovered.onclose(); jest.advanceTimersByTime(3000); });
+  expect(api.get).toHaveBeenCalledTimes(2);
+  expect(container.textContent).toContain("Moves: 10");
+});
+
+test("closed socket events cannot replace a reconnected socket state", async () => {
+  api.post.mockResolvedValueOnce({ data: room("A") });
+  await render();
+  const old = sockets[0];
+  await act(async () => { old.onclose(); jest.advanceTimersByTime(2500); });
+  await act(async () => {
+    sockets[1].readyState = WebSocket.OPEN;
+    sockets[1].onopen();
+    sockets[1].onmessage({ data: JSON.stringify({ type: "state", room: room("A", { moves: 8 }) }) });
+    old.onmessage({ data: JSON.stringify({ type: "state", room: room("A", { moves: 1 }) }) });
+    old.onclose();
+    jest.advanceTimersByTime(3000);
+  });
+  expect(container.textContent).toContain("Moves: 8");
+  expect(container.textContent).toContain("LIVE");
+  expect(api.get).not.toHaveBeenCalled();
+  expect(sockets).toHaveLength(2);
+});
+
+test("overlapping fallback polls cannot apply an older response last", async () => {
+  const first = deferred(), second = deferred();
+  api.post.mockResolvedValueOnce({ data: room("A") });
+  api.get.mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
+  await render();
+  await act(async () => { sockets[0].onclose(); jest.advanceTimersByTime(6000); });
+  expect(api.get).toHaveBeenCalledTimes(2);
+  await settle(second, room("A", { moves: 6 }));
+  await settle(first, room("A", { moves: 3 }));
+  expect(container.textContent).toContain("Moves: 6");
+});
+
+test("a valid recovered socket state clears a fallback error", async () => {
+  api.post.mockResolvedValueOnce({ data: room("A") });
+  api.get.mockRejectedValueOnce(failure);
+  await render();
+  await act(async () => { sockets[0].onclose(); jest.advanceTimersByTime(3000); });
+  expect(container.textContent).toContain("Old room unavailable");
+  await act(async () => {
+    sockets[1].readyState = WebSocket.OPEN;
+    sockets[1].onopen();
+    sockets[1].onmessage({ data: JSON.stringify({ type: "state", room: room("A", { moves: 4 }) }) });
+  });
+  expectRoom("A");
+  expect(container.textContent).toContain("Moves: 4");
+  expect(container.textContent).not.toContain("Old room unavailable");
+});
