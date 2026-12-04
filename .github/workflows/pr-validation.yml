@@ -119,6 +119,20 @@ jobs:
         with:
           python-version: '3.11'
 
+      - name: Verify complete backend dependency installation
+        # Isolate runtime requirements from the separately installed test tools.
+        timeout-minutes: 8
+        env:
+          MONGO_URL: mongodb://127.0.0.1:27017/?serverSelectionTimeoutMS=1000
+          DB_NAME: rmc_dependency_import_smoke
+          JWT_SECRET: isolated-ci-import-smoke-not-a-production-secret
+        run: |
+          python -m venv "$RUNNER_TEMP/rmc-runtime"
+          "$RUNNER_TEMP/rmc-runtime/bin/python" -m pip install --disable-pip-version-check -r backend/requirements.txt
+          "$RUNNER_TEMP/rmc-runtime/bin/python" -m pip check
+          "$RUNNER_TEMP/rmc-runtime/bin/python" -c "import httpx; from backend.server import app; assert app.routes"
+          "$RUNNER_TEMP/rmc-runtime/bin/python" tests/test_websocket_transport.py
+
       - name: Validate backend syntax and focused release regressions
         run: |
           python -m py_compile backend/server.py
