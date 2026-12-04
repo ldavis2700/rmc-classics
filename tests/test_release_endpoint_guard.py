@@ -5,7 +5,9 @@ import json
 from io import BytesIO
 from pathlib import Path
 import tempfile
+import threading
 import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import patch, MagicMock
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -58,6 +60,82 @@ class ReleaseEndpointGuardTests(unittest.TestCase):
     def test_redirect_rejected(self):
         with self.assertRaises(gate.GateError):
             gate.NoRedirect().redirect_request(None, None, 302, '', {}, ORIGIN)
+
+    def test_real_http_client_never_follows_release_redirects(self):
+        # Loopback exercises urllib's real redirect dispatch; production verify()
+        # still requires HTTPS. No external services, credentials or live data.
+        requested = []
+        destination_requests = []
+
+        class Destination(BaseHTTPRequestHandler):
+            def do_GET(self):
+                destination_requests.append(self.path)
+                self.send_response(200)
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        class Source(BaseHTTPRequestHandler):
+            def do_GET(self):
+                requested.append(self.path)
+                if self.path == '/api/release':
+                    self.send_response(200)
+                    self.send_header('Content-Type', 'application/json')
+                    self.end_headers()
+                    self.wfile.write(b'{"app":"RMC CLASSICS"}')
+                    return
+                status, target = self.path.strip('/').split('/')
+                self.send_response(int(status))
+                location = ('/pilot?token=private-query' if target == 'same'
+                            else destination + '/pilot?token=private-query')
+                self.send_header('Location', location)
+                self.end_headers()
+                self.wfile.write(b'private-response-body')
+
+            def log_message(self, *args):
+                pass
+
+        with ThreadingHTTPServer(('127.0.0.1', 0), Destination) as sink:
+            destination = f'http://127.0.0.1:{sink.server_port}'
+            with ThreadingHTTPServer(('127.0.0.1', 0), Source) as source:
+                threads = [threading.Thread(target=s.serve_forever, daemon=True)
+                           for s in (sink, source)]
+                for thread in threads:
+                    thread.start()
+                try:
+                    origin = f'http://127.0.0.1:{source.server_port}'
+                    self.assertEqual(gate.fetch(origin + '/api/release'),
+                                     ('application/json', '{"app":"RMC CLASSICS"}'))
+                    expected_requests = ['/api/release']
+                    for status in (301, 302, 303, 307, 308):
+                        for target in ('same', 'other'):
+                            path = f'/{status}/{target}'
+                            expected_requests.append(path)
+                            with self.subTest(status=status, target=target):
+                                with self.assertRaises(gate.GateError) as caught:
+                                    gate.fetch(origin + path)
+                                self.assertEqual(str(caught.exception),
+                                    'Redirect rejected; verify the canonical deployment route')
+                                self.assertEqual(requested, expected_requests)
+                                self.assertEqual(destination_requests, [])
+                finally:
+                    source.shutdown()
+                    sink.shutdown()
+                    for thread in threads:
+                        thread.join(timeout=5)
+
+    def test_changed_final_url_rejected_before_reading_body(self):
+        with patch.object(gate, 'build_opener') as opener:
+            response = MagicMock()
+            response.status = 200
+            response.geturl.return_value = 'https://pilot.example/?token=private'
+            opener.return_value.open.return_value.__enter__.return_value = response
+            with self.assertRaises(gate.GateError) as caught:
+                gate.fetch(ORIGIN)
+            self.assertEqual(str(caught.exception),
+                             'Expected HTTP 200 at the requested URL')
+            response.read.assert_not_called()
 
     def test_unavailable_status_and_oversized_body_rejected(self):
         for status, body in ((503, b'unavailable'), (200, b'x' * (gate.MAX_BYTES + 1))):
@@ -175,3 +253,4 @@ class ReleaseEndpointGuardTests(unittest.TestCase):
         self.assertLess(index, workflow.index('name: Install Apple Distribution certificate'))
         self.assertIn('scripts/verify_release_endpoints.py --origin "$REACT_APP_BACKEND_URL"', workflow)
         self.assertIn('--origin "$REACT_APP_BACKEND_URL" --match-backend-source', workflow)
+
