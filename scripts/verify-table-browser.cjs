@@ -582,6 +582,15 @@ async function verifyMemoryScoreResponses(browser) {
     } catch (error) { routeErrors.push(error.message); await route.abort(); }
   });
   await context.addInitScript(() => {
+    // Intercept platform boundaries only: no OS clipboard writes or external shares.
+    window.__rmcResultClipboard = { writes: [], pending: [] };
+    Object.defineProperty(navigator, "share", { configurable: true, value: undefined });
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: {
+      writeText: text => new Promise(resolve => {
+        window.__rmcResultClipboard.writes.push(text);
+        window.__rmcResultClipboard.pending.push(resolve);
+      }),
+    } });
     const timeout = window.setTimeout.bind(window);
     // Accelerate pair animation only; preserve real clicks, state and API calls.
     window.setTimeout = (fn, delay, ...args) => timeout(fn, delay === 350 || delay === 800 ? 100 : delay, ...args);
@@ -639,8 +648,37 @@ async function verifyMemoryScoreResponses(browser) {
     if (pending[1].data.xp_gained) {
       assert(await modal.getByText(`+${pending[1].data.xp_gained}`, { exact: true }).isVisible());
     }
+    const movesText = (await page.getByTestId("memory-moves").textContent()).trim();
+    const movesMatch = /^Moves: (\d+)$/.exec(movesText);
+    assert(movesMatch, "Completed game exposes its move count");
+    const expectedText = `I just won Memory Match on RMC CLASSICS · Moves: ${movesMatch[1]} 🎮\nPlay every childhood classic on RMC CLASSICS.`;
+    const publicUrl = "https://rmcclassics.com/play/memory?ref=player-share";
+    // Real compiled ShareCard -> native wrapper -> clipboard fallback.
+    await page.getByTestId("share-native-btn").evaluate(button => {
+      button.click(); button.click();
+      document.querySelector('[data-testid="share-copy-btn"]').click();
+    });
+    await page.waitForFunction(() => window.__rmcResultClipboard.writes.length === 1);
+    assert.deepEqual(await page.evaluate(() => window.__rmcResultClipboard.writes), [`${expectedText} ${publicUrl}`]);
+    assert(await page.getByTestId("share-native-btn").isDisabled());
+    assert(await page.getByTestId("share-copy-btn").isDisabled());
+    assert.equal(await page.getByText("Result shared or copied", { exact: true }).count(), 0);
+    await page.evaluate(() => window.__rmcResultClipboard.pending.shift()());
+    await page.getByText("Result shared or copied", { exact: true }).waitFor();
+    assert(await page.getByTestId("share-native-btn").isEnabled());
+    assert(await page.getByTestId("share-copy-btn").isEnabled());
+    await page.getByTestId("share-copy-btn").click();
+    await page.waitForFunction(() => window.__rmcResultClipboard.writes.length === 2);
+    assert.deepEqual(await page.evaluate(() => window.__rmcResultClipboard.writes),
+      [`${expectedText} ${publicUrl}`, `${expectedText}\n${publicUrl}`]);
     await page.getByTestId("share-close-btn").click();
     await modal.waitFor({ state: "hidden" });
+    await page.evaluate(() => window.__rmcResultClipboard.pending.shift()());
+    await page.waitForTimeout(50);
+    assert.equal(await page.getByText("Copied to clipboard", { exact: true }).count(), 0,
+      "Copy completion after closing must stay silent");
+    assert.equal(await page.getByTestId("share-card-modal").count(), 0);
+    console.log("PASS: compiled Memory win Share fallback and Copy exact public URL, one pending clipboard write for repeated clicks, disabled controls, success only after completion and silent late copy after close; platform APIs stubbed, no external send");
     const reconciled = page.waitForResponse(r => r.url().endsWith("/auth/me") && r.request().method() === "GET");
     await release(0);
     const profileResponse = await reconciled;
@@ -2628,6 +2666,7 @@ async function clickMove(page, action) {
     throw error;
   } finally { await browser.close(); }
 })().catch((error) => { console.error(error); process.exitCode = 1; });
+
 
 
 
