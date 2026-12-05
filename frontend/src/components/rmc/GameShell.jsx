@@ -1,3 +1,4 @@
+import { useEffect, useRef, useState } from "react";
 import { Link, useLocation } from "react-router-dom";
 import { ArrowLeft, RotateCcw, Share2 } from "lucide-react";
 import { toast } from "sonner";
@@ -9,25 +10,49 @@ import { trackEvent } from "@/lib/analytics";
 export default function GameShell({ title, subtitle, color = "#FF479A", children, onReset, extraActions }) {
   const { pathname } = useLocation();
 
+  const [pending, setPending] = useState(false);
+  const inFlight = useRef(false);
+  const session = useRef({ active: false });
+
+  useEffect(() => {
+    const current = { active: true };
+    session.current = current;
+    setPending(inFlight.current);
+    return () => { current.active = false; };
+  }, [pathname, title]);
+
   const shareGame = async () => {
-    sfx.click();
-    const result = await share({
-      title: `${title} Online | RMC CLASSICS`,
-      text: `Play ${title} online at RMC CLASSICS.`,
-      url: publicGameShareUrl(pathname),
-      dialogTitle: `Share ${title}`,
-    });
-    if (result === true) {
-      const gameId = pathname.match(/^\/play\/([a-z0-9-]+)$/)?.[1];
-      if (gameId) {
-        trackEvent("game_share_completed", {
-          game_id: gameId,
-          share_method: "native_web_or_clipboard",
-        });
+    if (!session.current.active || inFlight.current) return;
+    const current = session.current;
+    const isCurrent = () => current.active && session.current === current;
+    inFlight.current = true;
+    setPending(true);
+    try {
+      sfx.click();
+      const result = await share({
+        title: `${title} Online | RMC CLASSICS`,
+        text: `Play ${title} online at RMC CLASSICS.`,
+        url: publicGameShareUrl(pathname),
+        dialogTitle: `Share ${title}`,
+      });
+      if (!isCurrent()) return;
+      if (result === true) {
+        const gameId = pathname.match(/^\/play\/([a-z0-9-]+)$/)?.[1];
+        if (gameId) {
+          trackEvent("game_share_completed", {
+            game_id: gameId,
+            share_method: "native_web_or_clipboard",
+          });
+        }
+        toast.success("Game link shared or copied");
       }
-      toast.success("Game link shared or copied");
+      if (result === false) toast.error("Couldn't share or copy the game link");
+    } catch {
+      if (isCurrent()) toast.error("Couldn't share or copy the game link");
+    } finally {
+      inFlight.current = false;
+      if (session.current.active) setPending(false);
     }
-    if (result === false) toast.error("Couldn't share or copy the game link");
   };
 
   return (
@@ -61,6 +86,8 @@ export default function GameShell({ title, subtitle, color = "#FF479A", children
             type="button"
             onClick={shareGame}
             data-testid="game-share"
+            disabled={pending}
+            aria-busy={pending}
             className="inline-flex min-h-11 min-w-11 items-center justify-center gap-2 rounded-full border border-neon-cyan/40 bg-neon-cyan/10 px-3 py-2 text-xs font-semibold uppercase tracking-widest text-neon-cyan hover:border-neon-cyan/70"
           >
             <Share2 className="h-3.5 w-3.5" /> Share
