@@ -51,7 +51,16 @@ class ReceiptTests(unittest.TestCase):
     def test_workflow_producer_and_packager_share_receipt_path(self):
         workflow = Path(__file__).resolve().parents[1] / '.github/workflows/pr-validation.yml'
         steps = yaml.safe_load(workflow.read_text())['jobs']['validate']['steps']
-        producers = [s for s in steps if 'python scripts/run_table_browser_test.py' in s.get('run', '')]
+        command = '"$RUNNER_TEMP/rmc-runtime/bin/python" scripts/run_table_browser_test.py'
+        producers = [s for s in steps if command in s.get('run', '')]
+        installers = [s for s in steps if
+                      '"$RUNNER_TEMP/rmc-runtime/bin/python" -m pip install --disable-pip-version-check -r backend/requirements.txt'
+                      in s.get('run', '')]
+        self.assertEqual(len(installers), 1)
+        self.assertEqual(len(producers), 1)
+        self.assertLess(steps.index(installers[0]), steps.index(producers[0]))
+        self.assertNotIn('continue-on-error', installers[0])
+        self.assertNotIn('continue-on-error', producers[0])
         consumers = [s for s in steps if 'python scripts/browser_acceptance.py' in s.get('run', '')]
         self.assertEqual(len(producers), 1); self.assertEqual(len(consumers), 1)
         for key in ('RMC_BROWSER_ACCEPTANCE', 'RMC_CAPTURE_CANDIDATE'):
