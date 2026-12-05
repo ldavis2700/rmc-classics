@@ -132,6 +132,7 @@ jobs:
           "$RUNNER_TEMP/rmc-runtime/bin/python" -m pip check
           "$RUNNER_TEMP/rmc-runtime/bin/python" -c "import httpx; from backend.server import app; assert app.routes"
           "$RUNNER_TEMP/rmc-runtime/bin/python" tests/test_websocket_transport.py
+          "$RUNNER_TEMP/rmc-runtime/bin/python" tests/test_browser_spa_transport.py
 
       - name: Validate backend syntax and focused release regressions
         run: |

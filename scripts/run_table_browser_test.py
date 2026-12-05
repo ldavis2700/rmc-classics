@@ -70,6 +70,13 @@ from starlette.responses import FileResponse
 from starlette.exceptions import HTTPException
 build = Path(os.environ["RMC_TEST_SOURCE_ROOT"]) / "frontend/build"
 class SPA(StaticFiles):
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "websocket":
+            # Unknown socket paths must fail the handshake, not enter HTTP static serving.
+            await send({"type": "websocket.close", "code": 1008})
+            return
+        await super().__call__(scope, receive, send)
+
     async def get_response(self, path, scope):
         try:
             return await super().get_response(path, scope)
