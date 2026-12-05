@@ -1,0 +1,457 @@
+"""Real FastAPI routes with in-process HTTP and isolated in-memory MongoDB."""
+import asyncio
+from copy import deepcopy
+import importlib.util
+from pathlib import Path
+import uuid
+
+import bcrypt
+import dotenv
+import httpx
+import motor.motor_asyncio
+from mongomock_motor import AsyncMongoMockClient
+import pytest
+from unittest.mock import AsyncMock
+from test_battle_websocket_unit import playing_room
+from fastapi.testclient import TestClient
+from starlette.websockets import WebSocketDisconnect
+from types import SimpleNamespace
+
+
+@pytest.fixture
+def server(monkeypatch):
+    root = Path(__file__).parents[1]
+    monkeypatch.syspath_prepend(str(root))
+    # Never read local credentials or connect to an external database.
+    monkeypatch.setattr(dotenv, "load_dotenv", lambda *a, **k: False)
+    mongo = AsyncMongoMockClient()
+    monkeypatch.setattr(motor.motor_asyncio, "AsyncIOMotorClient", lambda *a, **k: mongo)
+    monkeypatch.setenv("MONGO_URL", "mongodb://127.0.0.1:1")
+    monkeypatch.setenv("DB_NAME", "rmc_password_test_" + uuid.uuid4().hex)
+    monkeypatch.setenv("JWT_SECRET", "isolated-password-test-key-not-a-real-secret")
+    monkeypatch.delenv("ADMIN_EMAIL", raising=False)
+    monkeypatch.delenv("ADMIN_PASSWORD", raising=False)
+    spec = importlib.util.spec_from_file_location("rmc_password_http_" + uuid.uuid4().hex, root / "server.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    yield module
+    asyncio.run(mongo.drop_database(module.db.name))
+    mongo.close()
+
+
+def payload(password, email="password-fixture@example.com"):
+    return dict(email=email, password=password, name="Boundary Player", accepted_terms=True)
+
+
+def asgi_battle_player(server, client):
+    response = client.post("/api/auth/register", json=payload("asgi-fixture-password"))
+    assert response.status_code == 200
+    user = response.json()["user"]
+    room = playing_room()
+    room["host_id"] = user["id"]
+    server._battle_rooms["ABC123"] = room
+    return user, response.json()["token"], room
+
+
+@pytest.mark.parametrize("case,code", [
+    ("missing", 4401), ("malformed", 4401), ("expired", 4401),
+    ("wrong_type", 4401), ("missing_sub", 4401), ("unknown_user", 4401),
+    ("database_failure", 1011), ("outsider", 4403), ("missing_room", 4404),
+])
+def test_battle_asgi_rejects_invalid_connections(server, monkeypatch, case, code):
+    with TestClient(server.app) as client:
+        user, token, room = asgi_battle_player(server, client)
+        before = deepcopy(room)
+        room_id = "ABC123"
+        claims = server.pyjwt.decode(token, server.get_jwt_secret(), algorithms=[server.JWT_ALGORITHM])
+        if case == "malformed":
+            token = "not-a-jwt"
+        elif case in {"expired", "wrong_type", "missing_sub", "unknown_user"}:
+            if case == "expired":
+                claims["exp"] = 1
+            elif case == "wrong_type":
+                claims["type"] = "refresh"
+            elif case == "missing_sub":
+                claims.pop("sub")
+            else:
+                claims["sub"] = "nonexistent-fixture"
+            token = server.pyjwt.encode(claims, server.get_jwt_secret(), algorithm=server.JWT_ALGORITHM)
+        elif case == "database_failure":
+            failed_lookup = AsyncMock(side_effect=RuntimeError("synthetic outage"))
+            monkeypatch.setattr(server, "db", SimpleNamespace(
+                name=server.db.name, users=SimpleNamespace(find_one=failed_lookup)))
+        elif case == "outsider":
+            room["host_id"] = "other-player"
+            before = deepcopy(room)
+        elif case == "missing_room":
+            room_id = "ABSENT"
+        url = "/api/ws/battle/" + room_id
+        if case != "missing":
+            url += "?token=" + token
+        with pytest.raises(WebSocketDisconnect) as caught:
+            with client.websocket_connect(url) as socket:
+                socket.receive_json()
+        assert caught.value.code == code
+        if case == "database_failure":
+            failed_lookup.assert_awaited_once()
+        assert room == before
+        assert not server._battle_connections.get("ABC123")
+        assert not server._battle_tokens
+
+
+@pytest.mark.parametrize("event", ["move", "broadcast"])
+@pytest.mark.parametrize("state", ["deleted", "disabled", "terms", "rotated"])
+def test_battle_asgi_connected_session_revocation(server, state, event):
+    with TestClient(server.app) as client:
+        user, token, room = asgi_battle_player(server, client)
+        async def set_fields(fields):
+            await server.db.users.update_one({"id": user["id"]}, {"$set": fields})
+        if state == "rotated":
+            client.portal.call(set_fields, {"role": "moderation_operator", "operator_session_id": "before"})
+            token = server.create_access_token(user["id"], user["email"], "before")
+        before = deepcopy(room)
+        with client.websocket_connect("/api/ws/battle/ABC123?token=" + token) as socket:
+            assert socket.receive_json()["type"] == "state"
+            async def revoke():
+                if state == "deleted":
+                    await server.db.users.delete_one({"id": user["id"]})
+                else:
+                    field, value = {"disabled": ("disabled", True), "terms": ("terms_version", "old"),
+                                    "rotated": ("operator_session_id", "after")}[state]
+                    await set_fields({field: value})
+            client.portal.call(revoke)
+            if event == "move":
+                socket.send_json({"type": "move", "col": 2})
+            else:
+                client.portal.call(server.broadcast_battle_state, "ABC123")
+            with pytest.raises(WebSocketDisconnect) as caught:
+                socket.receive_json()
+            assert caught.value.code == (4403 if state == "terms" else 4401)
+        assert room == before
+    assert not server._battle_connections.get("ABC123")
+    assert not server._battle_tokens
+
+
+def test_battle_asgi_valid_player_recovers_and_moves_once(server):
+    with TestClient(server.app) as client:
+        user, token, room = asgi_battle_player(server, client)
+        with client.websocket_connect("/api/ws/battle/ABC123?token=" + token) as socket:
+            assert socket.receive_json()["type"] == "state"
+            socket.send_text("invalid JSON")
+            assert socket.receive_json() == {"type": "error", "detail": "Invalid message"}
+            socket.send_json({"type": "ping"})
+            assert socket.receive_json() == {"type": "pong"}
+            socket.send_json({"type": "move", "col": 2})
+            assert socket.receive_json()["type"] == "state"
+            assert room["moves"] == 1 and room["board"][5][2] == 1
+    assert not server._battle_connections.get("ABC123")
+    assert not server._battle_tokens
+
+
+@pytest.mark.parametrize("state", ["deleted", "disabled", "terms", "rotated"])
+@pytest.mark.parametrize("winning_move", [False, True])
+def test_battle_two_peers_isolate_revocation_and_apply_result_once(server, state, winning_move):
+    with TestClient(server.app) as client:
+        host, host_token, room = asgi_battle_player(server, client)
+        guest_response = client.post("/api/auth/register", json=payload(
+            "guest-fixture-password", "guest-fixture@example.com"))
+        assert guest_response.status_code == 200
+        guest = guest_response.json()["user"]
+        guest_token = guest_response.json()["token"]
+        room["guest_id"] = guest["id"]
+        async def guest_fields(fields):
+            await server.db.users.update_one({"id": guest["id"]}, {"$set": fields})
+        if state == "rotated":
+            client.portal.call(guest_fields, {"role": "moderation_operator", "operator_session_id": "before"})
+            guest_token = server.create_access_token(guest["id"], guest["email"], "before")
+        if winning_move:
+            room["board"][5] = [1, 1, 1, 0, 2, 2, 2]
+            room["moves"] = 6
+        before_board = deepcopy(room["board"])
+        with client.websocket_connect("/api/ws/battle/ABC123?token=" + host_token) as healthy:
+            assert healthy.receive_json()["type"] == "state"
+            with client.websocket_connect("/api/ws/battle/ABC123?token=" + guest_token) as revoked:
+                assert revoked.receive_json()["type"] == "state"
+                assert len(server._battle_connections["ABC123"]) == 2
+                async def revoke_guest():
+                    if state == "deleted":
+                        await server.db.users.delete_one({"id": guest["id"]})
+                    else:
+                        field, value = {"disabled": ("disabled", True), "terms": ("terms_version", "old"),
+                                        "rotated": ("operator_session_id", "after")}[state]
+                        await guest_fields({field: value})
+                client.portal.call(revoke_guest)
+                healthy.send_json({"type": "move", "col": 3})
+                state_message = healthy.receive_json()
+                assert state_message["type"] == "state"
+                with pytest.raises(WebSocketDisconnect) as caught:
+                    revoked.receive_json()
+                assert caught.value.code == (4403 if state == "terms" else 4401)
+                assert len(server._battle_connections["ABC123"]) == 1
+                assert len(server._battle_tokens) == 1
+                expected_board = deepcopy(before_board)
+                expected_board[5][3] = 1
+                assert room["board"] == expected_board
+                assert room["moves"] == (7 if winning_move else 1)
+                assert room["status"] == ("ended" if winning_move else "playing")
+                async def account_snapshot():
+                    return deepcopy(await server.db.users.find_one({"id": host["id"]}))
+                account = client.portal.call(account_snapshot)
+                assert account["stats"]["connect4"]["plays"] == int(winning_move)
+                assert account["stats"]["connect4"]["wins"] == int(winning_move)
+                assert account["total_plays"] == int(winning_move)
+                assert account["total_wins"] == int(winning_move)
+                # The healthy connection remains usable, but cannot replay a move
+                # after victory or while waiting for the other player's turn.
+                healthy.send_json({"type": "ping"})
+                assert healthy.receive_json() == {"type": "pong"}
+                healthy.send_json({"type": "move", "col": 3})
+                assert healthy.receive_json() == {"type": "error", "detail": (
+                    "Battle not active" if winning_move else "Not your turn")}
+                assert room["board"] == expected_board
+                assert room["moves"] == (7 if winning_move else 1)
+                assert client.portal.call(account_snapshot) == account
+    assert not server._battle_connections.get("ABC123")
+    assert not server._battle_tokens
+
+
+@pytest.mark.parametrize("state", ["deleted", "disabled", "terms", "rotated"])
+@pytest.mark.parametrize("phase", ["connect", "message", "broadcast", "malformed"])
+def test_battle_revoked_accounts_receive_no_further_state_or_moves(server, state, phase):
+    async def run():
+        await seed_startup_accounts(server, False)
+        uid = "startup-player"
+        session = "synthetic-session" if state == "rotated" else None
+        if session:
+            await server.db.users.update_one({"id": uid}, {"$set": {
+                "role": "moderation_operator", "operator_session_id": session}})
+        token = server.create_access_token(uid, "startup-player@example.com", session)
+        room = playing_room()
+        room["host_id"] = uid
+        server._battle_rooms["ABC123"] = room
+        before = deepcopy(room)
+
+        async def revoke():
+            if state == "deleted":
+                await server.db.users.delete_one({"id": uid})
+            else:
+                field, value = {"disabled": ("disabled", True), "terms": ("terms_version", "old"),
+                                "rotated": ("operator_session_id", "replacement-session")}[state]
+                await server.db.users.update_one({"id": uid}, {"$set": {field: value}})
+
+        class Socket:
+            def __init__(self):
+                self.accept = AsyncMock()
+                self.close = AsyncMock()
+                self.sent = []
+                self.received = False
+
+            async def send_json(self, message):
+                self.sent.append(deepcopy(message))
+
+            async def receive_json(self):
+                if self.received:
+                    raise server.WebSocketDisconnect()
+                self.received = True
+                await revoke()
+                if phase == "malformed":
+                    raise ValueError("synthetic invalid JSON")
+                if phase == "broadcast":
+                    await server.broadcast_battle_state("ABC123")
+                    raise server.WebSocketDisconnect()
+                return {"type": "move", "col": 2}
+
+        socket = Socket()
+        if phase == "connect":
+            await revoke()
+        await server.ws_battle(socket, "ABC123", token)
+        socket.close.assert_awaited_once_with(code=4403 if state == "terms" else 4401)
+        assert len(socket.sent) == (0 if phase == "connect" else 1)
+        assert room == before
+        assert not server._battle_connections.get("ABC123")
+        assert socket not in server._battle_tokens
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("password", ["a" * 73, "é" * 37, "🔐" * 19, "a" * 71 + "é"])
+def test_registration_rejects_long_password_without_account_or_token(server, password):
+    async def run():
+        await server.startup()
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app), base_url="http://test") as client:
+            response = await client.post("/api/auth/register", json=payload(password))
+            assert response.status_code == 400
+            assert response.json() == {"detail": "Password is too long. Please choose a shorter password."}
+            assert not response.cookies
+            assert await server.db.users.count_documents({}) == 0
+            login = await client.post("/api/auth/login", json=payload(password))
+            assert login.status_code == 401
+            assert "token" not in login.json()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("password", ["a" * 72, "é" * 36, "🔐" * 18, "a" * 70 + "é"])
+def test_boundary_register_login_delete_and_revoke_token(server, password):
+    async def run():
+        await server.startup()
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app), base_url="http://test") as client:
+            registered = await client.post("/api/auth/register", json=payload(password))
+            assert registered.status_code == 200
+            assert "password_hash" not in registered.json()["user"]
+            saved = await server.db.users.find_one({"email": payload(password)["email"]})
+            assert bcrypt.checkpw(password.encode(), saved["password_hash"].encode())
+            assert "password" not in saved
+            bad = await client.post("/api/auth/login", json=payload("wrong-password"))
+            assert bad.status_code == 401 and "token" not in bad.json()
+            logged = await client.post("/api/auth/login", json=payload(password))
+            assert logged.status_code == 200
+            headers = {"Authorization": "Bearer " + logged.json()["token"]}
+            assert (await client.get("/api/auth/me", headers=headers)).status_code == 200
+            denied = await client.request("DELETE", "/api/auth/account", headers=headers, json={"password": "wrong-password"})
+            assert denied.status_code == 401
+            assert await server.db.users.count_documents({}) == 1
+            deleted = await client.request("DELETE", "/api/auth/account", headers=headers, json={"password": password})
+            assert deleted.status_code == 200 and deleted.json()["deleted"] is True
+            assert await server.db.users.count_documents({}) == 0
+            assert (await client.get("/api/auth/me", headers=headers)).status_code == 401
+            assert (await client.post("/api/auth/login", json=payload(password))).status_code == 401
+    asyncio.run(run())
+
+
+def test_legacy_long_password_can_login_and_delete_without_rehash(server):
+    async def run():
+        await server.startup()
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app), base_url="http://test") as client:
+            registered = await client.post("/api/auth/register", json=payload("initial-fixture"))
+            assert registered.status_code == 200
+            password = "é" * 50
+            legacy_hash = bcrypt.hashpw(password.encode(), bcrypt.gensalt()).decode()
+            await server.db.users.update_one({"email": payload(password)["email"]}, {"$set": {"password_hash": legacy_hash}})
+            before = deepcopy(await server.db.users.find_one({"email": payload(password)["email"]}))
+            logged = await client.post("/api/auth/login", json=payload(password))
+            assert logged.status_code == 200
+            assert await server.db.users.find_one({"email": payload(password)["email"]}) == before
+            headers = {"Authorization": "Bearer " + logged.json()["token"]}
+            deleted = await client.request("DELETE", "/api/auth/account", headers=headers, json={"password": password})
+            assert deleted.status_code == 200
+            assert await server.db.users.count_documents({}) == 0
+            assert (await client.get("/api/auth/me", headers=headers)).status_code == 401
+    asyncio.run(run())
+
+
+async def seed_startup_accounts(server, existing_operator):
+    """Synthetic established player and optionally a configured operator."""
+    player = {
+        "id": "startup-player", "email": "startup-player@example.com",
+        "name": "Established Player", "password_hash": server.hash_password("player-fixture-password"),
+        "xp": 123, "total_wins": 7, "stats": {"chess": {"wins": 7}},
+        "terms_accepted_at": "2026-01-01T00:00:00+00:00", "terms_version": server.TERMS_VERSION,
+    }
+    await server.db.users.insert_one(player)
+    if existing_operator:
+        await server.db.users.insert_one({
+            **player, "_id": "operator-record", "id": "startup-operator",
+            "email": "startup-operator@example.com", "role": "moderation_operator",
+            "password_hash": server.hash_password("old-operator-fixture"), "disabled": True,
+        })
+    await server.db.game_events.insert_one({"id": "preserved-event", "user_id": player["id"], "score": 7})
+
+
+async def database_snapshot(db):
+    return {
+        name: {
+            "documents": deepcopy(await db[name].find({}).sort("_id", 1).to_list(length=None)),
+            "indexes": deepcopy(await db[name].index_information()),
+        }
+        for name in sorted(await db.list_collection_names())
+    }
+
+
+def test_operator_rotation_revokes_old_sessions_but_restart_preserves_them(server, monkeypatch):
+    async def run():
+        email = "rotation-fixture@example.com"
+        monkeypatch.setenv("ADMIN_EMAIL", email)
+        monkeypatch.setenv("ADMIN_PASSWORD", "old-synthetic-password")
+        await server.startup()
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app), base_url="http://test") as client:
+            async def sign_in(password):
+                response = await client.post("/api/auth/login", json=payload(password, email))
+                assert response.status_code == 200
+                return {"Authorization": "Bearer " + response.json()["token"]}
+
+            old_headers = await sign_in("old-synthetic-password")
+            operator = await server.db.users.find_one({"email": email})
+            legacy_token = server.create_access_token(operator["id"], email)
+            legacy_headers = {"Authorization": "Bearer " + legacy_token}
+            assert (await client.get("/api/safety/moderation/reports", headers=legacy_headers)).status_code == 401
+            await server.startup()
+            assert (await client.get("/api/safety/moderation/reports", headers=old_headers)).status_code == 200
+            assert (await server.db.users.find_one({"email": email}))["operator_session_id"] == operator["operator_session_id"]
+            monkeypatch.setenv("ADMIN_PASSWORD", "new-synthetic-password")
+            await server.startup()
+            assert (await client.post("/api/auth/login", json=payload("old-synthetic-password", email))).status_code == 401
+            assert (await client.get("/api/safety/moderation/reports", headers=old_headers)).status_code == 401
+            assert (await client.get("/api/auth/me", headers=old_headers)).status_code == 401
+            new_headers = await sign_in("new-synthetic-password")
+            assert (await client.get("/api/safety/moderation/reports", headers=new_headers)).status_code == 200
+            # Returning to a previous password must not revive its earlier token.
+            monkeypatch.setenv("ADMIN_PASSWORD", "old-synthetic-password")
+            await server.startup()
+            assert (await client.get("/api/safety/moderation/reports", headers=old_headers)).status_code == 401
+            assert (await client.get("/api/safety/moderation/reports", headers=new_headers)).status_code == 401
+            restored_headers = await sign_in("old-synthetic-password")
+            assert (await client.get("/api/safety/moderation/reports", headers=restored_headers)).status_code == 200
+            await server.db.users.update_one({"email": email}, {"$set": {"disabled": True}})
+            await server.startup()
+            assert (await client.get("/api/safety/moderation/reports", headers=restored_headers)).status_code == 401
+            reenabled_headers = await sign_in("old-synthetic-password")
+            assert (await client.get("/api/safety/moderation/reports", headers=reenabled_headers)).status_code == 200
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("existing_operator", [False, True])
+@pytest.mark.parametrize("password", ["a" * 73, "é" * 37, "🔐" * 19, "a" * 71 + "é"])
+def test_invalid_operator_startup_preserves_database(server, monkeypatch, existing_operator, password):
+    async def run():
+        await seed_startup_accounts(server, existing_operator)
+        before = await database_snapshot(server.db)
+        monkeypatch.setenv("ADMIN_EMAIL", "startup-operator@example.com")
+        monkeypatch.setenv("ADMIN_PASSWORD", password)
+        with pytest.raises(RuntimeError, match="^ADMIN_PASSWORD must not exceed 72 UTF-8 bytes$"):
+            await server.startup()
+        # Includes hashes, account metadata, event records, indexes and collection names.
+        assert await database_snapshot(server.db) == before
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("existing_operator", [False, True])
+@pytest.mark.parametrize("password", ["a" * 72, "é" * 36, "🔐" * 18, " " + "a" * 70 + " "])
+def test_boundary_operator_startup_provisions_usable_credentials(server, monkeypatch, existing_operator, password):
+    async def run():
+        await seed_startup_accounts(server, existing_operator)
+        player_before = deepcopy(await server.db.users.find_one({"id": "startup-player"}))
+        event_before = deepcopy(await server.db.game_events.find_one({"id": "preserved-event"}))
+        monkeypatch.setenv("ADMIN_EMAIL", "startup-operator@example.com")
+        monkeypatch.setenv("ADMIN_PASSWORD", password)
+        await server.startup()
+        operator = await server.db.users.find_one({"email": "startup-operator@example.com"})
+        assert operator["role"] == "moderation_operator" and operator["disabled"] is False
+        assert bcrypt.checkpw(password.encode(), operator["password_hash"].encode())
+        if existing_operator:
+            assert operator["id"] == "startup-operator" and operator["xp"] == 123
+        else:
+            assert operator["provisioned_by_config"] is True
+        assert await server.db.users.count_documents({}) == 2
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app), base_url="http://test") as client:
+            old = await client.post("/api/auth/login", json=payload("old-operator-fixture", operator["email"]))
+            assert old.status_code == 401 and "token" not in old.json()
+            logged = await client.post("/api/auth/login", json=payload(password, operator["email"]))
+            assert logged.status_code == 200 and "password_hash" not in logged.json()["user"]
+            headers = {"Authorization": "Bearer " + logged.json()["token"]}
+            assert (await client.get("/api/safety/moderation/reports", headers=headers)).status_code == 200
+            player_login = await client.post("/api/auth/login", json=payload("player-fixture-password", player_before["email"]))
+            assert player_login.status_code == 200
+            player_headers = {"Authorization": "Bearer " + player_login.json()["token"]}
+            assert (await client.get("/api/safety/moderation/reports", headers=player_headers)).status_code == 403
+        assert await server.db.users.find_one({"id": "startup-player"}) == player_before
+        assert await server.db.game_events.find_one({"id": "preserved-event"}) == event_before
+    asyncio.run(run())

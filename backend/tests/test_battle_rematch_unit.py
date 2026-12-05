@@ -95,6 +95,22 @@ def test_simultaneous_player_requests_and_retry_share_one_rematch():
     asyncio.run(scenario())
 
 
+def test_missing_linked_rematch_is_not_reported_as_the_old_finished_game():
+    async def scenario():
+        old = {**ended_room(), "rematch_id": "DEF456"}
+        rooms = {"ABC123": old}
+        before = deepcopy(rooms)
+        rematch, broadcast, new_id = load_rematch(rooms)
+        for player in ("host", "guest"):
+            with pytest.raises(HTTPError) as error:
+                await rematch("ABC123", {"id": player})
+            assert error.value.status_code == 410
+            assert rooms == before
+        broadcast.assert_not_awaited()
+        new_id.assert_not_called()
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize("case,expected", [("missing", 404), ("playing", 400), ("outsider", 403)])
 def test_invalid_rematch_request_cannot_mutate_rooms(case, expected):
     async def scenario():
