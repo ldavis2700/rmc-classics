@@ -454,7 +454,7 @@ async function captureActualApp(browser, user) {
       tableFiles[name] = { sha256: crypto.createHash("sha256").update(bytes).digest("hex"),
         width: 390, height: 844, scope: "actual-online-table-disposable-ci-browser-only" };
     }
-    assert.equal(Object.keys(tablePortraitCaptures).length, 8, "Require six overview portraits plus two phone control captures");
+    assert.equal(Object.keys(tablePortraitCaptures).length, 9, "Require six overview portraits, two phone control captures and one complete Spades hand");
     const tablePortraitFiles = {};
     for (const [name, { bytes, metadata }] of Object.entries(tablePortraitCaptures)) {
       fs.mkdirSync(path.dirname(path.join(output, name)), { recursive: true });
@@ -490,7 +490,7 @@ async function captureActualApp(browser, user) {
         viewport_width: 1032, viewport_height: 1376, device_scale_factor: 2,
         actual_ipad_validated: false, files_sha256: tabletFiles },
     }, null, 2) + "\n");
-    console.log("PASS: eight phone and eight tablet-sized app views, three online tables plus six phone/tablet portraits and two phone control captures, one simulated store and twelve landscape captures; dimensions and hashes; disposable CI only");
+    console.log("PASS: eight phone and eight tablet-sized app views, three online tables plus six phone/tablet portraits and two phone control captures plus one complete Spades hand, one simulated store and twelve landscape captures; dimensions and hashes; disposable CI only");
   } finally {
     if (tabletContext) await tabletContext.close();
     await context.close();

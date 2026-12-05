@@ -57,10 +57,20 @@ async function captureTablePortraits(page, base, name) {
           resubmission_ready: false,
         },
       };
-      const focus = profile.folder === "phone-tables" && (
-        name === "09-spades-online-bidding" ? page.getByRole("group", { name: "Your bid (0 = nil)", exact: true }) :
-        name === "11-dominoes-online-hand" ? page.getByTestId("dominoes-hand") : null);
-      if (focus) {
+      // Keep bidding controls and the full hand as separate truthful viewport captures.
+      // Both together exceed the phone's usable height; do not resize or hide UI.
+      const focuses = profile.folder !== "phone-tables" ? [] :
+        name === "09-spades-online-bidding" ? [
+          { locator: page.getByRole("group", { name: "Your bid (0 = nil)", exact: true }), suffix: "controls" },
+          { locator: page.getByTestId("spades-hand"), suffix: "hand" },
+        ] : name === "11-dominoes-online-hand" ? [
+          { locator: page.getByTestId("dominoes-hand"), suffix: "controls" },
+        ] : [];
+      for (const { locator: focus, suffix } of focuses) {
+        if (suffix === "hand") {
+          assert.equal(await focus.locator("button").count(), 13,
+            "Bidding hand capture must contain all thirteen cards");
+        }
         const scroll = await page.evaluate(() => ({ x: scrollX, y: scrollY }));
         try {
           await focus.evaluate(el => el.scrollIntoView({ block: "center", behavior: "instant" }));
@@ -84,11 +94,11 @@ async function captureTablePortraits(page, base, name) {
           const focusBytes = Buffer.from(focused.data, "base64");
           assert.equal(focusBytes.readUInt32BE(16), width);
           assert.equal(focusBytes.readUInt32BE(20), height);
-          captures[profile.folder + "/" + name + "-controls.png"] = {
+          captures[profile.folder + "/" + name + "-" + suffix + ".png"] = {
             bytes: focusBytes,
             metadata: { ...captures[overviewKey].metadata,
               sha256: crypto.createHash("sha256").update(focusBytes).digest("hex"),
-              framing: "controls-centered-by-scrolling", overview_file: overviewKey },
+              framing: suffix + "-centered-by-scrolling", overview_file: overviewKey },
           };
         } finally {
           await page.evaluate(({ x, y }) => scrollTo(x, y), scroll);
