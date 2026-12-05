@@ -20,6 +20,7 @@ export default function ShareCard({ open, onClose, game, won, statLabel, statVal
   }, [game, won, statLabel, statValue]);
 
   const shareUrl = publicGameShareUrl(game?.path);
+  const hasGame = Boolean(game);
 
   // Closing a dialog cannot cancel a platform share sheet or clipboard promise.
   // Keep its lock until it settles, but discard feedback for the old result.
@@ -30,11 +31,11 @@ export default function ShareCard({ open, onClose, game, won, statLabel, statVal
   };
 
   useEffect(() => {
-    session.current = { active: Boolean(open && game) };
+    session.current = { active: open && hasGame };
     setCopied(false);
     setPending(inFlight.current);
     return invalidateSession;
-  }, [open, shareText, shareUrl, Boolean(game)]);
+  }, [open, shareText, shareUrl, hasGame]);
 
   const closeDialog = () => {
     invalidateSession();

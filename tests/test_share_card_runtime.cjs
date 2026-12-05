@@ -63,3 +63,14 @@ test('previous copy timer cannot clear a later confirmation in the same dialog',
  const h=harness(),p=h.render().copyText();h.requests[0].resolve();await p;const old=[...h.timers.values()][0];
  const next=h.render().copyText();h.requests[1].resolve();await next;old();assert.equal(h.render().copied,true);
 });
+
+test('same-game metadata refresh preserves pending share and its current feedback',async()=>{
+ const h=harness(),p=h.render().doShare();
+ h.render({game:{name:'Spades',path:'/spades',color:'#00ffff'}});
+ assert.equal(h.render().pending,true);h.requests[0].resolve(true);await p;
+ assert.deepEqual(h.events,[['success','Result shared or copied']]);assert.equal(h.render().pending,false);
+});
+test('removing the game invalidates pending share and prevents new actions',async()=>{
+ const h=harness(),p=h.render().doShare();const ui=h.render({game:null});ui.copyText();assert.equal(h.requests.length,1);
+ h.requests[0].resolve(true);await p;assert.deepEqual(h.events,[]);
+});
