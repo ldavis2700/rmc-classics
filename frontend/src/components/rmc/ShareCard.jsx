@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription } from "@/components/ui/dialog";
 import { Share2, Copy, Trophy } from "lucide-react";
 import { toast } from "sonner";
@@ -8,6 +8,10 @@ import { publicGameShareUrl } from "@/lib/routes";
 
 export default function ShareCard({ open, onClose, game, won, statLabel, statValue, xpGained, challengeCompleted, newlyUnlockedBadges = [], freezeUsed = false }) {
   const [copied, setCopied] = useState(false);
+  const [pending, setPending] = useState(false);
+  const inFlight = useRef(false);
+  const session = useRef({ active: false });
+  const copyTimer = useRef(null);
 
   const shareText = useMemo(() => {
     const verdict = won ? "just won" : "just played";
@@ -17,30 +21,68 @@ export default function ShareCard({ open, onClose, game, won, statLabel, statVal
 
   const shareUrl = publicGameShareUrl(game?.path);
 
-  const doShare = async () => {
-    sfx.click();
-    haptic("light");
-    const ok = await share({ title: "RMC CLASSICS", text: shareText, url: shareUrl });
-    if (ok === true) toast.success("Result shared or copied");
-    if (ok === false) toast.error("Couldn't share or copy your result. Try the Copy button.");
+  // Closing a dialog cannot cancel a platform share sheet or clipboard promise.
+  // Keep its lock until it settles, but discard feedback for the old result.
+  const invalidateSession = () => {
+    session.current.active = false;
+    clearTimeout(copyTimer.current);
+    copyTimer.current = null;
   };
 
-  const copyText = async () => {
-    sfx.click();
+  useEffect(() => {
+    session.current = { active: Boolean(open && game) };
+    setCopied(false);
+    setPending(inFlight.current);
+    return invalidateSession;
+  }, [open, shareText, shareUrl, Boolean(game)]);
+
+  const closeDialog = () => {
+    invalidateSession();
+    onClose();
+  };
+
+  const runAction = async (copy) => {
+    if (!session.current.active || inFlight.current) return;
+    const current = session.current;
+    const isCurrent = () => current.active && session.current === current;
+    inFlight.current = true;
+    setPending(true);
+    clearTimeout(copyTimer.current);
+    copyTimer.current = null;
+    setCopied(false);
     try {
-      await navigator.clipboard.writeText(`${shareText}\n${shareUrl}`);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1600);
-      toast.success("Copied to clipboard");
-    } catch (e) {
-      toast.error("Couldn't copy");
+      sfx.click();
+      if (copy) {
+        await navigator.clipboard.writeText(`${shareText}\n${shareUrl}`);
+        if (!isCurrent()) return;
+        setCopied(true);
+        const timer = setTimeout(() => {
+          if (isCurrent() && copyTimer.current === timer) setCopied(false);
+        }, 1600);
+        copyTimer.current = timer;
+        toast.success("Copied to clipboard");
+      } else {
+        haptic("light");
+        const ok = await share({ title: "RMC CLASSICS", text: shareText, url: shareUrl });
+        if (!isCurrent()) return;
+        if (ok === true) toast.success("Result shared or copied");
+        if (ok === false) toast.error("Couldn't share or copy your result. Try the Copy button.");
+      }
+    } catch {
+      if (isCurrent()) toast.error(copy ? "Couldn't copy" : "Couldn't share or copy your result. Try the Copy button.");
+    } finally {
+      inFlight.current = false;
+      if (session.current.active) setPending(false);
     }
   };
+
+  const doShare = () => runAction(false);
+  const copyText = () => runAction(true);
 
   if (!game) return null;
 
   return (
-    <Dialog open={open} onOpenChange={onClose}>
+    <Dialog open={open} onOpenChange={(nextOpen) => { if (!nextOpen) closeDialog(); }}>
       <DialogContent className="max-w-md border-white/10 bg-[#16152b] text-white sm:rounded-3xl" data-testid="share-card-modal">
         <DialogHeader className="sr-only">
           <DialogTitle>Share your result</DialogTitle>
@@ -125,6 +167,8 @@ export default function ShareCard({ open, onClose, game, won, statLabel, statVal
               <button
                 type="button"
                 onClick={doShare}
+                disabled={pending}
+                aria-busy={pending}
                 data-testid="share-native-btn"
                 className="btn-arcade flex-1 rounded-2xl px-4 py-3 text-sm font-black"
               >
@@ -133,6 +177,8 @@ export default function ShareCard({ open, onClose, game, won, statLabel, statVal
               <button
                 type="button"
                 onClick={copyText}
+                disabled={pending}
+                aria-busy={pending}
                 data-testid="share-copy-btn"
                 className="btn-arcade btn-arcade-cyan flex-1 rounded-2xl px-4 py-3 text-sm font-black"
               >
@@ -141,7 +187,7 @@ export default function ShareCard({ open, onClose, game, won, statLabel, statVal
             </div>
             <button
               type="button"
-              onClick={() => { sfx.click(); onClose(); }}
+              onClick={() => { sfx.click(); closeDialog(); }}
               data-testid="share-close-btn"
               className="mt-3 w-full rounded-full border border-white/10 bg-white/5 px-4 py-2 text-xs uppercase tracking-widest text-[#a3a1c6] hover:text-white"
             >
@@ -153,3 +199,4 @@ export default function ShareCard({ open, onClose, game, won, statLabel, statVal
     </Dialog>
   );
 }
+
