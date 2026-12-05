@@ -132,6 +132,9 @@ uvicorn.run(app, fd=int(os.environ["RMC_TEST_LISTENER"]), ws="wsproto", log_leve
                     return response.read(MAX_BYTES + 1)
             result = verify('https://rmcclassics.com', manifest, get_test_asset)
             print(f"PASS: deployed frontend bytes match {result['verified_files']} candidate HTML/JS/CSS assets", flush=True)
+            if os.environ.get("RMC_NATIVE_LOGIN_RECEIPT"):
+                subprocess.run(["node", "scripts/verify-native-login-browser.cjs"],
+                               cwd=ROOT, env=env, check=True, timeout=120)
             # Full Spades matches: test-only CPU timer acceleration, real legal UI actions/API.
             acceptance.run("verify-computer-spades-browser.cjs", 150)
             # Legal computer Dominoes games exercise delayed saves across reset/exit.
@@ -146,11 +149,8 @@ uvicorn.run(app, fd=int(os.environ["RMC_TEST_LISTENER"]), ws="wsproto", log_leve
             # Focused signed-in score cases have a separate two-minute ceiling.
             acceptance.run("verify-crazy8-browser.cjs", 120)
             # Full legal game/lifecycle cases include real CPU delays; retain a bounded
-            # eight-minute ceiling as the suite now exceeds the former five minutes.
-            acceptance.run("verify-table-browser.cjs", 480)
-            if os.environ.get("RMC_NATIVE_LOGIN_RECEIPT"):
-                subprocess.run(["node", "scripts/verify-native-login-browser.cjs"],
-                               cwd=ROOT, env=env, check=True, timeout=120)
+            # ten-minute ceiling includes the expanded actual-app screenshot set.
+            acceptance.run("verify-table-browser.cjs", 600)
             for collection, record in preserved.items():
                 assert client[db_name][collection].find_one({"_id": record["_id"]}) == record
             print("PASS: existing account, progress and purchase records preserved", flush=True)

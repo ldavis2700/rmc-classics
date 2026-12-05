@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import time
 
 STAGES = (
     ('verify-computer-spades-browser.cjs', 150),
@@ -17,7 +18,7 @@ STAGES = (
     ('verify-snakes-browser.cjs', 120),
     ('verify-jenga-browser.cjs', 180),
     ('verify-crazy8-browser.cjs', 120),
-    ('verify-table-browser.cjs', 480),
+    ('verify-table-browser.cjs', 600),
 )
 
 
@@ -67,12 +68,15 @@ class Acceptance:
         if self.failed or index >= len(STAGES) or (name, timeout) != STAGES[index]:
             self.failed = True
             raise ValueError('Missing, duplicate, reordered or unexpected browser stage')
+        started = time.monotonic()
+        print(f'START: {name}; timeout={timeout}s', flush=True)
         try:
             subprocess.run(['node', 'scripts/' + name], cwd=self.root,
                            env=self.env, check=True, timeout=timeout)
         except BaseException:
             self.failed = True
             raise
+        print(f'PASS: {name}; elapsed={time.monotonic() - started:.1f}s', flush=True)
         self.stages.append(self.expected[index])
 
     def finish(self):
