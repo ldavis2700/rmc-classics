@@ -122,8 +122,8 @@ jobs:
         env:
           CI: 'false'
           BUILD_PATH: build-native
+          RMC_BUILD_DIR: build-native
           REACT_APP_BACKEND_URL: https://rmcclassics.com
-          REACT_APP_GA_MEASUREMENT_ID: ''
         run: npm run build
 
       - name: Setup Python
