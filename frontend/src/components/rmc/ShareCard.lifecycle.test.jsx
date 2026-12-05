@@ -6,8 +6,6 @@ import { toast } from "sonner";
 
 // Keep the real React and Radix dialog, portal, focus handling and buttons.
 // Only platform operations and unrelated sound/URL services are simulated.
-jest.mock("@/components/ui/dialog", () => require("../ui/dialog"), { virtual: true });
-jest.mock("@/lib/utils", () => require("../../lib/utils"), { virtual: true });
 jest.mock("@/lib/native", () => ({ share: jest.fn(), haptic: jest.fn() }), { virtual: true });
 jest.mock("@/lib/sound", () => ({ sfx: { click: jest.fn() } }), { virtual: true });
 jest.mock("@/lib/routes", () => ({ publicGameShareUrl: p => `https://example.test${p}` }), { virtual: true });
