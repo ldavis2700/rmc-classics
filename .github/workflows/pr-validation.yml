@@ -117,6 +117,15 @@ jobs:
           REACT_APP_GA_MEASUREMENT_ID: G-RMCCITEST0
         run: npm run build
 
+      - name: Build native-configured web bundle for isolated login validation
+        working-directory: frontend
+        env:
+          CI: 'false'
+          BUILD_PATH: build-native
+          REACT_APP_BACKEND_URL: https://rmcclassics.com
+          REACT_APP_GA_MEASUREMENT_ID: ''
+        run: npm run build
+
       - name: Setup Python
         uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
@@ -165,6 +174,7 @@ jobs:
       - name: Verify production bundle through real API and disposable MongoDB
         env:
           RMC_BROWSER_ACCEPTANCE: ${{ runner.temp }}/rmc-browser-acceptance.json
+          RMC_NATIVE_LOGIN_RECEIPT: ${{ runner.temp }}/rmc-native-login/acceptance.json
           RMC_APP_CAPTURE_DIR: ${{ runner.temp }}/rmc-app-captures
           RMC_CAPTURE_CANDIDATE: ${{ github.event.pull_request.head.sha || github.sha }}
           RMC_TEST_MONGO_URL: mongodb://127.0.0.1:27017/?serverSelectionTimeoutMS=5000
@@ -179,6 +189,16 @@ jobs:
           node --test tests/test_table_portrait_capture.cjs
           # Exercise the full runtime requirements, not the test dependency subset.
           "$RUNNER_TEMP/rmc-runtime/bin/python" scripts/run_table_browser_test.py
+
+      - name: Retain isolated native-configured login evidence
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: rmc-native-web-login-${{ github.event.pull_request.head.sha || github.sha }}
+          path: |
+            ${{ runner.temp }}/rmc-native-login/acceptance.json
+            frontend/build-native/rmc-release.json
+          if-no-files-found: error
+          retention-days: 14
 
       - name: Protect Apple Review remediation
         run: |

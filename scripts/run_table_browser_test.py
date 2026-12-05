@@ -148,6 +148,9 @@ uvicorn.run(app, fd=int(os.environ["RMC_TEST_LISTENER"]), ws="wsproto", log_leve
             # Full legal game/lifecycle cases include real CPU delays; retain a bounded
             # eight-minute ceiling as the suite now exceeds the former five minutes.
             acceptance.run("verify-table-browser.cjs", 480)
+            if os.environ.get("RMC_NATIVE_LOGIN_RECEIPT"):
+                subprocess.run(["node", "scripts/verify-native-login-browser.cjs"],
+                               cwd=ROOT, env=env, check=True, timeout=120)
             for collection, record in preserved.items():
                 assert client[db_name][collection].find_one({"_id": record["_id"]}) == record
             print("PASS: existing account, progress and purchase records preserved", flush=True)
