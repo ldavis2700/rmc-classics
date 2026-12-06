@@ -69,12 +69,17 @@ let webpackConfig = {
   jest: {
     configure: (jestConfig) => {
       // CRA's Jest 27 resolver predates package exports. Resolve the installed
-      // router's CJS entry points with Node rather than hard-coding dist paths.
+      // router's explicit default CJS exports (Node may select module-sync ESM).
+      const routerPackagePath = require.resolve("react-router/package.json");
+      const routerExports = require(routerPackagePath).exports;
+      const routerCjs = (subpath) => path.resolve(
+        path.dirname(routerPackagePath), routerExports[subpath].default.default
+      );
       jestConfig.moduleNameMapper = {
         ...jestConfig.moduleNameMapper,
         "^@/(.*)$": "<rootDir>/src/$1",
-        "^react-router$": require.resolve("react-router"),
-        "^react-router/dom$": require.resolve("react-router/dom"),
+        "^react-router$": routerCjs("."),
+        "^react-router/dom$": routerCjs("./dom"),
       };
       jestConfig.setupFiles = [
         ...(jestConfig.setupFiles || []),
