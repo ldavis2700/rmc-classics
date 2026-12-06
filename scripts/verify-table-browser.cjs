@@ -715,6 +715,20 @@ async function verifyGameHeaderControls(browser) {
   const context = await browser.newContext({ hasTouch: true });
   await context.route("**/*", (route) => new URL(route.request().url()).origin === new URL(base).origin
     ? route.continue() : route.abort());
+  await context.addInitScript(() => {
+    window.__rmcHeaderShare = { requests: [], pending: [], writes: [], copies: [] };
+    Object.defineProperty(navigator, "share", { configurable: true, value: payload =>
+      new Promise((resolve, reject) => {
+        window.__rmcHeaderShare.requests.push(payload);
+        window.__rmcHeaderShare.pending.push({ resolve, reject });
+      }) });
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: {
+      writeText: text => new Promise(resolve => {
+        window.__rmcHeaderShare.writes.push(text);
+        window.__rmcHeaderShare.copies.push(resolve);
+      }),
+    } });
+  });
   const page = await context.newPage();
   page.on("pageerror", (error) => errors.push(error.message));
   try {
@@ -731,6 +745,37 @@ async function verifyGameHeaderControls(browser) {
         const box = await control.boundingBox();
         assert(box && box.width >= 44 && box.height >= 44,
           `${id} touch target must be at least 44px at ${width}x${height}`);
+      }
+      if (width === 320) {
+        // Exercise the real compiled header and native wrapper; stub platform I/O only.
+        const shareButton = page.getByTestId("game-share");
+        await shareButton.evaluate(button => { button.click(); button.click(); });
+        await page.waitForFunction(() => window.__rmcHeaderShare.requests.length === 1);
+        assert(await shareButton.isDisabled());
+        assert.equal(await shareButton.getAttribute("aria-busy"), "true");
+        assert.deepEqual(await page.evaluate(() => window.__rmcHeaderShare.requests), [{
+          title: "Memory Match Online | RMC CLASSICS",
+          text: "Play Memory Match online at RMC CLASSICS.",
+          url: "https://rmcclassics.com/play/memory?ref=player-share",
+          dialogTitle: "Share Memory Match",
+        }]);
+        await page.evaluate(() => window.__rmcHeaderShare.pending.shift().reject(new DOMException("Cancelled", "AbortError")));
+        await page.waitForFunction(() => !document.querySelector('[data-testid="game-share"]').disabled);
+        assert.deepEqual(await page.evaluate(() => window.__rmcHeaderShare.writes), []);
+        assert.equal(await page.getByText("Game link shared or copied", { exact: true }).count(), 0);
+        assert.equal(await page.getByText("Couldn't share or copy the game link", { exact: true }).count(), 0);
+        await shareButton.click();
+        await page.waitForFunction(() => window.__rmcHeaderShare.requests.length === 2);
+        await page.evaluate(() => window.__rmcHeaderShare.pending.shift().reject(new DOMException("Denied", "NotAllowedError")));
+        await page.waitForFunction(() => window.__rmcHeaderShare.writes.length === 1);
+        assert.deepEqual(await page.evaluate(() => window.__rmcHeaderShare.writes),
+          ["Play Memory Match online at RMC CLASSICS. https://rmcclassics.com/play/memory?ref=player-share"]);
+        assert(await shareButton.isDisabled());
+        assert.equal(await page.getByText("Game link shared or copied", { exact: true }).count(), 0);
+        await page.evaluate(() => window.__rmcHeaderShare.copies.shift()());
+        await page.getByText("Game link shared or copied", { exact: true }).waitFor();
+        assert(await shareButton.isEnabled());
+        await page.getByText("Game link shared or copied", { exact: true }).waitFor({ state: "hidden" });
       }
       await page.getByTestId("memory-card-0").click();
       await page.getByTestId("memory-card-1").click();
@@ -762,11 +807,24 @@ async function verifyGameHeaderControls(browser) {
           .getByRole("button", { name: "?", exact: true }).count(), 16,
           "A previous turn's matching callback must not reveal cards after Reset");
       }
+      if (width === 320) {
+        await page.getByTestId("game-share").click();
+        await page.waitForFunction(() => window.__rmcHeaderShare.requests.length === 3);
+        assert(await page.getByTestId("game-share").isDisabled());
+      }
       await page.getByTestId("game-back").click();
       await page.waitForURL(`${base}/library`);
       await page.getByTestId("game-card-memory").waitFor();
+      if (width === 320) {
+        await page.evaluate(() => window.__rmcHeaderShare.pending.shift().resolve());
+        await page.waitForTimeout(50);
+        assert.equal(await page.getByText("Game link shared or copied", { exact: true }).count(), 0);
+        assert.equal(await page.getByText("Couldn't share or copy the game link", { exact: true }).count(), 0);
+        assert.equal(await page.getByTestId("game-share").count(), 0);
+        console.log("PASS: compiled header Share exact public payload, repeated-click lock, silent cancellation without copy, denied Web Share clipboard fallback, pending feedback and silent completion after Back; platform APIs stubbed, no external sends");
+      }
     }
-    console.log("PASS: game Back/Share/Reset 44px targets, no overflow, mid-resolution Memory reset and Library return at 320x844, 844x390 and 667x375; share actionability only, no external share");
+    console.log("PASS: game Back/Share/Reset 44px targets, no overflow, mid-resolution Memory reset and Library return at 320x844, 844x390 and 667x375; header sharing platform APIs simulated, no external share");
   } finally { await context.close(); }
 }
 
