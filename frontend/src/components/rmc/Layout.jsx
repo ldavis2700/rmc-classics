@@ -28,7 +28,7 @@ export default function Layout({ children }) {
 
   useEffect(() => {
     const referralSource = new URLSearchParams(location.search).get("ref");
-    const gameId = location.pathname.match(/^\/play\/([a-z0-9-]+)$/)?.[1];
+    const gameId = location.pathname.match(/^\/play\/([a-z0-9-]+)\/?$/)?.[1];
     if (referralSource !== "player-share" || !gameId) return;
 
     const dedupeKey = `rmc:referral-landing:player-share:${gameId}`;

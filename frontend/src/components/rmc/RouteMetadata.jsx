@@ -35,6 +35,10 @@ function ensureRobotsMeta() {
 }
 
 export function metadataForPath(pathname) {
+  // Static directory hosts may append one slash to a canonical public route.
+  if (pathname.length > 1 && pathname.endsWith("/") && !pathname.endsWith("//")) {
+    pathname = pathname.slice(0, -1);
+  }
   const game = GAMES.find(({ path }) => path === pathname);
   if (game) {
     return {

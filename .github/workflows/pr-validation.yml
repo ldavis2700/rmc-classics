@@ -95,7 +95,7 @@ jobs:
         working-directory: frontend
         env:
           CI: 'true'
-        run: npm test -- --watchAll=false --runInBand --testPathPattern='(BattlePlay|ShareCard|GameShell).lifecycle.test.jsx'
+        run: npm test -- --watchAll=false --runInBand --testPathPattern='(BattlePlay|ShareCard|GameShell|RouteMetadata).lifecycle.test.jsx'
 
       - name: Verify API request timeout
         working-directory: frontend
