@@ -67,7 +67,21 @@ if (config.enableHealthCheck) {
 
 let webpackConfig = {
   jest: {
-    configure: { moduleNameMapper: { "^@/(.*)$": "<rootDir>/src/$1" } },
+    configure: (jestConfig) => {
+      // CRA's Jest 27 resolver predates package exports. Resolve the installed
+      // router's CJS entry points with Node rather than hard-coding dist paths.
+      jestConfig.moduleNameMapper = {
+        ...jestConfig.moduleNameMapper,
+        "^@/(.*)$": "<rootDir>/src/$1",
+        "^react-router$": require.resolve("react-router"),
+        "^react-router/dom$": require.resolve("react-router/dom"),
+      };
+      jestConfig.setupFiles = [
+        ...(jestConfig.setupFiles || []),
+        require.resolve("./scripts/jest-platform.cjs"),
+      ];
+      return jestConfig;
+    },
   },
   eslint: {
     configure: {
