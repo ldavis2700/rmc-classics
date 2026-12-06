@@ -48,7 +48,14 @@ def verify(origin, manifest, get=fetch_bytes):
         raise GateError('Deployed manifest is not JSON') from exc
     if deployed != manifest:
         raise GateError('Deployed frontend manifest differs from candidate')
-    total = 0
+    # The public entry route can be routed/cached separately from index.html.
+    # Matching retained assets must not bless a stale homepage or pilot fallback.
+    entry = get(origin + '/')
+    if len(entry) > MAX_BYTES:
+        raise GateError('Frontend verification size limit exceeded')
+    if hashlib.sha256(entry).hexdigest() != files['index.html']:
+        raise GateError('Frontend root page differs from candidate index.html')
+    total = len(entry)
     for name, expected in files.items():
         data = get(origin + '/' + quote(name, safe='/'))
         total += len(data)
@@ -74,3 +81,4 @@ def main():
 
 if __name__ == '__main__':
     main()
+

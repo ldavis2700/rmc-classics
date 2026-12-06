@@ -25,6 +25,7 @@ class FrontendReleaseTests(unittest.TestCase):
         self.manifest = json.loads((self.root / 'rmc-release.json').read_text())
         self.responses = {'/' + p: (self.root / p).read_bytes() for p in self.manifest['files']}
         self.responses['/rmc-release.json'] = (self.root / 'rmc-release.json').read_bytes()
+        self.responses['/'] = self.responses['/index.html']
 
     def generate(self):
         return subprocess.run(['node', str(ROOT / 'frontend/scripts/generate-release-manifest.mjs')],
@@ -53,6 +54,20 @@ class FrontendReleaseTests(unittest.TestCase):
             with self.subTest(data=data), self.assertRaises(gate.GateError):
                 gate.verify('https://rmcclassics.com', self.manifest, lambda _: data)
 
+    def test_matching_assets_cannot_hide_a_stale_entry_page(self):
+        for bad in (b'<html>founding pilot</html>', b'<script src="/old.js"></script>'):
+            with self.subTest(body=bad), self.assertRaises(gate.GateError):
+                gate.verify('https://rmcclassics.com', self.manifest,
+                            lambda url: bad if url == 'https://rmcclassics.com/' else self.get(url))
+
+    def test_root_network_failure_does_not_pass(self):
+        def unavailable(url):
+            if url == 'https://rmcclassics.com/':
+                raise OSError('unavailable')
+            return self.get(url)
+        with self.assertRaises(OSError):
+            gate.verify('https://rmcclassics.com', self.manifest, unavailable)
+
     def test_unsafe_manifest_paths_and_origins_never_requested(self):
         for path in ('../secret.js', '/static/js/main.x.js', 'https://other/main.js', 'x/../a.js', 'a?token=x.js'):
             manifest = copy.deepcopy(self.manifest)
@@ -74,3 +89,4 @@ class FrontendReleaseTests(unittest.TestCase):
             return self.get(url)
         with self.assertRaises(OSError):
             gate.verify('https://rmcclassics.com', self.manifest, unavailable)
+
