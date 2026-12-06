@@ -7,6 +7,8 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts'))
@@ -67,6 +69,48 @@ class FrontendReleaseTests(unittest.TestCase):
             return self.get(url)
         with self.assertRaises(OSError):
             gate.verify('https://rmcclassics.com', self.manifest, unavailable)
+
+    def test_root_gate_with_real_http_transport(self):
+        # Route the verifier's HTTPS-origin requests to loopback to exercise
+        # urllib, without contacting production or claiming TLS validation.
+        responses = self.responses
+        requested = []
+        state = {'status': 200, 'body': responses['/']}
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                requested.append(self.path)
+                status = state['status'] if self.path == '/' else 200
+                self.send_response(status)
+                if 300 <= status < 400:
+                    self.send_header('Location', '/index.html?private=fixture')
+                self.end_headers()
+                self.wfile.write(state['body'] if self.path == '/' else responses.get(self.path, b''))
+
+            def log_message(self, *args):
+                pass
+
+        with ThreadingHTTPServer(('127.0.0.1', 0), Handler) as server:
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                origin = 'https://rmcclassics.com'
+                local = f'http://127.0.0.1:{server.server_port}'
+                get = lambda url: gate.fetch_bytes(local + url.removeprefix(origin))
+                result = gate.verify(origin, self.manifest, get)
+                self.assertFalse(result['resubmission_ready'])
+                self.assertEqual(requested, ['/rmc-release.json', '/']
+                                 + ['/' + name for name in self.manifest['files']])
+                for status in (200, 301, 302, 303, 307, 308, 503):
+                    requested.clear()
+                    state.update(status=status, body=b'<html>stale pilot</html>')
+                    with self.subTest(status=status):
+                        with self.assertRaises((gate.GateError, OSError)):
+                            gate.verify(origin, self.manifest, get)
+                        self.assertEqual(requested, ['/rmc-release.json', '/'])
+            finally:
+                server.shutdown()
+                thread.join(timeout=5)
 
     def test_unsafe_manifest_paths_and_origins_never_requested(self):
         for path in ('../secret.js', '/static/js/main.x.js', 'https://other/main.js', 'x/../a.js', 'a?token=x.js'):
