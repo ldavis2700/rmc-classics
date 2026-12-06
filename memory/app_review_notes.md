@@ -28,7 +28,7 @@ Provide **both** — reviewer may test either. Both are pre-seeded on the live b
 
 Alternative account (also works):
 - Username: *(Retrieve only from the authorized private reviewer account store; never commit)*
-- Password: *(Rotate the prior value; enter the new value privately in App Store Connect)*
+- Password: [REDACTED — rotate the legacy reviewer credential; enter its replacement only in App Store Connect private fields.]
 
 ## Notes (paste into the "Notes" field — this is the letter to the reviewer)
 
