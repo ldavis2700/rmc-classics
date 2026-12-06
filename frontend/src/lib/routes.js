@@ -17,8 +17,8 @@ export function publicBattleInviteUrl(roomId) {
 
 export function publicGameUrl(gamePath) {
   const safePath =
-    typeof gamePath === "string" && /^\/play\/[a-z0-9-]+$/.test(gamePath)
-      ? gamePath
+    typeof gamePath === "string" && /^\/play\/[a-z0-9-]+\/?$/.test(gamePath)
+      ? gamePath.replace(/\/$/, "")
       : "/library";
   return `${publicAppBaseUrl()}${safePath}`;
 }

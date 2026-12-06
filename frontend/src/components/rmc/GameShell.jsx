@@ -37,7 +37,7 @@ export default function GameShell({ title, subtitle, color = "#FF479A", children
       });
       if (!isCurrent()) return;
       if (result === true) {
-        const gameId = pathname.match(/^\/play\/([a-z0-9-]+)$/)?.[1];
+        const gameId = pathname.match(/^\/play\/([a-z0-9-]+)\/?$/)?.[1];
         if (gameId) {
           trackEvent("game_share_completed", {
             game_id: gameId,

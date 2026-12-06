@@ -25,8 +25,8 @@ function Fixture() {
   return <GameShell title={pathname === "/play/spades" ? "Spades" : "Memory Match"}><p>Game</p></GameShell>;
 }
 const button = () => container.querySelector('[data-testid="game-share"]');
-const render = () => act(async () => root.render(
-  <React.StrictMode><MemoryRouter initialEntries={["/play/memory"]}><Fixture /></MemoryRouter></React.StrictMode>
+const render = (initialPath = "/play/memory") => act(async () => root.render(
+  <React.StrictMode><MemoryRouter initialEntries={[initialPath]}><Fixture /></MemoryRouter></React.StrictMode>
 ));
 const click = () => act(async () => button().click());
 const settle = (request, outcome) => act(async () => {
@@ -54,10 +54,10 @@ afterEach(async () => {
   else process.env.REACT_APP_PUBLIC_APP_URL = publicUrl;
 });
 
-test("StrictMode real Share button locks immediately and forwards the public game payload once", async () => {
+test.each(["/play/memory", "/play/memory/"])("StrictMode Share on %s locks immediately and forwards the canonical public payload once", async initialPath => {
   const request = deferred();
   share.mockReturnValue(request.promise);
-  await render();
+  await render(initialPath);
   await act(async () => { button().click(); button().click(); });
   expect(share).toHaveBeenCalledTimes(1);
   expect(share).toHaveBeenCalledWith({

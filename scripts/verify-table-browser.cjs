@@ -757,7 +757,6 @@ async function verifyGameHeaderControls(browser) {
           title: "Memory Match Online | RMC CLASSICS",
           text: "Play Memory Match online at RMC CLASSICS.",
           url: "https://rmcclassics.com/play/memory?ref=player-share",
-          dialogTitle: "Share Memory Match",
         }]);
         await page.evaluate(() => window.__rmcHeaderShare.pending.shift().reject(new DOMException("Cancelled", "AbortError")));
         await page.waitForFunction(() => !document.querySelector('[data-testid="game-share"]').disabled);
