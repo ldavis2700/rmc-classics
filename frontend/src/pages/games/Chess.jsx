@@ -201,8 +201,14 @@ export default function Chess() {
                 >
                   {piece && (
                     <span
-                      className="drop-shadow-md"
-                      style={{ color: cell.color === "w" ? "#ffffff" : "#0b0a1a" }}
+                      style={{
+                        color: cell.color === "w" ? "#ffffff" : "#0b0a1a",
+                        // Opposite-color edges keep both armies visible on either square.
+                        textShadow: [
+                          "-1px -1px", "0 -1px", "1px -1px", "-1px 0",
+                          "1px 0", "-1px 1px", "0 1px", "1px 1px",
+                        ].map((offset) => `${offset} 0 ${cell.color === "w" ? "#0b0a1a" : "#ffffff"}`).join(", "),
+                      }}
                     >
                       {PIECE_UNICODE[piece]}
                     </span>
