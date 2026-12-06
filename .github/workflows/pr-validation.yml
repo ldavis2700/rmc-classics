@@ -91,11 +91,11 @@ jobs:
           CI: 'true'
         run: npm test -- --watchAll=false --runInBand --testPathPattern=Pilot.links.test.jsx
 
-      - name: Verify battle and share dialog lifecycle
+      - name: Verify battle and sharing lifecycle
         working-directory: frontend
         env:
           CI: 'true'
-        run: npm test -- --watchAll=false --runInBand --testPathPattern='(BattlePlay|ShareCard).lifecycle.test.jsx'
+        run: npm test -- --watchAll=false --runInBand --testPathPattern='(BattlePlay|ShareCard|GameShell).lifecycle.test.jsx'
 
       - name: Verify API request timeout
         working-directory: frontend
