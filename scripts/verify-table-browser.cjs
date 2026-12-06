@@ -731,11 +731,43 @@ async function verifyGameHeaderControls(browser) {
   });
   const page = await context.newPage();
   page.on("pageerror", (error) => errors.push(error.message));
+  const assertPublicMetadata = async (route, title) => {
+    await page.waitForFunction(({ route, title }) =>
+      document.title === title &&
+      document.querySelector('link[rel="canonical"]')?.getAttribute("href") === "https://rmcclassics.com" + route &&
+      document.querySelector('meta[name="robots"]')?.getAttribute("content") === "index,follow",
+      { route, title });
+    assert.equal(await page.locator('meta[property="og:title"]').getAttribute("content"), title);
+    assert.equal(await page.locator('meta[name="twitter:title"]').getAttribute("content"), title);
+    assert.equal(await page.locator('meta[property="og:url"]').getAttribute("content"), "https://rmcclassics.com" + route);
+  };
+  const referralEvents = () => page.evaluate(() => (window.dataLayer || [])
+    .map(entry => Array.from(entry))
+    .filter(entry => entry[0] === "event" && entry[1] === "game_referral_landing"));
   try {
     for (const [width, height] of [[320, 844], [844, 390], [667, 375]]) {
       await page.setViewportSize({ width, height });
-      await page.goto(`${base}/play/memory`);
+      await page.goto(`${base}/play/memory${width === 320 ? "?ref=player-share&private=ci-private-sentinel" : ""}`);
       await page.getByTestId("memory-board").waitFor();
+      if (width === 320) {
+        assert.equal(new URL(page.url()).pathname, "/play/memory/", "Exercise the real static directory redirect");
+        await assertPublicMetadata("/play/memory", "Memory Match Online | RMC CLASSICS");
+        await page.waitForFunction(() => (window.dataLayer || []).some(entry =>
+          entry[0] === "event" && entry[1] === "game_referral_landing"));
+        assert.deepEqual(await referralEvents(), [["event", "game_referral_landing", {
+          game_id: "memory", referral_source: "player_share",
+          page_path: "/play", page_location: "https://rmcclassics.com/play",
+          page_referrer: "", page_title: "RMC CLASSICS",
+        }]]);
+        assert.equal(await page.evaluate(() => sessionStorage.getItem("rmc:referral-landing:player-share:memory")), "1");
+        // Reload the redirected URL in the same session: real analytics helper, no provider sends.
+        await page.reload();
+        await page.getByTestId("memory-board").waitFor();
+        await assertPublicMetadata("/play/memory", "Memory Match Online | RMC CLASSICS");
+        await page.waitForFunction(() => (window.dataLayer || []).some(entry =>
+          entry[0] === "event" && entry[1] === "page_view"));
+        assert.deepEqual(await referralEvents(), [], "Reload must not duplicate the per-session referral");
+      }
       await page.evaluate(() => document.fonts.ready);
       assert(await page.locator("html").evaluate((el) => el.scrollWidth <= innerWidth),
         `Game header must fit ${width}x${height}`);
@@ -821,6 +853,16 @@ async function verifyGameHeaderControls(browser) {
         assert.equal(await page.getByText("Couldn't share or copy the game link", { exact: true }).count(), 0);
         assert.equal(await page.getByTestId("game-share").count(), 0);
         console.log("PASS: compiled header Share exact public payload, repeated-click lock, silent cancellation without copy, denied Web Share clipboard fallback, pending feedback and silent completion after Back; platform APIs stubbed, no external sends");
+        await assertPublicMetadata("/library", "Classic Games Library | RMC CLASSICS");
+        await page.getByTestId("footer-privacy").click();
+        await page.waitForURL(`${base}/privacy`);
+        await assertPublicMetadata("/privacy", "Privacy Policy | RMC CLASSICS");
+        await page.reload();
+        await page.waitForURL(`${base}/privacy/`);
+        await assertPublicMetadata("/privacy", "Privacy Policy | RMC CLASSICS");
+        assert.deepEqual(await referralEvents(), []);
+        console.log("PASS: compiled Memory directory redirect preserves canonical/social metadata; exact privacy-safe referral payload, reload dedupe, SPA Library metadata and reloaded Privacy metadata; external requests blocked");
+
       }
     }
     console.log("PASS: game Back/Share/Reset 44px targets, no overflow, mid-resolution Memory reset and Library return at 320x844, 844x390 and 667x375; header sharing platform APIs simulated, no external share");
