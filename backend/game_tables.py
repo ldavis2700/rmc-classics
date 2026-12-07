@@ -42,6 +42,20 @@ class TableService:
         self.rooms = db.game_tables
         self.public_name = public_name
 
+    async def ensure_live_user(self, user):
+        current = await self.db.users.find_one({"id": user["id"]}, {"account_deletion_pending": 1})
+        if not current or current.get("account_deletion_pending"):
+            raise HTTPException(401, "Account is being deleted")
+
+    async def verify_persisted_players(self, room):
+        # A participant can disappear while insert/replace is in flight. Deletion
+        # removes whole affected tables, so complete that cleanup before returning.
+        for uid in room["participant_ids"]:
+            current = await self.db.users.find_one({"id": uid}, {"account_deletion_pending": 1})
+            if not current or current.get("account_deletion_pending"):
+                await self.rooms.delete_one({"_id": room["_id"], "participant_ids": uid})
+                raise HTTPException(410, "This table has closed. Start or join a new table.")
+
     async def indexes(self):
         await self.rooms.create_index("participant_ids", unique=True,
                                       partialFilterExpression={"active": True}, name="one_active_table_per_user")
@@ -92,6 +106,7 @@ class TableService:
         result = await self.rooms.replace_one({"_id": old["_id"], "version": old["version"]}, updated)
         if result.modified_count != 1:
             raise HTTPException(409, "The table changed. Refresh and try again.")
+        await self.verify_persisted_players(updated)
         return updated
 
     def deadline(self, room):
@@ -116,6 +131,7 @@ class TableService:
         return self.view(room, user["id"])
 
     async def match(self, body, user):
+        await self.ensure_live_user(user)
         # Serialize public queue decisions across workers so simultaneous arrivals
         # join the same waiting table instead of creating separate empty tables.
         token = secrets.token_hex(16)
@@ -161,6 +177,7 @@ class TableService:
                     "purge_at": datetime.now(timezone.utc) + timedelta(days=1), "state": None}
             try:
                 await self.rooms.insert_one(room)
+                await self.verify_persisted_players(room)
                 return self.view(room, user["id"])
             except DuplicateKeyError:
                 existing = await self.current(user)
@@ -169,6 +186,7 @@ class TableService:
         raise HTTPException(503, "Could not open a table. Please try again.")
 
     async def join(self, code, user):
+        await self.ensure_live_user(user)
         room = await self.load(code, user, member=False)
         if user["id"] in room["participant_ids"]:
             return self.view(room, user["id"])

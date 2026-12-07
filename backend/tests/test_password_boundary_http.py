@@ -706,3 +706,103 @@ def test_deletion_cleanup_can_retry_after_failure_and_blocks_scores(server, monk
             assert await original.users.find_one({"id": uid}) is None
             assert await original.game_events.count_documents({"user_id": uid}) == 0
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("game", ["dominoes", "spades"])
+@pytest.mark.parametrize("operation", ["create", "join"])
+def test_table_write_racing_deletion_leaves_no_player_reference(server, monkeypatch, game, operation):
+    async def run():
+        await server.startup()
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(
+                app=server.app, raise_app_exceptions=False), base_url="http://test") as client:
+            accounts = []
+            for i in range(3):
+                r = await client.post("/api/auth/register", json=payload(
+                    "table-race-fixture", f"table-race-{i}@example.com"))
+                assert r.status_code == 200
+                accounts.append(r.json())
+            uid = accounts[0]["user"]["id"]
+            headers = [{"Authorization": "Bearer " + a["token"]} for a in accounts]
+            host_room = await client.post("/api/tables/match", headers=headers[1],
+                json={"game": game, "visibility": "private"})
+            assert host_room.status_code == 200
+            code = host_room.json()["id"]
+            unrelated = await client.post("/api/tables/match", headers=headers[2],
+                json={"game": game, "visibility": "private"})
+            assert unrelated.status_code == 200
+            other_code = unrelated.json()["id"]
+            other_before = await server.db.game_tables.find_one({"_id": other_code})
+            entered, resume = asyncio.Event(), asyncio.Event()
+            rooms = server.table_service.rooms
+            written = {}
+            class Rooms:
+                def __getattr__(self, name):
+                    return getattr(rooms, name)
+                async def insert_one(self, doc, *args, **kwargs):
+                    if operation == "create":
+                        written.update(doc)
+                        entered.set()
+                        await asyncio.wait_for(resume.wait(), 5)
+                    return await rooms.insert_one(doc, *args, **kwargs)
+                async def replace_one(self, query, doc, *args, **kwargs):
+                    if operation == "join":
+                        written.update(doc)
+                        entered.set()
+                        await asyncio.wait_for(resume.wait(), 5)
+                    return await rooms.replace_one(query, doc, *args, **kwargs)
+            monkeypatch.setattr(server.table_service, "rooms", Rooms())
+            async def write():
+                if operation == "create":
+                    return await client.post("/api/tables/match", headers=headers[0],
+                        json={"game": game, "visibility": "private"})
+                return await client.post(f"/api/tables/{code}/join", headers=headers[0])
+            task = asyncio.create_task(write())
+            try:
+                await asyncio.wait_for(entered.wait(), 5)
+                deleted = await client.request("DELETE", "/api/auth/account", headers=headers[0],
+                    json={"password": "table-race-fixture"})
+                assert deleted.status_code == 200
+            finally:
+                resume.set()
+            response = await asyncio.wait_for(task, 5)
+            assert await server.db.users.find_one({"id": uid}) is None
+            assert await rooms.count_documents({"participant_ids": uid}) == 0
+            assert await rooms.count_documents({"members.id": uid}) == 0
+            assert response.status_code in (401, 404, 409, 410)
+            assert "members" not in response.json() and "state" not in response.json()
+            absent = await client.get(f"/api/tables/{written['_id']}", headers=headers[1])
+            assert absent.status_code == 404
+            assert await rooms.find_one({"_id": other_code}) == other_before
+            assert (await client.get(f"/api/tables/{other_code}", headers=headers[2])).status_code == 200
+            if operation == "create":
+                assert (await client.get(f"/api/tables/{code}", headers=headers[1])).status_code == 200
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("game", ["dominoes", "spades"])
+@pytest.mark.parametrize("operation", ["create", "join"])
+def test_pending_deletion_cannot_create_or_join_table(server, game, operation):
+    async def run():
+        await server.startup()
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app), base_url="http://test") as client:
+            accounts = []
+            for i in range(2):
+                r = await client.post("/api/auth/register", json=payload(
+                    "pending-table-fixture", f"pending-table-{i}@example.com"))
+                assert r.status_code == 200
+                accounts.append(r.json())
+            headers = [{"Authorization": "Bearer " + a["token"]} for a in accounts]
+            created = await client.post("/api/tables/match", headers=headers[1],
+                json={"game": game, "visibility": "private"})
+            assert created.status_code == 200
+            await server.db.users.update_one({"id": accounts[0]["user"]["id"]},
+                {"$set": {"account_deletion_pending": True}})
+            before = await database_snapshot(server.db)
+            if operation == "create":
+                response = await client.post("/api/tables/match", headers=headers[0],
+                    json={"game": game, "visibility": "private"})
+            else:
+                response = await client.post(f"/api/tables/{created.json()['id']}/join", headers=headers[0])
+            assert response.status_code == 401
+            assert await database_snapshot(server.db) == before
+    asyncio.run(run())

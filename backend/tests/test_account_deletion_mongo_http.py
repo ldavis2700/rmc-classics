@@ -17,6 +17,8 @@ from test_password_boundary_http import (
     test_account_deletion_cleans_relationships_and_pseudonymizes_audit_records,
     test_deletion_racing_score_never_leaves_personal_event,
     test_deletion_cleanup_can_retry_after_failure_and_blocks_scores,
+    test_table_write_racing_deletion_leaves_no_player_reference,
+    test_pending_deletion_cannot_create_or_join_table,
 )
 
 
