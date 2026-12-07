@@ -273,6 +273,71 @@ def test_battle_revoked_accounts_receive_no_further_state_or_moves(server, state
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("game,capacity", [("dominoes", 2), ("spades", 4)])
+@pytest.mark.parametrize("phase", ["waiting", "playing", "ended"])
+def test_account_deletion_removes_affected_tables_and_preserves_other_players(server, game, capacity, phase):
+    async def run():
+        await server.startup()
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app), base_url="http://test") as client:
+            accounts = []
+            for i in range(capacity + 1):
+                registered = await client.post("/api/auth/register", json=payload(
+                    "table-deletion-fixture", f"table-delete-{i}@example.com"))
+                assert registered.status_code == 200
+                accounts.append((registered.json()["user"], {
+                    "Authorization": "Bearer " + registered.json()["token"]}))
+            owner, owner_headers = accounts[0]
+            peer, peer_headers = accounts[1]
+            unrelated, unrelated_headers = accounts[-1]
+            created = await client.post("/api/tables/match", headers=owner_headers,
+                                        json={"game": game, "visibility": "private"})
+            assert created.status_code == 200
+            code = created.json()["id"]
+            if phase != "waiting":
+                for _, headers in accounts[1:capacity]:
+                    joined = await client.post(f"/api/tables/{code}/join", headers=headers)
+                    assert joined.status_code == 200
+                assert joined.json()["status"] == "playing"
+            if phase == "ended":
+                assert (await client.post(f"/api/tables/{code}/leave", headers=owner_headers)).status_code == 200
+            other = await client.post("/api/tables/match", headers=unrelated_headers,
+                                      json={"game": game, "visibility": "private"})
+            assert other.status_code == 200
+            other_code = other.json()["id"]
+            assert other_code != code
+            before = await database_snapshot(server.db)
+            # A failed password check must leave every record and index unchanged.
+            denied = await client.request("DELETE", "/api/auth/account", headers=owner_headers,
+                                          json={"password": "incorrect-fixture"})
+            assert denied.status_code == 401
+            assert await database_snapshot(server.db) == before
+            survivors = {u["id"]: deepcopy(await server.db.users.find_one({"id": u["id"]}))
+                         for u, _ in accounts[1:]}
+            other_before = deepcopy(await server.db.game_tables.find_one({"_id": other_code}))
+            deleted = await client.request("DELETE", "/api/auth/account", headers=owner_headers,
+                                           json={"password": "table-deletion-fixture"})
+            assert deleted.status_code == 200 and deleted.json()["deleted"] is True
+            assert await server.db.users.find_one({"id": owner["id"]}) is None
+            assert await server.db.game_tables.find_one({"_id": code}) is None
+            assert await server.db.game_tables.count_documents({"participant_ids": owner["id"]}) == 0
+            assert await server.db.game_tables.count_documents({"members.id": owner["id"]}) == 0
+            for uid, account in survivors.items():
+                assert await server.db.users.find_one({"id": uid}) == account
+            assert await server.db.game_tables.find_one({"_id": other_code}) == other_before
+            # Old bearer access is revoked; peers get no cached table or hand.
+            assert (await client.get("/api/auth/me", headers=owner_headers)).status_code == 401
+            assert (await client.get(f"/api/tables/{code}", headers=owner_headers)).status_code == 401
+            for method, path in [("GET", f"/api/tables/{code}"), ("POST", f"/api/tables/{code}/join")]:
+                missing = await client.request(method, path, headers=peer_headers)
+                assert missing.status_code == 404
+                assert set(missing.json()) == {"detail"}
+            assert (await client.get("/api/tables/current", headers=peer_headers)).json()["room"] is None
+            assert (await client.get(f"/api/tables/{other_code}", headers=unrelated_headers)).status_code == 200
+            assert (await client.get("/api/auth/me", headers=peer_headers)).status_code == 200
+    asyncio.run(run())
+
+
+
 @pytest.mark.parametrize("password", ["a" * 73, "é" * 37, "🔐" * 19, "a" * 71 + "é"])
 def test_registration_rejects_long_password_without_account_or_token(server, password):
     async def run():
@@ -455,3 +520,4 @@ def test_boundary_operator_startup_provisions_usable_credentials(server, monkeyp
         assert await server.db.users.find_one({"id": "startup-player"}) == player_before
         assert await server.db.game_events.find_one({"id": "preserved-event"}) == event_before
     asyncio.run(run())
+
