@@ -1,6 +1,6 @@
 """Authenticated table deletion against CI's disposable loopback MongoDB.
 
-Reuses the six HTTP acceptance scenarios without substituting in-memory storage.
+Reuses the HTTP acceptance scenarios without substituting in-memory storage.
 Never reads .env or accepts a remote database URI.
 """
 import importlib.util
@@ -14,6 +14,7 @@ import pytest
 
 from test_password_boundary_http import (
     test_account_deletion_removes_affected_tables_and_preserves_other_players,
+    test_account_deletion_cleans_relationships_and_pseudonymizes_audit_records,
 )
 
 

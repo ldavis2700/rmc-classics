@@ -521,3 +521,86 @@ def test_boundary_operator_startup_provisions_usable_credentials(server, monkeyp
         assert await server.db.game_events.find_one({"id": "preserved-event"}) == event_before
     asyncio.run(run())
 
+
+
+def test_account_deletion_cleans_relationships_and_pseudonymizes_audit_records(server):
+    """Synthetic persisted references survive only in pseudonymous audit form."""
+    async def run():
+        await server.startup()
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app), base_url="http://test") as client:
+            accounts = []
+            for i in range(3):
+                response = await client.post("/api/auth/register", json=payload(
+                    "reference-deletion-fixture", f"reference-delete-{i}@example.com"))
+                assert response.status_code == 200
+                accounts.append(response.json())
+            uid, peer, other = [a["user"]["id"] for a in accounts]
+            headers = {"Authorization": "Bearer " + accounts[0]["token"]}
+            # Include both directions and unrelated edges to detect blanket cleanup.
+            await server.db.users.update_one({"id": peer}, {"$set": {
+                "friend_ids": [uid, other], "blocked_user_ids": [uid, other]}})
+            await server.db.users.update_one({"id": other}, {"$set": {
+                "friend_ids": [peer], "blocked_user_ids": [peer]}})
+            events = [
+                {"_id": "owned-event", "user_id": uid, "game": "dominoes"},
+                {"_id": "peer-event", "user_id": peer, "game": "spades"},
+            ]
+            reports = [
+                {"_id": "as-reporter", "reporter_user_id": uid, "reported_user_id": peer},
+                {"_id": "as-reported", "reporter_user_id": peer, "reported_user_id": uid},
+                {"_id": "both-roles", "reporter_user_id": uid, "reported_user_id": uid},
+                {"_id": "unrelated-report", "reporter_user_id": peer, "reported_user_id": other},
+            ]
+            for report in reports:
+                report.update(reason="synthetic-test", status="open", created_at="fixture-time")
+            purchases = [
+                {"_id": "owned-purchase", "event_id": "synthetic-owned", "app_user_id": uid},
+                {"_id": "peer-purchase", "event_id": "synthetic-peer", "app_user_id": peer},
+            ]
+            for purchase in purchases:
+                purchase.update(product_id="rmc.freeze.pack5", environment="SANDBOX")
+            await server.db.game_events.insert_many(deepcopy(events))
+            await server.db.safety_reports.insert_many(deepcopy(reports))
+            await server.db.iap_events.insert_many(deepcopy(purchases))
+            before = await database_snapshot(server.db)
+            denied = await client.request("DELETE", "/api/auth/account", headers=headers,
+                                          json={"password": "wrong-reference-fixture"})
+            assert denied.status_code == 401
+            assert await database_snapshot(server.db) == before
+            peer_before = await server.db.users.find_one({"id": peer})
+            other_before = await server.db.users.find_one({"id": other})
+            deleted = await client.request("DELETE", "/api/auth/account", headers=headers,
+                                           json={"password": "reference-deletion-fixture"})
+            assert deleted.status_code == 200 and deleted.json()["deleted"] is True
+            assert await server.db.users.find_one({"id": uid}) is None
+            peer_before.update(friend_ids=[other], blocked_user_ids=[other])
+            assert await server.db.users.find_one({"id": peer}) == peer_before
+            assert await server.db.users.find_one({"id": other}) == other_before
+            assert await server.db.game_events.find({}).to_list(None) == [events[1]]
+            retained = {r["_id"]: r for r in await server.db.safety_reports.find({}).to_list(None)}
+            assert set(retained) == {r["_id"] for r in reports}
+            ref = retained["as-reporter"]["reporter_user_id"]
+            assert ref.startswith("deleted:") and len(ref) == len("deleted:") + 64
+            assert uid not in ref and ref not in (peer, other)
+            # All original evidence fields remain intact; only affected identity fields change.
+            for original in reports:
+                expected = deepcopy(original)
+                for role in ("reporter", "reported"):
+                    if expected[role + "_user_id"] == uid:
+                        expected[role + "_user_id"] = ref
+                        expected[role + "_user_deleted"] = True
+                assert retained[original["_id"]] == expected
+            retained_iap = {r["_id"]: r for r in await server.db.iap_events.find({}).to_list(None)}
+            assert set(retained_iap) == {r["_id"] for r in purchases}
+            expected_purchase = dict(purchases[0], app_user_id=ref, account_deleted=True)
+            assert retained_iap["owned-purchase"] == expected_purchase
+            assert retained_iap["peer-purchase"] == purchases[1]
+            after = await database_snapshot(server.db)
+            assert (await client.get("/api/auth/me", headers=headers)).status_code == 401
+            assert (await client.request("DELETE", "/api/auth/account", headers=headers,
+                    json={"password": "reference-deletion-fixture"})).status_code == 401
+            assert await database_snapshot(server.db) == after
+            for account in accounts[1:]:
+                assert (await client.get("/api/auth/me", headers={
+                    "Authorization": "Bearer " + account["token"]})).status_code == 200
+    asyncio.run(run())
