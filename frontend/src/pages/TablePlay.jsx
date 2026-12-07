@@ -16,6 +16,15 @@ function OnlineTable({ roomId }) {
   const [report, setReport] = useState(null);
   const [reason, setReason] = useState("");
   const lock = useRef(false);
+  const [invitePending, setInvitePending] = useState(false);
+  const inviteLock = useRef(false);
+  const inviteSession = useRef(null);
+  useEffect(() => {
+    const scope = { active: !fatal && room?.status === "waiting" };
+    inviteSession.current = scope;
+    setInvitePending(inviteLock.current);
+    return () => { scope.active = false; };
+  }, [roomId, room?.status, fatal]);
   const navigate = useNavigate();
   const receive = useCallback((data) => {
     setRoom((old) => !old || data.version >= old.version ? data : old);
@@ -79,8 +88,21 @@ function OnlineTable({ roomId }) {
     finally { lock.current = false; setBusy(false); }
   };
   const invite = async () => {
-    const result = await share({ title: "RMC CLASSICS table", text: `Join my ${room.game === "spades" ? "Spades" : "Dominoes"} table. Code: ${roomId}`, url: `${publicAppBaseUrl()}/table/${roomId}` });
-    if (result === false) toast.error("Could not share the invite. You can send the table code instead.");
+    const scope = inviteSession.current;
+    if (!scope?.active || inviteLock.current) return;
+    const isCurrent = () => scope.active && inviteSession.current === scope;
+    inviteLock.current = true; setInvitePending(true);
+    try {
+      const result = await share({ title: "RMC CLASSICS table", text: `Join my ${room.game === "spades" ? "Spades" : "Dominoes"} table. Code: ${roomId}`, url: `${publicAppBaseUrl()}/table/${roomId}` });
+      if (result === false && isCurrent()) toast.error("Could not share the invite. You can send the table code instead.");
+    } catch {
+      if (isCurrent()) toast.error("Could not share the invite. You can send the table code instead.");
+    } finally {
+      // A platform sheet cannot be cancelled by leaving this page. Hold the lock
+      // until it settles, but never update an abandoned table's UI.
+      inviteLock.current = false;
+      if (inviteSession.current?.active) setInvitePending(false);
+    }
   };
   const reportUser = async (event) => {
     event.preventDefault();
@@ -106,7 +128,7 @@ function OnlineTable({ roomId }) {
       <h1 className="mt-2 font-display text-3xl font-black capitalize text-white">{room.game}</h1>
       <p className="mt-2 text-sm text-[#c9c8e2]">{room.visibility === "public" ? "Public" : "Private"} table · <strong className="font-mono text-neon-yellow">{roomId}</strong> · {connected ? "Connected" : "Reconnecting"}</p>
     </div><div className="flex gap-2">
-      {room.status === "waiting" && <button type="button" onClick={invite} className="btn-arcade btn-arcade-cyan rounded-xl px-4 py-3 font-bold">Invite friends</button>}
+      {room.status === "waiting" && <button type="button" onClick={invite} disabled={invitePending} aria-busy={invitePending} className="btn-arcade btn-arcade-cyan rounded-xl px-4 py-3 font-bold disabled:opacity-40">Invite friends</button>}
       {room.status !== "ended" && <button type="button" onClick={leave} disabled={busy} className="rounded-xl border border-white/20 px-4 py-3 text-sm text-white">Leave table</button>}
     </div></div>
     {error && <p role="alert" className="mb-4 text-neon-yellow">{error}</p>}
@@ -136,3 +158,4 @@ export default function TablePlay() {
   const { roomId } = useParams();
   return <OnlineTable key={roomId} roomId={roomId.toUpperCase()} />;
 }
+
