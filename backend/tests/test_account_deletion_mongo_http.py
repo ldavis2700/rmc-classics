@@ -1,0 +1,49 @@
+"""Authenticated table deletion against CI's disposable loopback MongoDB.
+
+Reuses the six HTTP acceptance scenarios without substituting in-memory storage.
+Never reads .env or accepts a remote database URI.
+"""
+import importlib.util
+import os
+from pathlib import Path
+import uuid
+
+import dotenv
+import motor.motor_asyncio
+import pytest
+
+from test_password_boundary_http import (
+    test_account_deletion_removes_affected_tables_and_preserves_other_players,
+)
+
+
+@pytest.fixture
+def server(monkeypatch):
+    uri = os.environ.get("RMC_TEST_MONGO_URL")
+    if not uri:
+        pytest.skip("Requires the disposable CI MongoDB service")
+    if uri != "mongodb://127.0.0.1:27017/?serverSelectionTimeoutMS=5000":
+        raise RuntimeError("Table deletion tests require the exact disposable loopback MongoDB URI")
+    root = Path(__file__).parents[1]
+    monkeypatch.syspath_prepend(str(root))
+    monkeypatch.setattr(dotenv, "load_dotenv", lambda *a, **k: False)
+    db_name = "rmc_deletion_test_" + uuid.uuid4().hex
+    mongo = motor.motor_asyncio.AsyncIOMotorClient(uri)
+    monkeypatch.setattr(motor.motor_asyncio, "AsyncIOMotorClient", lambda *a, **k: mongo)
+    monkeypatch.setenv("MONGO_URL", uri)
+    monkeypatch.setenv("DB_NAME", db_name)
+    monkeypatch.setenv("JWT_SECRET", "isolated-deletion-test-key-not-a-real-secret")
+    monkeypatch.delenv("ADMIN_EMAIL", raising=False)
+    monkeypatch.delenv("ADMIN_PASSWORD", raising=False)
+    try:
+        spec = importlib.util.spec_from_file_location("rmc_deletion_http_" + uuid.uuid4().hex, root / "server.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        yield module
+    finally:
+        # The test's asyncio.run loop has closed. Use the same client's synchronous
+        # delegate to remove only this fixture's generated database, then close.
+        try:
+            mongo.delegate.drop_database(db_name)
+        finally:
+            mongo.close()
