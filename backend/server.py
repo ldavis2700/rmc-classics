@@ -1308,6 +1308,24 @@ def _normalized_report_context(value: str) -> str:
     return context
 
 
+
+async def _retain_safety_report(report: dict):
+    """Retain moderation evidence without reintroducing deleted account IDs."""
+    await db.safety_reports.insert_one(report)
+    # Deletion may have completed its audit sweep while this insert was pending.
+    # If deletion starts after these reads, its sweep sees the persisted report.
+    for field, flag in (
+        ("reporter_user_id", "reporter_user_deleted"),
+        ("reported_user_id", "reported_user_deleted"),
+    ):
+        uid = report[field]
+        current = await db.users.find_one({"id": uid}, {"account_deletion_pending": 1})
+        if not current or current.get("account_deletion_pending"):
+            await db.safety_reports.update_one(
+                {"id": report["id"], field: uid},
+                {"$set": {field: _deleted_account_ref(uid), flag: True}},
+            )
+
 @api.post("/safety/report")
 async def report_user(body: SafetyReportIn, user: dict = Depends(get_current_user)):
     if body.reported_user_id == user["id"]:
@@ -1347,7 +1365,7 @@ async def report_user(body: SafetyReportIn, user: dict = Depends(get_current_use
         "status": "open",
         "created_at": now.isoformat(),
     }
-    await db.safety_reports.insert_one(report)
+    await _retain_safety_report(report)
     logger.warning("SAFETY REPORT %s queued for moderation", report["id"])
     return {"ok": True, "report_id": report["id"], "duplicate": False}
 
@@ -1447,8 +1465,8 @@ async def block_user(target_user_id: str, user: dict = Depends(get_current_user)
         "status": "open",
         "created_at": datetime.now(timezone.utc).isoformat(),
     }
-    await db.safety_reports.insert_one(report)
-    logger.warning("SAFETY BLOCK %s: blocker=%s target=%s", report["id"], user["id"], target_user_id)
+    await _retain_safety_report(report)
+    logger.warning("SAFETY BLOCK %s queued for moderation", report["id"])
     return {"ok": True, "blocked_user_id": target_user_id, "report_id": report["id"]}
 
 

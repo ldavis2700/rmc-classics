@@ -13,6 +13,7 @@ import motor.motor_asyncio
 import pytest
 
 from test_password_boundary_http import (
+    test_safety_audit_insert_racing_deletion_preserves_pseudonymous_evidence,
     test_account_deletion_removes_affected_tables_and_preserves_other_players,
     test_account_deletion_cleans_relationships_and_pseudonymizes_audit_records,
     test_deletion_racing_score_never_leaves_personal_event,

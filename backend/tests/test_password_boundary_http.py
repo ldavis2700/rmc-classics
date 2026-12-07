@@ -910,3 +910,74 @@ def test_friend_add_rejects_pending_deletion_without_writes(server, pending_inde
             assert response.status_code == (401 if pending_index == 0 else 404)
             assert await database_snapshot(server.db) == before
     asyncio.run(run())
+
+@pytest.mark.parametrize("operation", ["report", "block"])
+@pytest.mark.parametrize("deleted_index", [0, 1])
+@pytest.mark.parametrize("deletion_state", ["completed", "pending", "none"])
+def test_safety_audit_insert_racing_deletion_preserves_pseudonymous_evidence(
+        server, monkeypatch, operation, deleted_index, deletion_state):
+    async def run():
+        await server.startup()
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app),
+                base_url="http://test") as client:
+            accounts = []
+            for i in range(3):
+                response = await client.post("/api/auth/register", json=payload(
+                    "safety-race-fixture", f"safety-race-{i}@example.com"))
+                assert response.status_code == 200
+                accounts.append(response.json())
+            ids = [a["user"]["id"] for a in accounts]
+            headers = [{"Authorization": "Bearer " + a["token"]} for a in accounts]
+            original = server.db
+            unrelated = {"id": "unrelated-audit", "reporter_user_id": ids[2],
+                "reported_user_id": ids[2], "reason": "retained fixture", "status": "resolved"}
+            await original.safety_reports.insert_one(deepcopy(unrelated))
+            before_unrelated = await original.safety_reports.find_one({"id": unrelated["id"]})
+            entered, resume = asyncio.Event(), asyncio.Event()
+            inserted = {}
+            class Reports:
+                def __getattr__(self, name):
+                    return getattr(original.safety_reports, name)
+                async def insert_one(self, document, *args, **kwargs):
+                    inserted.update(deepcopy(document))
+                    entered.set()
+                    await asyncio.wait_for(resume.wait(), 5)
+                    return await original.safety_reports.insert_one(document, *args, **kwargs)
+            class Database:
+                safety_reports = Reports()
+                def __getattr__(self, name):
+                    return getattr(original, name)
+            monkeypatch.setattr(server, "db", Database())
+            if operation == "report":
+                request = client.post("/api/safety/report", headers=headers[0],
+                    json={"reported_user_id": ids[1], "reason": "Synthetic safety report", "context": "friends"})
+            else:
+                request = client.post(f"/api/safety/block/{ids[1]}", headers=headers[0])
+            task = asyncio.create_task(request)
+            try:
+                await asyncio.wait_for(entered.wait(), 5)
+                if deletion_state == "completed":
+                    deleted = await client.request("DELETE", "/api/auth/account",
+                        headers=headers[deleted_index], json={"password": "safety-race-fixture"})
+                    assert deleted.status_code == 200
+                elif deletion_state == "pending":
+                    await original.users.update_one({"id": ids[deleted_index]},
+                        {"$set": {"account_deletion_pending": True}})
+            finally:
+                resume.set()
+            response = await asyncio.wait_for(task, 5)
+            assert response.status_code == 200
+            retained = await original.safety_reports.find_one({"id": response.json()["report_id"]})
+            field = ["reporter_user_id", "reported_user_id"][deleted_index]
+            flag = ["reporter_user_deleted", "reported_user_deleted"][deleted_index]
+            expected = deepcopy(inserted)
+            if deletion_state != "none":
+                expected.update({field: server._deleted_account_ref(ids[deleted_index]), flag: True})
+            retained.pop("_id")
+            assert retained == expected
+            if deletion_state != "none":
+                assert await original.safety_reports.count_documents({"$or": [
+                    {"reporter_user_id": ids[deleted_index]}, {"reported_user_id": ids[deleted_index]}]}) == 0
+            assert await original.safety_reports.find_one({"id": unrelated["id"]}) == before_unrelated
+            assert (await original.users.find_one({"id": ids[deleted_index]}) is None) == (deletion_state == "completed")
+    asyncio.run(run())
