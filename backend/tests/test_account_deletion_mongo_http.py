@@ -15,6 +15,8 @@ import pytest
 from test_password_boundary_http import (
     test_account_deletion_removes_affected_tables_and_preserves_other_players,
     test_account_deletion_cleans_relationships_and_pseudonymizes_audit_records,
+    test_deletion_racing_score_never_leaves_personal_event,
+    test_deletion_cleanup_can_retry_after_failure_and_blocks_scores,
 )
 
 

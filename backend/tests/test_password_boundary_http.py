@@ -604,3 +604,105 @@ def test_account_deletion_cleans_relationships_and_pseudonymizes_audit_records(s
                 assert (await client.get("/api/auth/me", headers={
                     "Authorization": "Bearer " + account["token"]})).status_code == 200
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("pause_at", ["score_update", "event_insert", "account_remove"])
+def test_deletion_racing_score_never_leaves_personal_event(server, monkeypatch, pause_at):
+    async def run():
+        await server.startup()
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(
+                app=server.app, raise_app_exceptions=False), base_url="http://test") as client:
+            response = await client.post("/api/auth/register", json=payload("race-delete-fixture"))
+            assert response.status_code == 200
+            uid = response.json()["user"]["id"]
+            headers = {"Authorization": "Bearer " + response.json()["token"]}
+            entered, resume = asyncio.Event(), asyncio.Event()
+            original = server.db
+
+            class Collection:
+                def __init__(self, collection, name):
+                    self.collection, self.name = collection, name
+                def __getattr__(self, name):
+                    return getattr(self.collection, name)
+                async def update_one(self, query, update, *args, **kwargs):
+                    if pause_at == "score_update" and "stats" in update.get("$set", {}):
+                        entered.set()
+                        await asyncio.wait_for(resume.wait(), 5)
+                    return await self.collection.update_one(query, update, *args, **kwargs)
+                async def insert_one(self, doc, *args, **kwargs):
+                    if pause_at == "event_insert":
+                        entered.set()
+                        await asyncio.wait_for(resume.wait(), 5)
+                    return await self.collection.insert_one(doc, *args, **kwargs)
+                async def delete_one(self, query, *args, **kwargs):
+                    if pause_at == "account_remove":
+                        entered.set()
+                        await asyncio.wait_for(resume.wait(), 5)
+                    return await self.collection.delete_one(query, *args, **kwargs)
+
+            class Database:
+                def __getattr__(self, name):
+                    if name in ("users", "game_events"):
+                        return Collection(getattr(original, name), name)
+                    return getattr(original, name)
+            monkeypatch.setattr(server, "db", Database())
+            async def score():
+                return await client.post("/api/games/submit", headers=headers,
+                    json={"game_id": "chess", "won": False, "score": 1})
+            async def delete():
+                return await client.request("DELETE", "/api/auth/account", headers=headers,
+                    json={"password": "race-delete-fixture"})
+            task = asyncio.create_task(delete() if pause_at == "account_remove" else score())
+            try:
+                await asyncio.wait_for(entered.wait(), 5)
+                other = await (score() if pause_at == "account_remove" else delete())
+            finally:
+                resume.set()
+            first = await asyncio.wait_for(task, 5)
+            deletion, submission = (first, other) if pause_at == "account_remove" else (other, first)
+            assert deletion.status_code == 200
+            assert await original.users.find_one({"id": uid}) is None
+            assert await original.game_events.count_documents({"user_id": uid}) == 0
+            assert submission.status_code == 401
+    asyncio.run(run())
+
+
+def test_deletion_cleanup_can_retry_after_failure_and_blocks_scores(server, monkeypatch):
+    async def run():
+        await server.startup()
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(
+                app=server.app, raise_app_exceptions=False), base_url="http://test") as client:
+            registered = await client.post("/api/auth/register", json=payload("retry-delete-fixture"))
+            assert registered.status_code == 200
+            uid = registered.json()["user"]["id"]
+            headers = {"Authorization": "Bearer " + registered.json()["token"]}
+            score = await client.post("/api/games/submit", headers=headers,
+                json={"game_id": "chess", "won": False, "score": 1})
+            assert score.status_code == 200
+            assert await server.db.game_events.count_documents({"user_id": uid}) == 1
+            original = server.db
+            class Events:
+                def __getattr__(self, name):
+                    return getattr(original.game_events, name)
+                async def delete_many(self, *args, **kwargs):
+                    raise RuntimeError("synthetic deletion cleanup interruption")
+            class Database:
+                game_events = Events()
+                def __getattr__(self, name):
+                    return getattr(original, name)
+            monkeypatch.setattr(server, "db", Database())
+            failed = await client.request("DELETE", "/api/auth/account", headers=headers,
+                json={"password": "retry-delete-fixture"})
+            assert failed.status_code == 500
+            monkeypatch.setattr(server, "db", original)
+            assert (await original.users.find_one({"id": uid}))["account_deletion_pending"] is True
+            blocked = await client.post("/api/games/submit", headers=headers,
+                json={"game_id": "chess", "won": True, "score": 2})
+            assert blocked.status_code == 401
+            assert await original.game_events.count_documents({"user_id": uid}) == 1
+            retried = await client.request("DELETE", "/api/auth/account", headers=headers,
+                json={"password": "retry-delete-fixture"})
+            assert retried.status_code == 200
+            assert await original.users.find_one({"id": uid}) is None
+            assert await original.game_events.count_documents({"user_id": uid}) == 0
+    asyncio.run(run())

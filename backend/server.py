@@ -485,6 +485,9 @@ async def delete_account(body: AccountDeletionIn, user: dict = Depends(get_curre
 
     uid = user["id"]
     deleted_ref = _deleted_account_ref(uid)
+    # Fence score writes before removing dependent records. A failed cleanup can
+    # still be retried through this password-confirmed endpoint.
+    await db.users.update_one({"id": uid}, {"$set": {"account_deletion_pending": True}})
     await db.users.update_many({}, {"$pull": {"friend_ids": uid, "blocked_user_ids": uid}})
     await db.game_events.delete_many({"user_id": uid})
     await db.game_tables.delete_many({"participant_ids": uid})
@@ -520,6 +523,8 @@ async def delete_account(body: AccountDeletionIn, user: dict = Depends(get_curre
 # ---------- Game / Score Endpoints ----------
 @api.post("/games/submit")
 async def submit_score(body: SubmitScoreIn, user: dict = Depends(get_current_user)):
+    if user.get("account_deletion_pending"):
+        raise HTTPException(status_code=401, detail="Account is being deleted")
     gid = body.game_id
     if gid not in GAME_IDS:
         raise HTTPException(status_code=400, detail="Unknown game_id")
@@ -621,9 +626,15 @@ async def submit_score(body: SubmitScoreIn, user: dict = Depends(get_current_use
         update_fields["streak"] = new_streak
         update_fields["streak_last_date"] = today
 
-    await db.users.update_one({"id": user["id"]}, {"$set": update_fields})
+    result = await db.users.update_one(
+        {"id": user["id"], "account_deletion_pending": {"$ne": True}},
+        {"$set": update_fields},
+    )
+    if not result.matched_count:
+        raise HTTPException(status_code=401, detail="Account is being deleted")
+    event_id = str(uuid.uuid4())
     await db.game_events.insert_one({
-        "id": str(uuid.uuid4()),
+        "id": event_id,
         "user_id": user["id"],
         "game_id": gid,
         "won": body.won,
@@ -631,6 +642,12 @@ async def submit_score(body: SubmitScoreIn, user: dict = Depends(get_current_use
         "created_at": datetime.now(timezone.utc).isoformat(),
     })
     updated = await db.users.find_one({"id": user["id"]}, {"_id": 0})
+
+    # Deletion may have cleaned events while this insert was in flight. Remove
+    # only this request's event if the account disappeared or cleanup started.
+    if not updated or updated.get("account_deletion_pending"):
+        await db.game_events.delete_one({"id": event_id, "user_id": user["id"]})
+        raise HTTPException(status_code=401, detail="Account is being deleted")
 
     # Compute newly earned badges
     prev_badges = set(user.get("badges") or [])
