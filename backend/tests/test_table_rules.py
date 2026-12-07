@@ -105,10 +105,22 @@ def test_private_projection_and_computer_does_not_peek(game):
 def test_complete_matches_and_js_server_parity(tmp_path):
     rng = random.Random(20261020)
     cases = []
+
+    def views(state):
+        result = []
+        for seat, hand in enumerate(state["hands"]):
+            view = player_view(state, seat)
+            assert "hands" not in view and "stock" not in view
+            assert view["hand"] == hand
+            assert view["counts"] == list(map(len, state["hands"]))
+            assert view["stock_count"] == len(state.get("stock", []))
+            assert view["actions"] == legal_actions(state, seat)
+            result.append(view)
+        return result
     for game in ["dominoes"] * 20 + ["spades"] * 3:
         initial = deck(game, rng)
         state = new_game(game, initial)
-        case = {"game": game, "deck": initial, "initial": deepcopy(state), "steps": []}
+        case = {"game": game, "deck": initial, "initial": deepcopy(state), "views": views(state), "steps": []}
         played = set()
         for _ in range(6000):
             if state["phase"] == "ended":
@@ -133,7 +145,7 @@ def test_complete_matches_and_js_server_parity(tmp_path):
                 if action["type"] == "next":
                     played.clear()
                 assert sum(map(len, state["hands"])) + len(state["trick"]) + 4 * sum(state["tricks"]) == 52
-            case["steps"].append({"seat": seat, "action": action, "deck": next_deck, "ai": expected_ai, "expected": deepcopy(state)})
+            case["steps"].append({"seat": seat, "action": action, "deck": next_deck, "ai": expected_ai, "expected": deepcopy(state), "views": views(state)})
         assert state["phase"] == "ended", "A match must be able to finish"
         cases.append(case)
     fixture = tmp_path / "matches.json"
@@ -146,11 +158,18 @@ const rules = await import('data:text/javascript;base64,' + fs.readFileSync(proc
 for (const test of JSON.parse(fs.readFileSync(process.argv[2]))) {
   let state = rules.newGame(test.game, test.deck);
   assert.deepEqual(state, test.initial);
+  const checkViews = (expected) => expected.forEach((view, seat) => {
+    assert.deepEqual(rules.playerView(state, seat), view);
+    assert.deepEqual(rules.legalActions(state, seat), view.actions);
+  });
+  checkViews(test.views);
   for (const step of test.steps) {
     assert.deepEqual(rules.computerAction(state, step.seat), step.ai);
     state = rules.applyAction(state, step.seat, step.action, step.deck);
     assert.deepEqual(state, step.expected);
+    checkViews(step.views);
   }
 }
 """
     subprocess.run(["node", "--input-type=module", "-e", script, str(module), str(fixture)], check=True, capture_output=True, text=True)
+
