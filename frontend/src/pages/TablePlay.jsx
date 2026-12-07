@@ -15,7 +15,15 @@ function OnlineTable({ roomId }) {
   const [clock, setClock] = useState(Date.now());
   const [report, setReport] = useState(null);
   const [reason, setReason] = useState("");
-  const lock = useRef(false);
+  // Abort local transport on departure; already accepted server mutations are not undone.
+  const actionSession = useRef(null);
+  useEffect(() => {
+    const scope = { active: true, busy: false, controller: new AbortController() };
+    actionSession.current = scope;
+    setBusy(false);
+    return () => { scope.active = false; scope.controller.abort(); };
+  }, [roomId]);
+  const isActionCurrent = (scope) => scope.active && actionSession.current === scope;
   const [invitePending, setInvitePending] = useState(false);
   const inviteLock = useRef(false);
   const inviteSession = useRef(null);
@@ -30,9 +38,9 @@ function OnlineTable({ roomId }) {
     setRoom((old) => !old || data.version >= old.version ? data : old);
     setConnected(true); setError("");
   }, []);
-  const refresh = useCallback(async () => {
-    const { data } = await api.get(`/tables/${roomId}`, { timeout: 12000 });
-    receive(data);
+  const refresh = useCallback(async (scope) => {
+    const { data } = await api.get(`/tables/${roomId}`, { timeout: 12000, signal: scope.controller.signal });
+    if (scope.active && actionSession.current === scope) receive(data);
   }, [roomId, receive]);
 
   useEffect(() => {
@@ -70,22 +78,25 @@ function OnlineTable({ roomId }) {
   useEffect(() => { const timer = setInterval(() => setClock(Date.now()), 1000); return () => clearInterval(timer); }, []);
 
   const move = async (action) => {
-    if (lock.current || !room || !connected) return;
-    lock.current = true; setBusy(true);
-    try { const { data } = await api.post(`/tables/${roomId}/move`, { ...action, version: room.version }, { timeout: 12000 }); receive(data); }
+    const scope = actionSession.current;
+    if (!scope?.active || scope.busy || !room || !connected) return;
+    scope.busy = true; setBusy(true);
+    try { const { data } = await api.post(`/tables/${roomId}/move`, { ...action, version: room.version }, { timeout: 12000, signal: scope.controller.signal }); if (isActionCurrent(scope)) receive(data); }
     catch (e) {
+      if (!isActionCurrent(scope)) return;
       toast.error(formatApiErrorDetail(e.response?.data?.detail));
       // A lost response may still represent a committed move. Refresh, never resend.
-      try { await refresh(); } catch { setConnected(false); }
-    } finally { lock.current = false; setBusy(false); }
+      try { await refresh(scope); } catch { if (isActionCurrent(scope)) setConnected(false); }
+    } finally { scope.busy = false; if (isActionCurrent(scope)) setBusy(false); }
   };
   const leave = async () => {
-    if (lock.current) return;
+    const scope = actionSession.current;
+    if (!scope?.active || scope.busy) return;
     if (room?.status === "playing" && !window.confirm("Leave this game? Your side will forfeit.")) return;
-    lock.current = true; setBusy(true);
-    try { await api.post(`/tables/${roomId}/leave`, {}, { timeout: 12000 }); navigate(`/tables?game=${room.game}`); }
-    catch (e) { toast.error(formatApiErrorDetail(e.response?.data?.detail)); }
-    finally { lock.current = false; setBusy(false); }
+    scope.busy = true; setBusy(true);
+    try { await api.post(`/tables/${roomId}/leave`, {}, { timeout: 12000, signal: scope.controller.signal }); if (isActionCurrent(scope)) navigate(`/tables?game=${room.game}`); }
+    catch (e) { if (isActionCurrent(scope)) toast.error(formatApiErrorDetail(e.response?.data?.detail)); }
+    finally { scope.busy = false; if (isActionCurrent(scope)) setBusy(false); }
   };
   const invite = async () => {
     const scope = inviteSession.current;
@@ -106,18 +117,20 @@ function OnlineTable({ roomId }) {
   };
   const reportUser = async (event) => {
     event.preventDefault();
-    if (lock.current) return;
-    lock.current = true; setBusy(true);
-    try { await api.post("/safety/report", { reported_user_id: report.id, reason: reason.trim(), context: "battle" }, { timeout: 12000 }); toast.success("Report received."); setReport(null); setReason(""); }
-    catch (e) { toast.error(formatApiErrorDetail(e.response?.data?.detail)); }
-    finally { lock.current = false; setBusy(false); }
+    const scope = actionSession.current;
+    if (!scope?.active || scope.busy) return;
+    scope.busy = true; setBusy(true);
+    try { await api.post("/safety/report", { reported_user_id: report.id, reason: reason.trim(), context: "battle" }, { timeout: 12000, signal: scope.controller.signal }); if (!isActionCurrent(scope)) return; toast.success("Report received."); setReport(null); setReason(""); }
+    catch (e) { if (isActionCurrent(scope)) toast.error(formatApiErrorDetail(e.response?.data?.detail)); }
+    finally { scope.busy = false; if (isActionCurrent(scope)) setBusy(false); }
   };
   const blockUser = async (member) => {
-    if (lock.current || !window.confirm(`Block ${member.name}? This table will close and you won’t be matched together again.`)) return;
-    lock.current = true; setBusy(true);
-    try { await api.post(`/safety/block/${member.id}`, {}, { timeout: 12000 }); toast.success("Player blocked."); navigate("/tables"); }
-    catch (e) { toast.error(formatApiErrorDetail(e.response?.data?.detail)); }
-    finally { lock.current = false; setBusy(false); }
+    const scope = actionSession.current;
+    if (!scope?.active || scope.busy || !window.confirm(`Block ${member.name}? This table will close and you won’t be matched together again.`)) return;
+    scope.busy = true; setBusy(true);
+    try { await api.post(`/safety/block/${member.id}`, {}, { timeout: 12000, signal: scope.controller.signal }); if (!isActionCurrent(scope)) return; toast.success("Player blocked."); navigate("/tables"); }
+    catch (e) { if (isActionCurrent(scope)) toast.error(formatApiErrorDetail(e.response?.data?.detail)); }
+    finally { scope.busy = false; if (isActionCurrent(scope)) setBusy(false); }
   };
 
   if (fatal) return <section className="mx-auto max-w-lg p-6"><p role="alert" className="text-neon-pink">{error}</p><Link className="mt-4 inline-block text-neon-cyan underline" to="/tables">Return to online tables</Link></section>;
@@ -158,4 +171,5 @@ export default function TablePlay() {
   const { roomId } = useParams();
   return <OnlineTable key={roomId} roomId={roomId.toUpperCase()} />;
 }
+
 
