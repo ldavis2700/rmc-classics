@@ -45,12 +45,13 @@ function OnlineTable({ roomId }) {
 
   useEffect(() => {
     let cancelled = false;
+    let stopped = false;
     let timer;
     let joined = false;
     let inFlight = false;
     const controller = new AbortController();
     const poll = async () => {
-      if (cancelled || inFlight) return;
+      if (cancelled || stopped || inFlight) return;
       if (document.visibilityState !== "visible") { timer = setTimeout(poll, 2000); return; }
       inFlight = true;
       try {
@@ -58,11 +59,13 @@ function OnlineTable({ roomId }) {
         const { data } = joined ? await api.get(`/tables/${roomId}`, config) : await api.post(`/tables/${roomId}/join`, {}, config);
         joined = true;
         if (!cancelled) receive(data);
-        if (data.status === "ended") return;
+        if (data.status === "ended") { stopped = true; return; }
       } catch (e) {
         if (cancelled) return;
         const status = e.response?.status;
         if ([400, 401, 403, 404, 409, 410].includes(status)) {
+          // Visibility/online events must not revive an ended or rejected table.
+          stopped = true;
           setFatal(true); setError(formatApiErrorDetail(e.response?.data?.detail)); return;
         }
         setConnected(false); setError("Connection lost. Reconnecting to your table…");
@@ -171,5 +174,6 @@ export default function TablePlay() {
   const { roomId } = useParams();
   return <OnlineTable key={roomId} roomId={roomId.toUpperCase()} />;
 }
+
 
 
