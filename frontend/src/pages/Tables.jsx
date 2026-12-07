@@ -9,24 +9,33 @@ export default function Tables() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [current, setCurrent] = useState(null);
-  const lock = useRef(false);
+  const session = useRef(null);
   const navigate = useNavigate();
   useEffect(() => {
     const controller = new AbortController();
+    const scope = { active: true, busy: false, controller };
+    session.current = scope;
+    const isCurrent = () => scope.active && session.current === scope;
+    setBusy(false);
     api.get("/tables/current", { signal: controller.signal, timeout: 15000 })
-      .then(({ data }) => setCurrent(data.room))
-      .catch((e) => { if (!controller.signal.aborted) setError(formatApiErrorDetail(e.response?.data?.detail) || "Could not connect. Try again."); });
-    return () => controller.abort();
+      .then(({ data }) => { if (isCurrent()) setCurrent(data.room); })
+      .catch((e) => { if (isCurrent()) setError(formatApiErrorDetail(e.response?.data?.detail) || "Could not connect. Try again."); });
+    return () => { scope.active = false; controller.abort(); };
   }, []);
   const enter = async (visibility, join = false) => {
-    if (lock.current) return;
-    lock.current = true; setBusy(true); setError("");
+    const scope = session.current;
+    if (!scope?.active || scope.busy) return;
+    const isCurrent = () => scope.active && session.current === scope;
+    scope.busy = true; setBusy(true); setError("");
     try {
-      const { data } = join ? await api.post(`/tables/${encodeURIComponent(code.trim())}/join`, {}, { timeout: 15000 }) :
-        await api.post("/tables/match", { game, visibility }, { timeout: 15000 });
-      navigate(`/table/${data.id}`);
-    } catch (e) { setError(formatApiErrorDetail(e.response?.data?.detail)); }
-    finally { lock.current = false; setBusy(false); }
+      const config = { timeout: 15000, signal: scope.controller.signal };
+      // Cancellation stops local work, not a mutation already accepted by the server.
+      // Never retry automatically; /tables/current can recover that table on return.
+      const { data } = join ? await api.post(`/tables/${encodeURIComponent(code.trim())}/join`, {}, config) :
+        await api.post("/tables/match", { game, visibility }, config);
+      if (isCurrent()) navigate(`/table/${data.id}`);
+    } catch (e) { if (isCurrent()) setError(formatApiErrorDetail(e.response?.data?.detail)); }
+    finally { scope.busy = false; if (isCurrent()) setBusy(false); }
   };
   return <section className="mx-auto max-w-3xl px-4 py-8 md:py-12">
     <p className="font-pixel text-xs text-neon-cyan">// WORLD TABLES</p>
@@ -58,3 +67,4 @@ export default function Tables() {
     <p className="mt-3 text-sm text-[#a3a1c6]">Online turns allow 90 seconds. If a player times out, the computer makes one legal move for them. Leaving an active table forfeits the game for your side.</p>
   </section>;
 }
+
