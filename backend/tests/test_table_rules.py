@@ -117,17 +117,27 @@ def test_complete_matches_and_js_server_parity(tmp_path):
             assert view["actions"] == legal_actions(state, seat)
             result.append(view)
         return result
-    for game in ["dominoes"] * 20 + ["spades"] * 3:
+    games = ["dominoes"] * 20 + ["spades"] * 3
+    alternatives_played = {"dominoes": 0, "spades": 0}
+    for policy, game in [(policy, game) for policy in ("computer", "alternative") for game in games]:
         initial = deck(game, rng)
         state = new_game(game, initial)
-        case = {"game": game, "deck": initial, "initial": deepcopy(state), "views": views(state), "steps": []}
+        case = {"game": game, "policy": policy, "deck": initial, "initial": deepcopy(state), "views": views(state), "steps": []}
         played = set()
         for _ in range(6000):
             if state["phase"] == "ended":
                 break
             seat = state["turn"]
             action = computer_action(state, seat)
-            # Include nil bids in one test game and varied legal plays.
+            # Seat zero also exercises legal choices the computer would not make.
+            # Keep the other seats and bids on the baseline policy so complete
+            # matches remain bounded; a fixed seed makes failures reproducible.
+            if policy == "alternative" and seat == 0 and action["type"] == "play":
+                alternatives = [move for move in legal_actions(state, seat) if move != action]
+                if alternatives:
+                    action = rng.choice(alternatives)
+                    alternatives_played[game] += 1
+            # Include nil bids in one baseline test game.
             if game == "spades" and state["phase"] == "bidding" and len(cases) == 20 and seat == 0:
                 action = {"type": "bid", "bid": 0}
             next_deck = deck(game, rng) if action["type"] == "next" else None
@@ -148,6 +158,7 @@ def test_complete_matches_and_js_server_parity(tmp_path):
             case["steps"].append({"seat": seat, "action": action, "deck": next_deck, "ai": expected_ai, "expected": deepcopy(state), "views": views(state)})
         assert state["phase"] == "ended", "A match must be able to finish"
         cases.append(case)
+    assert all(count > 0 for count in alternatives_played.values())
     fixture = tmp_path / "matches.json"
     fixture.write_text(json.dumps(cases))
     module = Path(__file__).resolve().parents[2] / "frontend/src/lib/tableRules.js"
@@ -172,4 +183,5 @@ for (const test of JSON.parse(fs.readFileSync(process.argv[2]))) {
 }
 """
     subprocess.run(["node", "--input-type=module", "-e", script, str(module), str(fixture)], check=True, capture_output=True, text=True)
+
 
