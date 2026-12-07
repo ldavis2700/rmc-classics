@@ -1214,17 +1214,32 @@ class FriendAddIn(BaseModel):
 
 @api.post("/friends/add")
 async def add_friend(body: FriendAddIn, user: dict = Depends(get_current_user)):
+    if user.get("account_deletion_pending"):
+        raise HTTPException(status_code=401, detail="Account is being deleted")
     email = body.email.lower().strip()
     if email == user["email"]:
         raise HTTPException(status_code=400, detail="Cannot add yourself")
     friend = await db.users.find_one({"email": email}, {"_id": 0})
-    if not friend:
+    if not friend or friend.get("account_deletion_pending"):
         raise HTTPException(status_code=404, detail="No player with that email")
-    friend_ids = list(set((user.get("friend_ids") or []) + [friend["id"]]))
-    # Mutual: also add current user to friend's list
-    their_ids = list(set((friend.get("friend_ids") or []) + [user["id"]]))
-    await db.users.update_one({"id": user["id"]}, {"$set": {"friend_ids": friend_ids}})
-    await db.users.update_one({"id": friend["id"]}, {"$set": {"friend_ids": their_ids}})
+    # Targeted updates cannot restore stale copies of unrelated deleted IDs.
+    await db.users.update_one(
+        {"id": user["id"], "account_deletion_pending": {"$ne": True}},
+        {"$addToSet": {"friend_ids": friend["id"]}},
+    )
+    await db.users.update_one(
+        {"id": friend["id"], "account_deletion_pending": {"$ne": True}},
+        {"$addToSet": {"friend_ids": user["id"]}},
+    )
+    actor_now = await db.users.find_one({"id": user["id"]}, {"account_deletion_pending": 1})
+    friend_now = await db.users.find_one({"id": friend["id"]}, {"account_deletion_pending": 1})
+    actor_gone = not actor_now or actor_now.get("account_deletion_pending")
+    friend_gone = not friend_now or friend_now.get("account_deletion_pending")
+    if actor_gone or friend_gone:
+        # A deletion may have cleaned references before either write completed.
+        await db.users.update_one({"id": user["id"]}, {"$pull": {"friend_ids": friend["id"]}})
+        await db.users.update_one({"id": friend["id"]}, {"$pull": {"friend_ids": user["id"]}})
+        raise HTTPException(status_code=401 if actor_gone else 404, detail="Player is no longer available")
     return {"ok": True, "friend": {"id": friend["id"], "name": _public_player_name(friend)}}
 
 
@@ -1259,12 +1274,8 @@ async def list_friends(user: dict = Depends(get_current_user)):
 
 @api.delete("/friends/{friend_id}")
 async def remove_friend(friend_id: str, user: dict = Depends(get_current_user)):
-    ids = [f for f in (user.get("friend_ids") or []) if f != friend_id]
-    await db.users.update_one({"id": user["id"]}, {"$set": {"friend_ids": ids}})
-    friend = await db.users.find_one({"id": friend_id}, {"_id": 0})
-    if friend:
-        theirs = [f for f in (friend.get("friend_ids") or []) if f != user["id"]]
-        await db.users.update_one({"id": friend_id}, {"$set": {"friend_ids": theirs}})
+    await db.users.update_one({"id": user["id"]}, {"$pull": {"friend_ids": friend_id}})
+    await db.users.update_one({"id": friend_id}, {"$pull": {"friend_ids": user["id"]}})
     return {"ok": True}
 
 

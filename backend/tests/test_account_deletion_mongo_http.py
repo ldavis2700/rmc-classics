@@ -19,6 +19,8 @@ from test_password_boundary_http import (
     test_deletion_cleanup_can_retry_after_failure_and_blocks_scores,
     test_table_write_racing_deletion_leaves_no_player_reference,
     test_pending_deletion_cannot_create_or_join_table,
+    test_friend_writes_racing_deletion_do_not_restore_references,
+    test_friend_add_rejects_pending_deletion_without_writes,
 )
 
 

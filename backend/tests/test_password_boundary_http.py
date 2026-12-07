@@ -806,3 +806,107 @@ def test_pending_deletion_cannot_create_or_join_table(server, game, operation):
             assert response.status_code == 401
             assert await database_snapshot(server.db) == before
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("operation,deleted_role,pause_write", [
+    ("add", "actor", 1), ("add", "actor", 2),
+    ("add", "target", 1), ("add", "target", 2),
+    ("add", "third", 1), ("add", "third", 2),
+    ("remove", "third", 1), ("remove", "third", 2),
+])
+def test_friend_writes_racing_deletion_do_not_restore_references(
+        server, monkeypatch, operation, deleted_role, pause_write):
+    async def run():
+        await server.startup()
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(
+                app=server.app, raise_app_exceptions=False), base_url="http://test") as client:
+            accounts = []
+            for i in range(4):
+                r = await client.post("/api/auth/register", json=payload(
+                    "friend-race-fixture", f"friend-race-{i}@example.com"))
+                assert r.status_code == 200
+                accounts.append(r.json())
+            ids = [a["user"]["id"] for a in accounts]
+            headers = [{"Authorization": "Bearer " + a["token"]} for a in accounts]
+            actor, target, third, other = ids
+            for index in (0, 1):
+                friends = [third, other]
+                if operation == "remove":
+                    friends.append(ids[1 - index])
+                await server.db.users.update_one({"id": ids[index]}, {"$set": {"friend_ids": friends}})
+            other_before = await server.db.users.find_one({"id": other})
+            entered, resume = asyncio.Event(), asyncio.Event()
+            original = server.db
+            writes = 0
+            class Users:
+                def __getattr__(self, name):
+                    return getattr(original.users, name)
+                async def update_one(self, query, update, *args, **kwargs):
+                    nonlocal writes
+                    if any("friend_ids" in update.get(key, {}) for key in ("$set", "$addToSet", "$pull")):
+                        writes += 1
+                        if writes == pause_write:
+                            entered.set()
+                            await asyncio.wait_for(resume.wait(), 5)
+                    return await original.users.update_one(query, update, *args, **kwargs)
+            class Database:
+                users = Users()
+                def __getattr__(self, name):
+                    return getattr(original, name)
+            monkeypatch.setattr(server, "db", Database())
+            async def change():
+                if operation == "add":
+                    return await client.post("/api/friends/add", headers=headers[0],
+                        json={"email": "friend-race-1@example.com"})
+                return await client.delete(f"/api/friends/{target}", headers=headers[0])
+            task = asyncio.create_task(change())
+            deleted_index = {"actor": 0, "target": 1, "third": 2}[deleted_role]
+            deleted_id = ids[deleted_index]
+            try:
+                await asyncio.wait_for(entered.wait(), 5)
+                removed = await client.request("DELETE", "/api/auth/account", headers=headers[deleted_index],
+                    json={"password": "friend-race-fixture"})
+                assert removed.status_code == 200
+            finally:
+                resume.set()
+            response = await asyncio.wait_for(task, 5)
+            assert await original.users.find_one({"id": deleted_id}) is None
+            assert await original.users.count_documents({"friend_ids": deleted_id}) == 0
+            assert await original.users.find_one({"id": other}) == other_before
+            for uid in (actor, target):
+                if uid != deleted_id:
+                    survivor = await original.users.find_one({"id": uid})
+                    assert other in survivor["friend_ids"]
+                    if deleted_role != "third":
+                        assert third in survivor["friend_ids"]
+            if deleted_role == "third":
+                assert response.status_code == 200
+                for uid, counterpart in ((actor, target), (target, actor)):
+                    survivor = await original.users.find_one({"id": uid})
+                    assert (counterpart in survivor["friend_ids"]) == (operation == "add")
+            else:
+                assert response.status_code in (401, 404)
+                assert "friend" not in response.json()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("pending_index", [0, 1])
+def test_friend_add_rejects_pending_deletion_without_writes(server, pending_index):
+    async def run():
+        await server.startup()
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app), base_url="http://test") as client:
+            accounts = []
+            for i in range(2):
+                r = await client.post("/api/auth/register", json=payload(
+                    "friend-pending-fixture", f"friend-pending-{i}@example.com"))
+                assert r.status_code == 200
+                accounts.append(r.json())
+            await server.db.users.update_one({"id": accounts[pending_index]["user"]["id"]},
+                {"$set": {"account_deletion_pending": True}})
+            before = await database_snapshot(server.db)
+            response = await client.post("/api/friends/add",
+                headers={"Authorization": "Bearer " + accounts[0]["token"]},
+                json={"email": "friend-pending-1@example.com"})
+            assert response.status_code == (401 if pending_index == 0 else 404)
+            assert await database_snapshot(server.db) == before
+    asyncio.run(run())
