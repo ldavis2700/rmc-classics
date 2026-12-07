@@ -1434,16 +1434,28 @@ async def resolve_safety_report(
 
 @api.post("/safety/block/{target_user_id}")
 async def block_user(target_user_id: str, user: dict = Depends(get_current_user)):
+    if user.get("account_deletion_pending"):
+        raise HTTPException(status_code=401, detail="Account is being deleted")
     if target_user_id == user["id"]:
         raise HTTPException(status_code=400, detail="You cannot block yourself")
-    target = await db.users.find_one({"id": target_user_id}, {"_id": 0, "id": 1})
-    if not target:
+    target = await db.users.find_one({"id": target_user_id}, {"_id": 0, "id": 1, "account_deletion_pending": 1})
+    if not target or target.get("account_deletion_pending"):
         raise HTTPException(status_code=404, detail="User not found")
     block_result = await db.users.update_one(
-        {"id": user["id"]},
+        {"id": user["id"], "account_deletion_pending": {"$ne": True}},
         {"$addToSet": {"blocked_user_ids": target_user_id}, "$pull": {"friend_ids": target_user_id}},
     )
     await db.users.update_one({"id": target_user_id}, {"$pull": {"friend_ids": user["id"]}})
+    # A delayed block write must not restore a reference after deletion's sweep.
+    actor_now = await db.users.find_one({"id": user["id"]}, {"account_deletion_pending": 1})
+    target_now = await db.users.find_one({"id": target_user_id}, {"account_deletion_pending": 1})
+    actor_gone = not actor_now or actor_now.get("account_deletion_pending")
+    target_gone = not target_now or target_now.get("account_deletion_pending")
+    if actor_gone or target_gone:
+        await db.users.update_one({"id": user["id"]},
+            {"$pull": {"blocked_user_ids": target_user_id}})
+        raise HTTPException(status_code=401 if actor_gone else 404,
+            detail="Player is no longer available")
     # Blocking ends any live direct interaction between the two accounts immediately.
     await db.game_tables.update_many(
         {"participant_ids": {"$all": [user["id"], target_user_id]}, "active": True},

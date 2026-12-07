@@ -981,3 +981,67 @@ def test_safety_audit_insert_racing_deletion_preserves_pseudonymous_evidence(
             assert await original.safety_reports.find_one({"id": unrelated["id"]}) == before_unrelated
             assert (await original.users.find_one({"id": ids[deleted_index]}) is None) == (deletion_state == "completed")
     asyncio.run(run())
+
+@pytest.mark.parametrize("deleted_index", [0, 1])
+@pytest.mark.parametrize("deletion_state", ["completed", "pending", "none"])
+def test_block_write_racing_deletion_cannot_restore_reference(
+        server, monkeypatch, deleted_index, deletion_state):
+    async def run():
+        await server.startup()
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app),
+                base_url="http://test") as client:
+            accounts = []
+            for i in range(3):
+                r = await client.post("/api/auth/register", json=payload(
+                    "block-race-fixture", f"block-race-{i}@example.com"))
+                assert r.status_code == 200
+                accounts.append(r.json())
+            ids = [a["user"]["id"] for a in accounts]
+            headers = [{"Authorization": "Bearer " + a["token"]} for a in accounts]
+            original = server.db
+            await original.users.update_one({"id": ids[0]},
+                {"$set": {"blocked_user_ids": [ids[2]]}})
+            third_before = await original.users.find_one({"id": ids[2]})
+            entered, resume = asyncio.Event(), asyncio.Event()
+            class Users:
+                def __getattr__(self, name):
+                    return getattr(original.users, name)
+                async def update_one(self, query, update, *args, **kwargs):
+                    if "blocked_user_ids" in update.get("$addToSet", {}):
+                        entered.set()
+                        await asyncio.wait_for(resume.wait(), 5)
+                    return await original.users.update_one(query, update, *args, **kwargs)
+            class Database:
+                users = Users()
+                def __getattr__(self, name):
+                    return getattr(original, name)
+            monkeypatch.setattr(server, "db", Database())
+            task = asyncio.create_task(client.post(f"/api/safety/block/{ids[1]}", headers=headers[0]))
+            try:
+                await asyncio.wait_for(entered.wait(), 5)
+                if deletion_state == "completed":
+                    deleted = await client.request("DELETE", "/api/auth/account",
+                        headers=headers[deleted_index], json={"password": "block-race-fixture"})
+                    assert deleted.status_code == 200
+                elif deletion_state == "pending":
+                    await original.users.update_one({"id": ids[deleted_index]},
+                        {"$set": {"account_deletion_pending": True}})
+            finally:
+                resume.set()
+            response = await asyncio.wait_for(task, 5)
+            assert await original.users.find_one({"id": ids[2]}) == third_before
+            actor = await original.users.find_one({"id": ids[0]})
+            if actor:
+                assert ids[2] in actor["blocked_user_ids"]
+            if deletion_state != "none":
+                assert response.status_code == (401 if deleted_index == 0 else 404)
+                assert "blocked_user_id" not in response.json()
+                assert not actor or ids[1] not in actor["blocked_user_ids"]
+                assert await original.safety_reports.count_documents({}) == 0
+            else:
+                assert response.status_code == 200
+                assert ids[1] in actor["blocked_user_ids"]
+                retry = await client.post(f"/api/safety/block/{ids[1]}", headers=headers[0])
+                assert retry.status_code == 200 and retry.json()["already_blocked"]
+                assert await original.safety_reports.count_documents({}) == 1
+    asyncio.run(run())
