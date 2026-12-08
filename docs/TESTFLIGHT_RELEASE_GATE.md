@@ -319,3 +319,38 @@ are absent and each intended pageview is counted once. Record stream settings,
 candidate SHA, SDK version and sanitized request evidence; do not send real user
 information or treat local SDK stubs as transport verification. Browser identifiers,
 consent behavior and other provider-added metadata need their own review.
+
+## Forward compatibility and age-rating evidence — December 7, 2026
+
+Keep this work on PR #59 and HAE-12; it is not a separate release. The existing
+Podfile requires iOS 15.0. Candidate `25f93f1` still had four project/target Debug
+and Release settings at 14.0; its unsigned build 47943984450 actually invoked
+App's Swift compiler and LaunchScreen storyboard compilation with a 14.0 target.
+The project settings are now aligned to 15.0. This raises the app's declared
+minimum deployment target and must be checked on the resulting archive; source
+alignment alone is not proof of its effective MinimumOSVersion or device support.
+
+For the next authorized archive, inspect the app Info.plist MinimumOSVersion,
+DTSDKName/DTSDKBuild, compiled binary platform/minimum-OS metadata, and the
+UILaunchStoryboardName value and corresponding bundled storyboard. Bind those
+observations to the exact candidate and archive checksum. The prior build log
+shows a compiled LaunchScreen.storyboardc, not validation of a new signed build.
+Do not infer an SDK version from the runner's Xcode inventory or a YAML pin.
+
+[Apple's submission requirements](https://developer.apple.com/app-store/submitting/)
+state that April 2027 uploads require iOS/iPadOS SDK 27 or later and target iOS 15
+or later. This future SDK requirement is not an extra gate on uploads under
+current requirements. Xcode 26.5 remains pinned; no provider toolchain setting
+has been changed. For an April-or-later submission, prepare the preflight on this same release path and run it only with an authorized,
+already-budgeted Xcode 27 environment and upload off, then validate the intended
+signed candidate. Do not launch a paid build, change toolchains or publish just
+to gather this evidence. Preserve every normal signing, backend and upload gate.
+
+[Apple's age-rating update](https://developer.apple.com/news/?id=yxkh08us)
+requires Shared Location and Dating and Relationships declarations with an update
+submission or questionnaire change, and for all apps by January 12, 2027.
+During the existing authenticated RMC App Information pass, inspect the saved
+answers and reviewer-visible release behavior. Record the app/version, feature
+evidence, current answers and any proposed correction in HAE-12 before saving.
+Do not infer either answer from generic messaging, AI usage or a game category.
+No questionnaire answer has been verified or changed by this source update.
