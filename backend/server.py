@@ -445,6 +445,10 @@ async def login(body: LoginIn):
         user["terms_accepted_at"] = accepted_at
         user["terms_version"] = TERMS_VERSION
 
+    # Deletion may complete after the initial credential lookup. Do not return
+    # a successful login or cached profile for an account that is now gone.
+    if not await db.users.find_one({"id": user["id"]}, {"_id": 0, "id": 1}):
+        raise HTTPException(status_code=401, detail="Invalid email or password")
     token = create_access_token(
         user["id"], user["email"],
         user.get("operator_session_id") if user.get("role") == "moderation_operator" else None,

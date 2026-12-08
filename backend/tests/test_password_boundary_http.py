@@ -1263,3 +1263,54 @@ def test_session_profile_does_not_return_deleted_account(server, monkeypatch, de
                 assert response.json()["user"]["id"] == uid
                 assert (await original.users.find_one({"id": uid})).get("last_seen")
     asyncio.run(run())
+
+@pytest.mark.parametrize("deletion_state", ["completed", "pending", "none"])
+def test_login_rechecks_account_after_initial_lookup(server, monkeypatch, deletion_state):
+    async def run():
+        await server.startup()
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app), base_url="http://test") as client:
+            registered = await client.post("/api/auth/register", json=payload("login-race-fixture"))
+            assert registered.status_code == 200
+            uid = registered.json()["user"]["id"]
+            headers = {"Authorization": "Bearer " + registered.json()["token"]}
+            original = server.db
+            entered, resume = asyncio.Event(), asyncio.Event()
+            class Users:
+                def __getattr__(self, name):
+                    return getattr(original.users, name)
+                async def find_one(self, query, *args, **kwargs):
+                    result = await original.users.find_one(query, *args, **kwargs)
+                    if query == {"email": "password-fixture@example.com"} and not entered.is_set():
+                        entered.set()
+                        await asyncio.wait_for(resume.wait(), 5)
+                    return result
+            class Database:
+                users = Users()
+                def __getattr__(self, name):
+                    return getattr(original, name)
+            monkeypatch.setattr(server, "db", Database())
+            task = asyncio.create_task(client.post("/api/auth/login", json=payload("login-race-fixture")))
+            try:
+                await asyncio.wait_for(entered.wait(), 5)
+                if deletion_state == "completed":
+                    deleted = await client.request("DELETE", "/api/auth/account", headers=headers,
+                        json={"password": "login-race-fixture"})
+                    assert deleted.status_code == 200
+                elif deletion_state == "pending":
+                    await original.users.update_one({"id": uid}, {"$set": {"account_deletion_pending": True}})
+            finally:
+                resume.set()
+            response = await asyncio.wait_for(task, 5)
+            assert response.status_code == (401 if deletion_state == "completed" else 200)
+            if deletion_state == "completed":
+                assert "token" not in response.json() and "user" not in response.json()
+                assert await original.users.find_one({"id": uid}) is None
+            else:
+                assert response.json()["user"]["id"] == uid
+                if deletion_state == "pending":
+                    recovery_headers = {"Authorization": "Bearer " + response.json()["token"]}
+                    deleted = await client.request("DELETE", "/api/auth/account", headers=recovery_headers,
+                        json={"password": "login-race-fixture"})
+                    assert deleted.status_code == 200
+                    assert await original.users.find_one({"id": uid}) is None
+    asyncio.run(run())
