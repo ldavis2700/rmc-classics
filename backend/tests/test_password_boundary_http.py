@@ -1218,3 +1218,48 @@ def test_moderator_deletion_cleanup_retries_after_audit_failure(server, monkeypa
             assert await original.safety_reports.find_one({"id": unrelated["id"]}) == unrelated_before
             assert (await client.get("/api/safety/moderation/reports", headers=headers)).status_code == 401
     asyncio.run(run())
+
+@pytest.mark.parametrize("delete_during_heartbeat", [True, False])
+def test_session_profile_does_not_return_deleted_account(server, monkeypatch, delete_during_heartbeat):
+    async def run():
+        await server.startup()
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app), base_url="http://test") as client:
+            registered = await client.post("/api/auth/register", json=payload("heartbeat-race-fixture"))
+            assert registered.status_code == 200
+            account = registered.json()
+            uid = account["user"]["id"]
+            headers = {"Authorization": "Bearer " + account["token"]}
+            original = server.db
+            entered, resume = asyncio.Event(), asyncio.Event()
+            class Users:
+                def __getattr__(self, name):
+                    return getattr(original.users, name)
+                async def update_one(self, query, update, *args, **kwargs):
+                    if "last_seen" in update.get("$set", {}):
+                        entered.set()
+                        await asyncio.wait_for(resume.wait(), 5)
+                    return await original.users.update_one(query, update, *args, **kwargs)
+            class Database:
+                users = Users()
+                def __getattr__(self, name):
+                    return getattr(original, name)
+            monkeypatch.setattr(server, "db", Database())
+            task = asyncio.create_task(client.get("/api/auth/me", headers=headers))
+            try:
+                await asyncio.wait_for(entered.wait(), 5)
+                if delete_during_heartbeat:
+                    deleted = await client.request("DELETE", "/api/auth/account", headers=headers,
+                        json={"password": "heartbeat-race-fixture"})
+                    assert deleted.status_code == 200
+            finally:
+                resume.set()
+            response = await asyncio.wait_for(task, 5)
+            assert response.status_code == (401 if delete_during_heartbeat else 200)
+            if delete_during_heartbeat:
+                assert "user" not in response.json()
+                assert account["user"]["email"] not in response.text
+                assert await original.users.find_one({"id": uid}) is None
+            else:
+                assert response.json()["user"]["id"] == uid
+                assert (await original.users.find_one({"id": uid})).get("last_seen")
+    asyncio.run(run())

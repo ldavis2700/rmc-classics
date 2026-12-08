@@ -460,7 +460,9 @@ async def me(user: dict = Depends(get_current_user)):
         {"$set": {"last_seen": datetime.now(timezone.utc).isoformat()}},
     )
     updated = await db.users.find_one({"id": user["id"]}, {"_id": 0})
-    return {"user": public_user(updated or user)}
+    if not updated:
+        raise HTTPException(status_code=401, detail="User not found")
+    return {"user": public_user(updated)}
 
 
 @api.post("/auth/logout")

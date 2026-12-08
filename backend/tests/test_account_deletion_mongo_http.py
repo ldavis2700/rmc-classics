@@ -13,6 +13,7 @@ import motor.motor_asyncio
 import pytest
 
 from test_password_boundary_http import (
+    test_session_profile_does_not_return_deleted_account,
     test_moderator_deletion_cleanup_retries_after_audit_failure,
     test_pending_deletion_operator_cannot_access_moderation,
     test_moderator_deletion_pseudonymizes_resolution,
