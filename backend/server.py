@@ -505,6 +505,13 @@ async def delete_account(body: AccountDeletionIn, user: dict = Depends(get_curre
             "reported_user_deleted": True,
         }},
     )
+    await db.safety_reports.update_many(
+        {"resolved_by_user_id": uid},
+        {"$set": {
+            "resolved_by_user_id": deleted_ref,
+            "resolved_by_user_deleted": True,
+        }},
+    )
     await db.iap_events.update_many(
         {"app_user_id": uid},
         {"$set": {
@@ -1428,6 +1435,19 @@ async def resolve_safety_report(
         if not existing:
             raise HTTPException(status_code=404, detail="Report not found")
         raise HTTPException(status_code=409, detail="Report is already closed")
+    # A resolution write may resume after the deletion audit sweep.
+    # Preserve its decision while removing the deleted operator's direct ID.
+    current = await db.users.find_one(
+        {"id": operator["id"]}, {"account_deletion_pending": 1},
+    )
+    if not current or current.get("account_deletion_pending"):
+        await db.safety_reports.update_one(
+            {"id": report_id, "resolved_by_user_id": operator["id"]},
+            {"$set": {
+                "resolved_by_user_id": _deleted_account_ref(operator["id"]),
+                "resolved_by_user_deleted": True,
+            }},
+        )
     logger.info("SAFETY REPORT %s closed as %s by operator", report_id, status)
     return {"ok": True, "report_id": report_id, "status": status, "resolved_at": resolved_at}
 

@@ -1045,3 +1045,71 @@ def test_block_write_racing_deletion_cannot_restore_reference(
                 assert retry.status_code == 200 and retry.json()["already_blocked"]
                 assert await original.safety_reports.count_documents({}) == 1
     asyncio.run(run())
+
+@pytest.mark.parametrize("timing", ["before", "during", "pending", "none"])
+def test_moderator_deletion_pseudonymizes_resolution(server, monkeypatch, timing):
+    async def run():
+        await server.startup()
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app), base_url="http://test") as client:
+            account = (await client.post("/api/auth/register", json=payload("resolver-fixture"))).json()
+            uid = account["user"]["id"]
+            original = server.db
+            await original.users.update_one({"id": uid}, {"$set": {
+                "role": "moderation_operator", "operator_session_id": "synthetic-resolver"}})
+            headers = {"Authorization": "Bearer " + server.create_access_token(
+                uid, "password-fixture@example.com", "synthetic-resolver")}
+            report = {"id": "resolution-fixture", "status": "open",
+                "reporter_user_id": "other-reporter", "reported_user_id": "other-target",
+                "reason": "Synthetic report"}
+            await original.safety_reports.insert_one(deepcopy(report))
+            unrelated = dict(report, id="unrelated-resolution", resolved_by_user_id="other-operator")
+            await original.safety_reports.insert_one(deepcopy(unrelated))
+            before_unrelated = await original.safety_reports.find_one({"id": unrelated["id"]})
+            entered, resume = asyncio.Event(), asyncio.Event()
+            class Reports:
+                def __getattr__(self, name):
+                    return getattr(original.safety_reports, name)
+                async def update_one(self, query, update, *args, **kwargs):
+                    if timing in {"during", "pending"} and update.get("$set", {}).get("resolved_by_user_id") == uid:
+                        entered.set()
+                        await asyncio.wait_for(resume.wait(), 5)
+                    return await original.safety_reports.update_one(query, update, *args, **kwargs)
+            class Database:
+                safety_reports = Reports()
+                def __getattr__(self, name):
+                    return getattr(original, name)
+            monkeypatch.setattr(server, "db", Database())
+            async def delete():
+                response = await client.request("DELETE", "/api/auth/account", headers=headers,
+                    json={"password": "resolver-fixture"})
+                assert response.status_code == 200
+            request = client.patch("/api/safety/moderation/reports/resolution-fixture",
+                headers=headers, json={"status": "resolved", "note": "Synthetic resolution"})
+            if timing in {"during", "pending"}:
+                task = asyncio.create_task(request)
+                try:
+                    await asyncio.wait_for(entered.wait(), 5)
+                    if timing == "pending":
+                        await original.users.update_one({"id": uid},
+                            {"$set": {"account_deletion_pending": True}})
+                    else:
+                        await delete()
+                finally:
+                    resume.set()
+                response = await asyncio.wait_for(task, 5)
+            else:
+                response = await request
+                if timing == "before":
+                    await delete()
+            assert response.status_code == 200
+            retained = await original.safety_reports.find_one({"id": report["id"]})
+            expected_id = uid if timing == "none" else server._deleted_account_ref(uid)
+            assert retained["resolved_by_user_id"] == expected_id
+            assert retained.get("resolved_by_user_deleted", False) == (timing != "none")
+            assert retained["status"] == "resolved"
+            assert retained["resolution_note"] == "Synthetic resolution"
+            assert retained["resolved_at"] == response.json()["resolved_at"]
+            for field in ("reporter_user_id", "reported_user_id", "reason"):
+                assert retained[field] == report[field]
+            assert await original.safety_reports.find_one({"id": unrelated["id"]}) == before_unrelated
+    asyncio.run(run())
