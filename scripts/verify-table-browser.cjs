@@ -2079,24 +2079,21 @@ async function verifyAccountDeletionLostResponse(browser) {
     await page.getByTestId("delete-account-password-input").fill(password);
     const token = await page.evaluate(() => localStorage.getItem("rmc_token"));
     assert(token);
+    const reconciled = page.waitForResponse(response =>
+      new URL(response.url()).pathname === "/api/auth/me" && response.request().method() === "GET");
     page.once("dialog", dialog => dialog.accept());
     await button.click();
-    await page.getByText("Unable to confirm account deletion. Reload to check your account before trying again.", { exact: true }).waitFor();
-    await page.waitForFunction(() => !document.querySelector('[data-testid="delete-account-button"]').disabled);
-    assert.equal(new URL(page.url()).pathname, "/account");
-    assert.equal(await page.getByText("Your account has been permanently deleted.", { exact: true }).count(), 0,
-      "A lost acknowledgement must not be reported as confirmed success");
-    assert.equal(await page.evaluate(() => localStorage.getItem("rmc_token")), token,
-      "Network failure alone does not establish session expiry");
-    assert.equal(await accountStatus(), 401, "The independently checked account is already deleted");
-    assert.equal(requests, 1);
-    assert.equal(committedDeletes, 1);
-    const refreshed = page.waitForResponse(response =>
-      new URL(response.url()).pathname === "/api/auth/me" && response.request().method() === "GET");
-    await page.reload();
-    assert.equal((await refreshed).status(), 401);
+    assert.equal((await reconciled).status(), 401,
+      "Automatic read-only reconciliation confirms the revoked session");
     await page.getByTestId("login-email").waitFor();
     await page.waitForFunction(() => localStorage.getItem("rmc_token") === null);
+    assert.equal(await page.getByTestId("delete-account-button").count(), 0,
+      "Revoked account must not retain the destructive form");
+    assert.equal(await page.getByText("Your account has been permanently deleted.", { exact: true }).count(), 0,
+      "A lost deletion acknowledgement is not a successful DELETE response");
+    assert.equal(await accountStatus(), 401, "Independent request confirms the account is deleted");
+    assert.equal(requests, 1);
+    assert.equal(committedDeletes, 1);
     await page.reload();
     await page.getByTestId("login-email").waitFor();
     assert.equal(await page.evaluate(() => localStorage.getItem("rmc_token")), null);
@@ -2105,7 +2102,7 @@ async function verifyAccountDeletionLostResponse(browser) {
     assert.equal(requests, 1, "Reload recovery must not replay the destructive request");
     assert.equal(committedDeletes, 1);
     assert.deepEqual(routeErrors, []);
-    console.log("PASS: compiled AccountSettings committed deletion with lost response; no false success or automatic retry; reload clears revoked session without resurrection");
+    console.log("PASS: compiled AccountSettings committed deletion with lost response; no false success or automatic retry; automatic read-only reconciliation clears revoked session; reload cannot resurrect it");
   } finally {
     await context.close();
     if (!accountDeleted) {

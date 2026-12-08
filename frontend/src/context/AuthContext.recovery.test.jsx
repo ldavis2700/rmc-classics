@@ -56,7 +56,10 @@ test.each(["/privacy", "/terms", "/support"])("pending refresh keeps %s route ac
   expect(configureIAP).not.toHaveBeenCalled();
 });
 test.each([401, 500, null])("failed deletion (%s) refreshes state and permits an explicit retry", async status => {
-  localStorage.setItem("rmc_token", "fixture-token"); await render();
+  localStorage.setItem("rmc_token", "fixture-token");
+  api.get.mockResolvedValueOnce({ data: { user: { id: "A", account_deletion_pending: false } } });
+  await render();
+  expect(container.querySelector('[data-testid="game"]')).not.toBeNull();
   api.delete.mockRejectedValueOnce(status ? { response: { status } } : new Error("offline"));
   let result;
   await act(async () => { result = await auth.deleteAccount("fixture-password"); });
@@ -93,4 +96,17 @@ test("late failed deletion from A does not refresh or replace newly signed-in B"
   expect(localStorage.getItem("rmc_token")).toBe("B-token");
   expect(container.querySelector('[data-testid="game"]')).not.toBeNull();
   expect(configureIAP).toHaveBeenCalledWith("B");
+});
+
+test.each([503, null])("failed reconciliation (%s) preserves session without repeating deletion", async status => {
+  localStorage.setItem("rmc_token", "fixture-token");
+  api.get.mockResolvedValueOnce({ data: { user: { id: "A" } } });
+  await render();
+  api.delete.mockRejectedValueOnce(new Error("lost response"));
+  api.get.mockRejectedValueOnce(status ? { response: { status } } : new Error("offline"));
+  await act(async () => { expect((await auth.deleteAccount("fixture-password")).ok).toBe(false); });
+  expect(localStorage.getItem("rmc_token")).toBe("fixture-token");
+  expect(auth.user.id).toBe("A");
+  expect(auth.refreshError).toContain("Unable to refresh");
+  expect(api.delete).toHaveBeenCalledTimes(1);
 });
