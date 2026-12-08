@@ -1154,3 +1154,67 @@ def test_pending_deletion_operator_cannot_access_moderation(server, operation, p
             else:
                 assert (await server.db.safety_reports.find_one({"id": report["id"]}))["status"] == "resolved"
     asyncio.run(run())
+
+@pytest.mark.parametrize("write_completed", [False, True])
+def test_moderator_deletion_cleanup_retries_after_audit_failure(server, monkeypatch, write_completed):
+    async def run():
+        await server.startup()
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(
+                app=server.app, raise_app_exceptions=False), base_url="http://test") as client:
+            registered = await client.post("/api/auth/register", json=payload("audit-retry-fixture"))
+            assert registered.status_code == 200
+            uid = registered.json()["user"]["id"]
+            original = server.db
+            await original.users.update_one({"id": uid}, {"$set": {
+                "role": "moderation_operator", "operator_session_id": "audit-retry-session"}})
+            headers = {"Authorization": "Bearer " + server.create_access_token(
+                uid, "password-fixture@example.com", "audit-retry-session")}
+            audit = {"id": "retry-audit", "status": "resolved",
+                "reporter_user_id": "other-reporter", "reported_user_id": "other-target",
+                "resolved_by_user_id": uid, "resolution_note": "Retained synthetic decision",
+                "resolved_at": "2026-01-01T00:00:00Z"}
+            await original.safety_reports.insert_one(deepcopy(audit))
+            unrelated = dict(audit, id="other-audit", resolved_by_user_id="other-operator")
+            await original.safety_reports.insert_one(deepcopy(unrelated))
+            unrelated_before = await original.safety_reports.find_one({"id": unrelated["id"]})
+            class Reports:
+                def __getattr__(self, name):
+                    return getattr(original.safety_reports, name)
+                async def update_many(self, query, update, *args, **kwargs):
+                    if query == {"resolved_by_user_id": uid}:
+                        if write_completed:
+                            await original.safety_reports.update_many(query, update, *args, **kwargs)
+                        raise RuntimeError("synthetic audit cleanup interruption")
+                    return await original.safety_reports.update_many(query, update, *args, **kwargs)
+            class Database:
+                safety_reports = Reports()
+                def __getattr__(self, name):
+                    return getattr(original, name)
+            monkeypatch.setattr(server, "db", Database())
+            failed = await client.request("DELETE", "/api/auth/account", headers=headers,
+                json={"password": "audit-retry-fixture"})
+            assert failed.status_code == 500
+            monkeypatch.setattr(server, "db", original)
+            assert (await original.users.find_one({"id": uid}))["account_deletion_pending"] is True
+            expected = deepcopy(audit)
+            if write_completed:
+                expected.update(resolved_by_user_id=server._deleted_account_ref(uid),
+                    resolved_by_user_deleted=True)
+            actual = await original.safety_reports.find_one({"id": audit["id"]}, {"_id": 0})
+            assert actual == expected
+            assert (await client.get("/api/safety/moderation/reports", headers=headers)).status_code == 401
+            rejected = await client.request("DELETE", "/api/auth/account", headers=headers,
+                json={"password": "wrong-fixture"})
+            assert rejected.status_code == 401
+            assert await original.safety_reports.find_one({"id": audit["id"]}, {"_id": 0}) == expected
+            retried = await client.request("DELETE", "/api/auth/account", headers=headers,
+                json={"password": "audit-retry-fixture"})
+            assert retried.status_code == 200
+            assert await original.users.find_one({"id": uid}) is None
+            expected.update(resolved_by_user_id=server._deleted_account_ref(uid),
+                resolved_by_user_deleted=True)
+            assert await original.safety_reports.find_one({"id": audit["id"]}, {"_id": 0}) == expected
+            assert await original.safety_reports.count_documents({"id": audit["id"]}) == 1
+            assert await original.safety_reports.find_one({"id": unrelated["id"]}) == unrelated_before
+            assert (await client.get("/api/safety/moderation/reports", headers=headers)).status_code == 401
+    asyncio.run(run())
