@@ -9,9 +9,10 @@ const end = source.indexOf('\n  return (', start);
 assert(start >= 0 && end > start);
 function deferred() { let resolve, reject; const promise = new Promise((r, j) => { resolve = r; reject = j; }); return { promise, resolve, reject }; }
 function harness(provider) {
-  const requests = [], configured = [], deletions = [];
+  const requests = [], configured = [], deletions = [], refreshes = [];
   const state = { token: null, user: null };
   const actions = vm.runInNewContext(`${source.slice(start, end)}\n({login,register,logout,deleteAccount})`, {
+    refresh: async () => refreshes.push(state.token),
     authAttempt: { current: 0 },
     api: { delete: () => { const gate = deferred(); deletions.push(gate); return gate.promise; }, post: () => { const gate = deferred(); requests.push(gate); return gate.promise; } },
     localStorage: { getItem: () => state.token, setItem: (_, token) => { state.token = token; }, removeItem: () => { state.token = null; } },
@@ -21,7 +22,7 @@ function harness(provider) {
     suspendIAP: () => configured.push('suspend'),
     formatApiErrorDetail: () => 'Failed',
   });
-  return { actions, state, requests, configured, deletions };
+  return { actions, state, requests, configured, deletions, refreshes };
 }
 const response = id => ({ data: { token: `${id}-token`, user: { id } } });
 for (const first of ['login','register']) {
@@ -82,7 +83,7 @@ for (const [label, error] of [
   ['lost response', new Error('Network Error')],
   ['timeout', Object.assign(new Error('timeout'), { code: 'ECONNABORTED' })],
 ]) {
-  test(`deletion ${label} reports uncertainty without clearing or retrying the session`, async () => {
+  test(`deletion ${label} reconciles once without clearing or repeating deletion`, async () => {
     const h = harness(); h.state.token = 'original-token'; h.state.user = { id: 'original' };
     const pending = h.actions.deleteAccount('fixture');
     h.deletions[0].reject(error);
@@ -91,6 +92,7 @@ for (const [label, error] of [
     assert.equal(result.error, 'Unable to confirm account deletion. Reload to check your account before trying again.');
     assert.equal(h.state.token, 'original-token'); assert.equal(h.state.user.id, 'original');
     assert.equal(h.deletions.length, 1); assert.deepEqual(h.configured, []);
+    assert.deepEqual(h.refreshes, ['original-token']);
   });
 }
 test('deletion with a server response preserves its formatted error', async () => {
@@ -110,4 +112,5 @@ test('uncertain old deletion cannot clear a newly signed-in account', async () =
   assert.equal((await pending).ok, false);
   assert.equal(h.state.token, 'new-token'); assert.equal(h.state.user.id, 'new');
   assert.deepEqual(h.configured, ['new']); assert.equal(h.deletions.length, 1);
+  assert.deepEqual(h.refreshes, []);
 });

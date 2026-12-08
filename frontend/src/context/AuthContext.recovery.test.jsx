@@ -1,0 +1,96 @@
+import { act } from "react";
+import { createRoot } from "react-dom/client";
+import { AuthProvider, useAuth } from "./AuthContext";
+import AccountRecoveryGate from "@/components/rmc/AccountRecoveryGate";
+import api from "@/lib/api";
+import { configureIAP, suspendIAP } from "@/lib/iap";
+
+jest.mock("@/lib/api", () => ({ __esModule: true, default: { get: jest.fn(), post: jest.fn(), delete: jest.fn() }, formatApiErrorDetail: () => "Request failed" }));
+jest.mock("@/lib/iap", () => ({ configureIAP: jest.fn(), suspendIAP: jest.fn() }));
+jest.mock("@/lib/gameCenter", () => ({ signInGameCenter: jest.fn(), submitLeaderboardScore: jest.fn() }));
+let mockPath = "/play/chess";
+jest.mock("react-router-dom", () => ({
+  useLocation: () => ({ pathname: mockPath }), useNavigate: () => jest.fn(),
+  Link: ({ to, children }) => <a href={to}>{children}</a>,
+}), { virtual: true });
+jest.mock("lucide-react", () => ({ Trash2: () => null, ShieldAlert: () => null }), { virtual: true });
+jest.mock("sonner", () => ({ toast: { success: jest.fn(), error: jest.fn() } }), { virtual: true });
+
+let root, container, auth;
+const pending = { id: "A", email: "fixture@example.com", account_deletion_pending: true };
+function Probe() {
+  auth = useAuth();
+  return <AccountRecoveryGate><div data-testid="game">Game content</div></AccountRecoveryGate>;
+}
+const render = async () => act(async () => root.render(<AuthProvider><Probe /></AuthProvider>));
+beforeEach(() => {
+  jest.clearAllMocks(); localStorage.clear(); mockPath = "/play/chess";
+  configureIAP.mockResolvedValue(undefined);
+  api.get.mockResolvedValue({ data: { user: pending } });
+  api.post.mockResolvedValue({ data: { user: pending, token: "fixture-token" } });
+  container = document.createElement("div"); document.body.appendChild(container);
+  root = createRoot(container); global.IS_REACT_ACT_ENVIRONMENT = true;
+});
+afterEach(async () => { await act(async () => root.unmount()); container.remove(); });
+
+test("pending login mounts recovery form, suspends purchases, rejects score, and permits sign-out", async () => {
+  await render(); suspendIAP.mockClear();
+  await act(async () => { expect((await auth.login("a", "b", true)).ok).toBe(true); });
+  expect(container.textContent).toContain("Finish account deletion");
+  expect(container.querySelector('[data-testid="delete-account-password-input"]')).not.toBeNull();
+  expect(container.querySelector('[data-testid="game"]')).toBeNull();
+  expect(configureIAP).not.toHaveBeenCalled();
+  expect(suspendIAP).toHaveBeenCalled();
+  api.post.mockClear();
+  expect((await auth.submitScore({ score: 1 })).ok).toBe(false);
+  expect(api.post).not.toHaveBeenCalled();
+  await act(async () => [...container.querySelectorAll("button")].find(b => b.textContent === "Sign out").click());
+  expect(localStorage.getItem("rmc_token")).toBeNull();
+  expect(container.querySelector('[data-testid="game"]')).not.toBeNull();
+});
+test.each(["/privacy", "/terms", "/support"])("pending refresh keeps %s route accessible", async path => {
+  mockPath = path; localStorage.setItem("rmc_token", "fixture-token");
+  await render();
+  expect(auth.user.account_deletion_pending).toBe(true);
+  expect(container.querySelector('[data-testid="game"]')).not.toBeNull();
+  expect(configureIAP).not.toHaveBeenCalled();
+});
+test.each([401, 500, null])("failed deletion (%s) refreshes state and permits an explicit retry", async status => {
+  localStorage.setItem("rmc_token", "fixture-token"); await render();
+  api.delete.mockRejectedValueOnce(status ? { response: { status } } : new Error("offline"));
+  let result;
+  await act(async () => { result = await auth.deleteAccount("fixture-password"); });
+  expect(result.ok).toBe(false);
+  expect(auth.user.account_deletion_pending).toBe(true);
+  expect(localStorage.getItem("rmc_token")).toBe("fixture-token");
+  expect(container.textContent).toContain("Finish account deletion");
+  api.delete.mockResolvedValueOnce({ data: { deleted: true } });
+  await act(async () => { result = await auth.deleteAccount("fixture-password"); });
+  expect(result.ok).toBe(true);
+  expect(auth.user).toBeNull();
+  expect(localStorage.getItem("rmc_token")).toBeNull();
+});
+test("lost deletion response followed by missing account clears session", async () => {
+  localStorage.setItem("rmc_token", "fixture-token"); await render();
+  api.delete.mockRejectedValueOnce(new Error("offline"));
+  api.get.mockRejectedValueOnce({ response: { status: 401 } });
+  await act(async () => { await auth.deleteAccount("fixture-password"); });
+  expect(auth.user).toBeNull();
+  expect(localStorage.getItem("rmc_token")).toBeNull();
+});
+test("late failed deletion from A does not refresh or replace newly signed-in B", async () => {
+  localStorage.setItem("rmc_token", "fixture-token"); await render();
+  let reject;
+  api.delete.mockReturnValueOnce(new Promise((_, no) => { reject = no; }));
+  let deletion;
+  await act(async () => { deletion = auth.deleteAccount("fixture-password"); });
+  api.post.mockResolvedValueOnce({ data: { token: "B-token", user: { id: "B" } } });
+  await act(async () => { await auth.login("b", "b", true); });
+  api.get.mockClear();
+  await act(async () => { reject(new Error("offline")); await deletion; });
+  expect(api.get).not.toHaveBeenCalled();
+  expect(auth.user.id).toBe("B");
+  expect(localStorage.getItem("rmc_token")).toBe("B-token");
+  expect(container.querySelector('[data-testid="game"]')).not.toBeNull();
+  expect(configureIAP).toHaveBeenCalledWith("B");
+});

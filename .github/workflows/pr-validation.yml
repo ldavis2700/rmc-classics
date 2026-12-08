@@ -79,6 +79,12 @@ jobs:
           CI: 'true'
         run: npm test -- --watchAll=false --runInBand --testPathPattern=Profile.store.test.jsx
 
+      - name: Verify account deletion recovery view
+        working-directory: frontend
+        env:
+          CI: 'true'
+        run: npm test -- --watchAll=false --runInBand --testPathPattern=AuthContext.recovery.test.jsx
+
       - name: Verify rendered campaign safety and disclosures
         working-directory: frontend
         env:

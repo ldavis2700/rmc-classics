@@ -14,6 +14,8 @@ function harness(token = 'original-token') {
   const calls = [];
   const state = { token, user: { id: 'original-user' } };
   const actions = vm.runInNewContext(`${source.slice(start, end)}\n({ deleteAccount, submitScore })`, {
+    get user() { return state.user; },
+    refresh: async () => calls.push('refresh'),
     authAttempt: { current: 0 }, scoreBatch: { current: null },
     localStorage: { getItem: () => state.token, removeItem: () => { state.token = null; calls.push('remove'); } },
     api: { delete: () => { calls.push('request'); return pending; }, post: () => { calls.push('request'); return pending; } },
@@ -51,7 +53,7 @@ for (const action of ['deleteAccount', 'submitScore']) {
     h.reject(new Error('Network failure'));
     assert.equal((await pending).ok, false);
     assert.equal(h.state.token, 'original-token');
-    assert.deepEqual(h.calls, ['request']);
+    assert.deepEqual(h.calls, action === 'deleteAccount' ? ['request', 'refresh'] : ['request']);
   });
 }
 test('current successful deletion still signs out and suspends purchases', async () => {
@@ -72,6 +74,7 @@ test('current successful score still updates profile, awards and leaderboard', a
 test('overlapping scores cannot roll profile back when responses arrive out of order', async () => {
   const requests = [], state = { user: { id: 'player', xp: 0 } };
   const actions = vm.runInNewContext(`${source.slice(start, end)}\n({submitScore})`, {
+    get user() { return state.user; },
     localStorage: { getItem: () => 'same-token' },
     api: { post: () => new Promise(resolve => requests.push(resolve)) },
     setRefreshError() {}, setUser: user => { state.user = user; },
@@ -92,6 +95,7 @@ function overlappingHarness() {
   const refreshStart = source.indexOf('  const refresh = useCallback');
   const refreshEnd = source.indexOf('\n  useEffect(', refreshStart);
   const actions = vm.runInNewContext(`${source.slice(refreshStart, refreshEnd)}\n${source.slice(start, end)}\n({submitScore})`, {
+    get user() { return state.user; },
     useCallback: fn => fn, scoreBatch: { current: null }, refreshAttempt: { current: 0 },
     localStorage: { getItem: () => state.token },
     api: {

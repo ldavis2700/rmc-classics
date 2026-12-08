@@ -30,7 +30,8 @@ export function AuthProvider({ children }) {
       if (attempt !== refreshAttempt.current || localStorage.getItem("rmc_token") !== token || !stillCurrent()) return;
       setRefreshError(null);
       setUser(data.user);
-      await configureIAP(data.user?.id);
+      if (data.user?.account_deletion_pending) suspendIAP();
+      else await configureIAP(data.user?.id);
     } catch (e) {
       if (attempt !== refreshAttempt.current || localStorage.getItem("rmc_token") !== token || !stillCurrent()) return;
       if (e.response?.status === 401 || e.response?.status === 403) {
@@ -68,7 +69,8 @@ export function AuthProvider({ children }) {
       setUser(data.user);
       // Finish the fail-closed provider setup before reporting auth success so
       // an immediate paid action cannot race an unconfigured IAP client.
-      await configureIAP(data.user?.id);
+      if (data.user?.account_deletion_pending) suspendIAP();
+      else await configureIAP(data.user?.id);
       if (attempt !== authAttempt.current) return { ok: false, error: "Sign-in attempt superseded." };
       return { ok: true };
     } catch (e) {
@@ -91,7 +93,8 @@ export function AuthProvider({ children }) {
       setUser(data.user);
       // Finish the fail-closed provider setup before reporting auth success so
       // an immediate paid action cannot race an unconfigured IAP client.
-      await configureIAP(data.user?.id);
+      if (data.user?.account_deletion_pending) suspendIAP();
+      else await configureIAP(data.user?.id);
       if (attempt !== authAttempt.current) return { ok: false, error: "Sign-in attempt superseded." };
       return { ok: true };
     } catch (e) {
@@ -123,6 +126,8 @@ export function AuthProvider({ children }) {
       setUser(null);
       return { ok: true };
     } catch (e) {
+      // Reconcile pending/completed deletion without discarding a changed account.
+      if (localStorage.getItem("rmc_token") === token) await refresh();
       // A lost response or timeout cannot tell us whether deletion committed.
       if (!e.response) return { ok: false, error: "Unable to confirm account deletion. Reload to check your account before trying again." };
       return { ok: false, error: formatApiErrorDetail(e.response?.data?.detail) || e.message };
@@ -130,6 +135,7 @@ export function AuthProvider({ children }) {
   };
 
   const submitScore = async (payload) => {
+    if (user?.account_deletion_pending) return { ok: false, error: "Finish account deletion before playing." };
     const token = localStorage.getItem("rmc_token");
     if (!token) return { ok: false, error: "Please sign in first." };
     if (!scoreBatch.current || scoreBatch.current.token !== token || scoreBatch.current.pending === 0) {
