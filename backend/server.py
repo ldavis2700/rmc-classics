@@ -238,6 +238,7 @@ def public_user(doc: dict) -> dict:
     unlocked_themes = list(set((doc.get("unlocked_themes") or []) + unlocked_themes_for(xp)))
     return {
         "id": doc["id"],
+        "account_deletion_pending": bool(doc.get("account_deletion_pending", False)),
         "email": doc["email"],
         "name": doc.get("name", ""),
         "avatar": doc.get("avatar"),
@@ -447,8 +448,12 @@ async def login(body: LoginIn):
 
     # Deletion may complete after the initial credential lookup. Do not return
     # a successful login or cached profile for an account that is now gone.
-    if not await db.users.find_one({"id": user["id"]}, {"_id": 0, "id": 1}):
+    current = await db.users.find_one(
+        {"id": user["id"]}, {"_id": 0, "id": 1, "account_deletion_pending": 1},
+    )
+    if not current:
         raise HTTPException(status_code=401, detail="Invalid email or password")
+    user["account_deletion_pending"] = bool(current.get("account_deletion_pending", False))
     token = create_access_token(
         user["id"], user["email"],
         user.get("operator_session_id") if user.get("role") == "moderation_operator" else None,

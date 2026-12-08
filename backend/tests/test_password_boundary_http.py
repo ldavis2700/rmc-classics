@@ -1307,10 +1307,37 @@ def test_login_rechecks_account_after_initial_lookup(server, monkeypatch, deleti
                 assert await original.users.find_one({"id": uid}) is None
             else:
                 assert response.json()["user"]["id"] == uid
+                assert response.json()["user"].get("account_deletion_pending") is (deletion_state == "pending")
                 if deletion_state == "pending":
                     recovery_headers = {"Authorization": "Bearer " + response.json()["token"]}
                     deleted = await client.request("DELETE", "/api/auth/account", headers=recovery_headers,
                         json={"password": "login-race-fixture"})
                     assert deleted.status_code == 200
                     assert await original.users.find_one({"id": uid}) is None
+    asyncio.run(run())
+
+@pytest.mark.parametrize("pending", [True, False])
+def test_deletion_recovery_state_survives_login_and_refresh(server, pending):
+    async def run():
+        await server.startup()
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app), base_url="http://test") as client:
+            registered = await client.post("/api/auth/register", json=payload("recovery-contract-fixture"))
+            assert registered.status_code == 200
+            assert registered.json()["user"].get("account_deletion_pending") is False
+            uid = registered.json()["user"]["id"]
+            if pending:
+                await server.db.users.update_one({"id": uid}, {"$set": {"account_deletion_pending": True}})
+            logged = await client.post("/api/auth/login", json=payload("recovery-contract-fixture"))
+            assert logged.status_code == 200
+            assert logged.json()["user"].get("account_deletion_pending") is pending
+            headers = {"Authorization": "Bearer " + logged.json()["token"]}
+            refreshed = await client.get("/api/auth/me", headers=headers)
+            assert refreshed.status_code == 200
+            assert refreshed.json()["user"].get("account_deletion_pending") is pending
+            assert "password_hash" not in refreshed.json()["user"]
+            if pending:
+                deleted = await client.request("DELETE", "/api/auth/account", headers=headers,
+                    json={"password": "recovery-contract-fixture"})
+                assert deleted.status_code == 200
+                assert (await client.get("/api/auth/me", headers=headers)).status_code == 401
     asyncio.run(run())
