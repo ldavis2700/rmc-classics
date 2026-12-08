@@ -1113,3 +1113,44 @@ def test_moderator_deletion_pseudonymizes_resolution(server, monkeypatch, timing
                 assert retained[field] == report[field]
             assert await original.safety_reports.find_one({"id": unrelated["id"]}) == before_unrelated
     asyncio.run(run())
+
+@pytest.mark.parametrize("operation", ["list", "resolve"])
+@pytest.mark.parametrize("pending", [True, False])
+def test_pending_deletion_operator_cannot_access_moderation(server, operation, pending):
+    async def run():
+        await server.startup()
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app), base_url="http://test") as client:
+            registered = await client.post("/api/auth/register", json=payload("pending-operator-fixture"))
+            assert registered.status_code == 200
+            uid = registered.json()["user"]["id"]
+            await server.db.users.update_one({"id": uid}, {"$set": {
+                "role": "moderation_operator", "operator_session_id": "pending-operator-session",
+                "account_deletion_pending": pending}})
+            headers = {"Authorization": "Bearer " + server.create_access_token(
+                uid, "password-fixture@example.com", "pending-operator-session")}
+            report = {"id": "pending-operator-report", "status": "open",
+                "reporter_user_id": "other-reporter", "reported_user_id": "other-target",
+                "reason": "Private synthetic evidence"}
+            await server.db.safety_reports.insert_one(deepcopy(report))
+            before = await server.db.safety_reports.find_one({"id": report["id"]})
+            if operation == "list":
+                response = await client.get("/api/safety/moderation/reports", headers=headers)
+            else:
+                response = await client.patch("/api/safety/moderation/reports/" + report["id"],
+                    headers=headers, json={"status": "resolved", "note": "Synthetic decision"})
+            assert response.status_code == (401 if pending else 200)
+            if pending:
+                assert "reports" not in response.json()
+                assert "Private synthetic evidence" not in response.text
+                assert await server.db.safety_reports.find_one({"id": report["id"]}) == before
+                # This narrower authorization fence must not prevent password-confirmed cleanup retries.
+                deleted = await client.request("DELETE", "/api/auth/account", headers=headers,
+                    json={"password": "pending-operator-fixture"})
+                assert deleted.status_code == 200
+                assert await server.db.users.find_one({"id": uid}) is None
+                assert await server.db.safety_reports.find_one({"id": report["id"]}) == before
+            elif operation == "list":
+                assert response.json()["reports"][0]["id"] == report["id"]
+            else:
+                assert (await server.db.safety_reports.find_one({"id": report["id"]}))["status"] == "resolved"
+    asyncio.run(run())

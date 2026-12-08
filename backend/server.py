@@ -303,6 +303,8 @@ async def get_current_user(
 
 async def get_moderation_operator(user: dict = Depends(get_current_user)) -> dict:
     """Require an explicitly provisioned moderation operator account."""
+    if user.get("account_deletion_pending"):
+        raise HTTPException(status_code=401, detail="Account is being deleted")
     if user.get("role") != "moderation_operator":
         raise HTTPException(status_code=403, detail="Moderation operator access required")
     return user
