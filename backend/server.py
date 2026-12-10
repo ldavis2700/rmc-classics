@@ -945,7 +945,22 @@ async def join_battle(room_id: str, user: dict = Depends(get_active_user)):
         or user["id"] in set(host.get("blocked_user_ids") or [])
     ):
         raise HTTPException(status_code=403, detail="Battle is not available")
-    # The host lookup yields: another join or room removal may have completed.
+    # Authentication and the host lookup can precede a concurrent deletion.
+    # Read both participants again before claiming a slot, then do not yield
+    # between validating the accounts/room and updating the in-memory room.
+    participants = await db.users.find(
+        {"id": {"$in": [room["host_id"], user["id"]]}},
+        {"_id": 0, "id": 1, "account_deletion_pending": 1, "blocked_user_ids": 1},
+    ).to_list(2)
+    current = {participant["id"]: participant for participant in participants}
+    guest_now, host_now = current.get(user["id"]), current.get(room["host_id"])
+    if not guest_now or guest_now.get("account_deletion_pending"):
+        raise HTTPException(status_code=401, detail="Account is being deleted")
+    if (not host_now or host_now.get("account_deletion_pending")
+            or user["id"] in set(host_now.get("blocked_user_ids") or [])
+            or room["host_id"] in set(guest_now.get("blocked_user_ids") or [])):
+        raise HTTPException(status_code=403, detail="Battle is not available")
+    # The database reads yield: another join or room removal may have completed.
     # Revalidate and claim the slot without another await between these steps.
     if _battle_rooms.get(room["id"]) is not room:
         raise HTTPException(status_code=404, detail="Battle not found")

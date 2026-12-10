@@ -43,6 +43,57 @@ def payload(password, email="password-fixture@example.com"):
     return dict(email=email, password=password, name="Boundary Player", accepted_terms=True)
 
 
+@pytest.mark.parametrize("deleted_role", ["host", "guest"])
+@pytest.mark.parametrize("deletion_state", ["pending", "complete"])
+def test_battle_join_rechecks_deletion_after_host_lookup(server, monkeypatch, deleted_role, deletion_state):
+    async def run():
+        await server.startup()
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app), base_url="http://test") as client:
+            accounts = []
+            for role in ["host", "guest"]:
+                response = await client.post("/api/auth/register", json=payload("join-race-password", role + "@example.com"))
+                assert response.status_code == 200
+                accounts.append(response.json())
+            host, guest = accounts
+            headers = lambda a: {"Authorization": "Bearer " + a["token"]}
+            created = await client.post("/api/battle/create", headers=headers(host))
+            assert created.status_code == 200
+            rid = created.json()["id"]
+            before = deepcopy(server._battle_rooms[rid])
+            original = server.db.users.find_one
+            interrupted = False
+            async def lookup(query, projection=None, *args, **kwargs):
+                nonlocal interrupted
+                result = await original(query, projection, *args, **kwargs)
+                if not interrupted and query == {"id": host["user"]["id"]} and projection and "blocked_user_ids" in projection:
+                    interrupted = True
+                    account = host if deleted_role == "host" else guest
+                    if deletion_state == "pending":
+                        await server.db.users.update_one({"id": account["user"]["id"]}, {"$set": {"account_deletion_pending": True}})
+                    else:
+                        deleted = await client.request("DELETE", "/api/auth/account", headers=headers(account), json={"password": "join-race-password"})
+                        assert deleted.status_code == 200
+                return result
+            original_db = server.db
+            class Users:
+                find_one = staticmethod(lookup)
+                def __getattr__(self, key):
+                    return getattr(original_db.users, key)
+            class Database:
+                users = Users()
+                def __getattr__(self, key):
+                    return getattr(original_db, key)
+            monkeypatch.setattr(server, "db", Database())
+            joined = await client.post("/api/battle/" + rid + "/join", headers=headers(guest))
+            assert interrupted
+            assert joined.status_code in (401, 403, 404)
+            if deleted_role == "host" and deletion_state == "complete":
+                assert rid not in server._battle_rooms
+            else:
+                assert server._battle_rooms[rid] == before
+    asyncio.run(run())
+
+
 def asgi_battle_player(server, client):
     response = client.post("/api/auth/register", json=payload("asgi-fixture-password"))
     assert response.status_code == 200

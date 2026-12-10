@@ -25,9 +25,13 @@ def load_join(rooms, find_host):
         if node.name == "join_battle":
             node.args.defaults = []
     broadcast = AsyncMock()
+    def find_participants(query, projection):
+        async def to_list(limit):
+            return [{"id": uid} for uid in query["id"]["$in"]]
+        return SimpleNamespace(to_list=to_list)
     scope = {
         "_battle_rooms": rooms,
-        "db": SimpleNamespace(users=SimpleNamespace(find_one=find_host)),
+        "db": SimpleNamespace(users=SimpleNamespace(find_one=find_host, find=find_participants)),
         "HTTPException": HTTPError,
         "broadcast_battle_state": broadcast,
         "_public_player_name": lambda user, fallback: user.get("name", fallback),
