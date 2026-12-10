@@ -114,3 +114,14 @@ test('uncertain old deletion cannot clear a newly signed-in account', async () =
   assert.deepEqual(h.configured, ['new']); assert.equal(h.deletions.length, 1);
   assert.deepEqual(h.refreshes, []);
 });
+
+for (const action of ['login', 'register']) {
+  test(action + ' pending response suspends purchases but retains deletion recovery', async () => {
+    const h = harness(), pending = h.actions[action]('fixture');
+    h.requests[0].resolve({data:{token:'recovery-token',user:{id:'current',account_deletion_pending:true}}});
+    assert.equal((await pending).ok, true);
+    assert.equal(h.state.token, 'recovery-token');
+    assert.equal(h.state.user.account_deletion_pending, true);
+    assert.deepEqual(h.configured, ['suspend']);
+  });
+}

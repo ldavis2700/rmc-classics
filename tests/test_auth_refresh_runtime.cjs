@@ -79,6 +79,7 @@ test('terms rejection clears session instead of allowing stale access', async ()
   const pending = h.refresh(); h.reject({response:{status:403}}); await pending;
   assert.equal(h.state.token, null); assert.equal(h.state.user, null);
   assert.equal(h.state.refreshError, null);
+  assert.deepEqual(h.calls, ['remove', 'suspend', 'user']);
 });
 
 for (const outcome of ['success', '401', '503']) {
@@ -111,4 +112,19 @@ test('older success cannot clear the latest refresh failure', async () => {
   pending[1].reject({response:{status:503}});await latest;
   pending[0].resolve({data:{user:{id:'stale'}}});await old;
   assert.match(h.state.refreshError,/try again/);assert.equal(h.state.user,null);
+});
+
+test('missing token clears identity and suspends purchases without transport', async () => {
+  const h = harness(null); h.state.user = {id:'old'};
+  h.api.get = () => { throw new Error('must not request without token'); };
+  await h.refresh();
+  assert.equal(h.state.user, null); assert.equal(h.state.loading, false);
+  assert.deepEqual(h.calls, ['suspend', 'user']);
+});
+test('pending deletion refresh suspends purchases and retains recovery session', async () => {
+  const h = harness(), pending = h.refresh();
+  h.resolve({data:{user:{id:'current',account_deletion_pending:true}}}); await pending;
+  assert.equal(h.state.token, 'old-token');
+  assert.equal(h.state.user.account_deletion_pending, true);
+  assert.deepEqual(h.calls, ['user', 'suspend']);
 });

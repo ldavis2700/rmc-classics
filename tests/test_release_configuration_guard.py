@@ -195,7 +195,15 @@ class ReleaseConfigurationGuardTests(unittest.TestCase):
             'import { configureIAP, suspendIAP } from "@/lib/iap";',
             AUTH,
         )
-        self.assertEqual(AUTH.count("suspendIAP();"), 4)
+        # Execute the actual auth branches; adding a valid suspension path must
+        # not break a magic source-count assertion.
+        result = subprocess.run(
+            ["node", "--test", "tests/test_auth_refresh_runtime.cjs",
+             "tests/test_auth_attempts_runtime.cjs",
+             "tests/test_account_actions_runtime.cjs"],
+            cwd=ROOT, text=True, capture_output=True, timeout=30,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("export function suspendIAP()", IAP)
         self.assertIn('configuredUserId = "";', IAP)
         switch_failure = IAP.split(
