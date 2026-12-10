@@ -1673,10 +1673,24 @@ async def iap_sync(body: IAPSyncIn, user: dict = Depends(get_active_user)):
         # verification is unavailable. The client treats 503 as sync-pending.
         raise HTTPException(status_code=503, detail="Purchase verification is temporarily unavailable")
 
-    credited = 0
-    non_subs = (subscriber.get("non_subscriptions") or {}).get(FREEZE_PACK_5_ID) or []
-    # Each entry has 'id' (RC transaction id) and 'purchase_date'
-    transaction_ids = [str(entry.get("id")) for entry in non_subs if entry.get("id")]
+    non_subscriptions = subscriber.get("non_subscriptions")
+    if non_subscriptions is None:
+        non_subscriptions = {}
+    if not isinstance(non_subscriptions, dict):
+        raise HTTPException(status_code=503, detail="Purchase verification is temporarily unavailable")
+    non_subs = non_subscriptions.get(FREEZE_PACK_5_ID)
+    if non_subs is None:
+        non_subs = []
+    if not isinstance(non_subs, list):
+        raise HTTPException(status_code=503, detail="Purchase verification is temporarily unavailable")
+    # Validate the complete consumed history before any transaction is claimed.
+    # Malformed provider data is retryable verification failure, not fulfillment.
+    # Keep IDs opaque; never coerce booleans, numbers or containers into IDs.
+    transaction_ids = []
+    for entry in non_subs:
+        if not isinstance(entry, dict) or type(entry.get("id")) is not str or not entry["id"].strip():
+            raise HTTPException(status_code=503, detail="Purchase verification is temporarily unavailable")
+        transaction_ids.append(entry["id"])
     credited = await _credit_freeze_pack(user["id"], transaction_ids)
 
     updated = await db.users.find_one({"id": user["id"]}, {"_id": 0})

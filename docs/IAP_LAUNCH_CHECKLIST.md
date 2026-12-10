@@ -158,6 +158,21 @@ Run `python -m pytest -q backend/tests/test_iap_environment_unit.py backend/test
 
 Next integration requires the verified runtime mapping described above and both routes in one reviewed change, including grant/no-claim behavior, mixed histories, cross-route replay, pending/deleted accounts and rollback tests. No runtime/provider configuration is enabled by adding this module. Existing refund, recovery, signing and data-preservation gates remain in force.
 
+## 8. Subscriber history validation — December 10, 2026
+
+The sync route validates the full consumed non-subscription history before claiming any transaction. The history map must be an object, the freeze-pack history must be a list, and every consumed entry must be an object with a nonblank string ID. IDs remain opaque; numbers, booleans and containers are never converted into transaction IDs. Absent/null maps or product histories remain compatible empty histories. Unknown product data and extra entry fields are not consumed.
+
+Malformed history returns the existing generic HTTP 503 verification-unavailable response, with no transaction claims or balance changes. A later corrected provider response may fulfill the purchase; retries still rely on the atomic credit helper. This prevents malformed data from being reported as successful fulfillment or converted into creditable IDs. It does not add a provider retry loop, change refund policy or activate the staged environment filter.
+
+Seventeen isolated malformed-history cases failed before this fix. After it, all 17 verify database nonmutation, recovery to one five-credit grant and duplicate replay with zero additional credit. Six compatibility cases cover empty/missing/null histories and unrelated product data. The focused HTTP suite passes 56 cases; environment-policy and atomic-credit unit suites pass 38 more (94 total). These synthetic tests do not prove RevenueCat's live configuration, provider acceptance or signed-device behavior.
+
+Reproduce with the existing isolated fixture:
+
+```sh
+python -m pytest -q backend/tests/test_password_boundary_http.py -k iap_ --disable-warnings --tb=short
+python -m pytest -q backend/tests/test_iap_environment_unit.py backend/tests/test_iap_idempotency_unit.py
+```
+
 ## Launch gate
 
 The channel is ready for customers only when every item above passes. Existing purchase verification does not establish refund handling, provider event delivery, signed-device readiness or proceeds. Every missing item remains unverified; this document does not activate or submit the product.

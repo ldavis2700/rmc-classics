@@ -1666,3 +1666,55 @@ def test_deletion_recovery_state_survives_login_and_refresh(server, pending):
                 assert deleted.status_code == 200
                 assert (await client.get("/api/auth/me", headers=headers)).status_code == 401
     asyncio.run(run())
+
+@pytest.mark.parametrize('history', [
+    False, [], 'invalid',
+    {'rmc.freeze.pack5': False}, {'rmc.freeze.pack5': {}},
+    {'rmc.freeze.pack5': 'invalid'},
+    *[{'rmc.freeze.pack5': [{'id': 'valid-before-invalid'}, item]} for item in
+      [None, [], 'invalid', {}, {'id': None}, {'id': True}, {'id': 7},
+       {'id': ['invalid']}, {'id': {'nested': 'invalid'}}, {'id': ''}, {'id': '  '}]],
+])
+def test_iap_sync_rejects_malformed_history_before_any_credit(server, monkeypatch, history):
+    async def run():
+        await server.startup()
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app, raise_app_exceptions=False), base_url='http://test') as client:
+            account = (await client.post('/api/auth/register', json=payload('history-validation-password'))).json()
+            uid = account['user']['id']
+            headers = {'Authorization': 'Bearer ' + account['token']}
+            before = await database_snapshot(server.db)
+            provider = AsyncMock(return_value={'non_subscriptions': history})
+            monkeypatch.setattr(server, '_rc_get_subscriber', provider)
+            body = {'product_id': server.FREEZE_PACK_5_ID}
+            response = await client.post('/api/iap/sync', headers=headers, json=body)
+            assert response.status_code == 503
+            assert response.json() == {'detail': 'Purchase verification is temporarily unavailable'}
+            assert await database_snapshot(server.db) == before
+            # A repaired response must still be able to claim the first valid ID.
+            provider.return_value = {'non_subscriptions': {server.FREEZE_PACK_5_ID: [
+                {'id': 'valid-before-invalid', 'future_field': {'safe': True}},
+                {'id': 'valid-before-invalid'}]}}
+            retry = await client.post('/api/iap/sync', headers=headers, json=body)
+            assert retry.status_code == 200 and retry.json()['credited'] == 5
+            replay = await client.post('/api/iap/sync', headers=headers, json=body)
+            assert replay.status_code == 200 and replay.json()['credited'] == 0
+            user = await server.db.users.find_one({'id': uid})
+            assert user['processed_iap'] == ['valid-before-invalid']
+            assert user['freezes_available'] == 5
+    asyncio.run(run())
+
+@pytest.mark.parametrize('subscriber', [{}, {'non_subscriptions': None}, {'non_subscriptions': {}},
+    {'non_subscriptions': {'rmc.freeze.pack5': None}}, {'non_subscriptions': {'rmc.freeze.pack5': []}},
+    {'non_subscriptions': {'unrelated-product': 'unconsumed-provider-data'}}])
+def test_iap_sync_accepts_empty_purchase_history(server, monkeypatch, subscriber):
+    async def run():
+        await server.startup()
+        monkeypatch.setattr(server, '_rc_get_subscriber', AsyncMock(return_value=subscriber))
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app), base_url='http://test') as client:
+            account = (await client.post('/api/auth/register', json=payload('empty-history-password'))).json()
+            before = await database_snapshot(server.db)
+            response = await client.post('/api/iap/sync', json={'product_id': server.FREEZE_PACK_5_ID},
+                headers={'Authorization': 'Bearer ' + account['token']})
+            assert response.status_code == 200 and response.json()['credited'] == 0
+            assert await database_snapshot(server.db) == before
+    asyncio.run(run())
