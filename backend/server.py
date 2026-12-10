@@ -1701,8 +1701,22 @@ async def iap_webhook(request: Request):
     if auth != f"Bearer {expected_token}":
         raise HTTPException(status_code=401, detail="Unauthorized")
 
-    payload = await request.json()
-    event = payload.get("event") or {}
+    try:
+        payload = await request.json()
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid webhook payload")
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="Invalid webhook payload")
+    event = payload.get("event")
+    if event is None:
+        event = {}
+    if not isinstance(event, dict):
+        raise HTTPException(status_code=400, detail="Invalid webhook payload")
+    # Validate fields we consume without rejecting future provider fields/types.
+    # Never coerce arrays, objects or booleans into transaction/account IDs.
+    for field in ("id", "app_user_id", "product_id", "type", "transaction_id"):
+        if event.get(field) is not None and not isinstance(event[field], str):
+            raise HTTPException(status_code=400, detail="Invalid webhook payload")
     event_id = str(event.get("id") or "")
     app_user_id = str(event.get("app_user_id") or "")
     product_id = event.get("product_id")

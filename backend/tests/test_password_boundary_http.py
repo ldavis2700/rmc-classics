@@ -290,6 +290,49 @@ def test_iap_webhook_replay_repairs_interrupted_audit(server, monkeypatch, state
                 assert await original.iap_events.find_one({"event_id": "unrelated-recovery"}) == unrelated
     asyncio.run(run())
 
+
+@pytest.mark.parametrize("raw", ["{", "null", "[]", "true", '"text"',
+    '{"event":[]}', '{"event":false}', '{"event":"text"}',
+    '{"event":{"id":{}}}', '{"event":{"app_user_id":1}}',
+    '{"event":{"type":[]}}', '{"event":{"product_id":{}}}',
+    '{"event":{"transaction_id":true}}'])
+def test_iap_webhook_rejects_malformed_input_without_writes(server, monkeypatch, raw):
+    async def run():
+        await server.startup()
+        monkeypatch.setenv("REVENUECAT_WEBHOOK_TOKEN", "synthetic-input-token")
+        before = await database_snapshot(server.db)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app, raise_app_exceptions=False), base_url="http://test") as client:
+            response = await client.post("/api/iap/webhook", content=raw,
+                headers={"Authorization": "Bearer synthetic-input-token", "Content-Type": "application/json"})
+            assert response.status_code == 400
+            assert response.json() == {"detail": "Invalid webhook payload"}
+            assert await database_snapshot(server.db) == before
+            unauthorized = await client.post("/api/iap/webhook", content=raw,
+                headers={"Authorization": "Bearer wrong-token", "Content-Type": "application/json"})
+            assert unauthorized.status_code == 401
+            assert await database_snapshot(server.db) == before
+    asyncio.run(run())
+
+@pytest.mark.parametrize("event", [None, {}, {"id": "missing-user"},
+    {"id": "future-event", "app_user_id": "synthetic-unregistered", "type": "FUTURE_TYPE",
+     "product_id": "future-product", "extra": {"nested": True}}])
+def test_iap_webhook_keeps_optional_and_future_event_compatibility(server, monkeypatch, event):
+    async def run():
+        await server.startup()
+        monkeypatch.setenv("REVENUECAT_WEBHOOK_TOKEN", "synthetic-input-token")
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app), base_url="http://test") as client:
+            response = await client.post("/api/iap/webhook", json={"event": event, "future_field": True},
+                headers={"Authorization": "Bearer synthetic-input-token"})
+            assert response.status_code == 200
+            if event and event.get("app_user_id"):
+                assert response.json()["credited"] == 0
+                assert await server.db.iap_events.count_documents({"event_id": event["id"]}) == 1
+            else:
+                assert response.json()["skipped"] == "no id"
+                assert await server.db.iap_events.count_documents({}) == 0
+            assert await server.db.users.count_documents({}) == 0
+    asyncio.run(run())
+
 def asgi_battle_player(server, client):
     response = client.post("/api/auth/register", json=payload("asgi-fixture-password"))
     assert response.status_code == 200
