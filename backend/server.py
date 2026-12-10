@@ -1731,6 +1731,14 @@ async def iap_webhook(request: Request):
         },
         upsert=True,
     )
+    # The deletion sweep may finish while the event upsert is awaiting storage.
+    # Recheck after persistence; a later deletion sweep will see this event.
+    current = await db.users.find_one({"id": app_user_id}, {"account_deletion_pending": 1})
+    if not current or current.get("account_deletion_pending"):
+        await db.iap_events.update_one(
+            {"event_id": event_id, "app_user_id": app_user_id},
+            {"$set": {"app_user_id": _deleted_account_ref(app_user_id), "account_deleted": True}},
+        )
     return {"ok": True, "credited": credited}
 
 

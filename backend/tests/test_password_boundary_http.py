@@ -148,6 +148,64 @@ def test_iap_sync_preserves_deletion_boundary(server, monkeypatch, state):
     asyncio.run(run())
 
 
+
+@pytest.mark.parametrize("state", ["active", "pending", "deleted", "deleted_before"])
+def test_iap_audit_write_racing_deletion(server, monkeypatch, state):
+    async def run():
+        await server.startup()
+        monkeypatch.setenv("REVENUECAT_WEBHOOK_TOKEN", "synthetic-webhook-token")
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app), base_url="http://test") as client:
+            account = (await client.post("/api/auth/register", json=payload("iap-audit-password"))).json()
+            uid = account["user"]["id"]
+            headers = {"Authorization": "Bearer " + account["token"]}
+            original = server.db
+            unrelated = {"event_id": "unrelated", "app_user_id": "other-synthetic-account"}
+            await original.iap_events.insert_one(deepcopy(unrelated))
+            before = await original.iap_events.find_one({"event_id": "unrelated"})
+            async def delete():
+                result = await client.request("DELETE", "/api/auth/account", headers=headers,
+                    json={"password": "iap-audit-password"})
+                assert result.status_code == 200
+            if state == "deleted_before":
+                await delete()
+            intercepted = False
+            class Events:
+                def __getattr__(self, name):
+                    return getattr(original.iap_events, name)
+                async def update_one(self, query, update, *args, **kwargs):
+                    nonlocal intercepted
+                    if "$setOnInsert" in update and not intercepted:
+                        intercepted = True
+                        if state == "pending":
+                            await original.users.update_one({"id": uid}, {"$set": {"account_deletion_pending": True}})
+                        elif state == "deleted":
+                            await delete()
+                    return await original.iap_events.update_one(query, update, *args, **kwargs)
+            class Database:
+                iap_events = Events()
+                def __getattr__(self, name):
+                    return getattr(original, name)
+            monkeypatch.setattr(server, "db", Database())
+            event = {"id": "synthetic-audit-event", "app_user_id": uid,
+                "type": "NON_RENEWING_PURCHASE", "product_id": server.FREEZE_PACK_5_ID,
+                "transaction_id": "synthetic-audit-transaction"}
+            webhook_headers = {"Authorization": "Bearer synthetic-webhook-token"}
+            response = await client.post("/api/iap/webhook", headers=webhook_headers, json={"event": event})
+            assert response.status_code == 200 and intercepted
+            retained = await original.iap_events.find_one({"event_id": event["id"]})
+            assert retained["app_user_id"] == (uid if state == "active" else server._deleted_account_ref(uid))
+            assert bool(retained.get("account_deleted")) == (state != "active")
+            assert retained["product_id"] == event["product_id"] and retained["type"] == event["type"]
+            retry = await client.post("/api/iap/webhook", headers=webhook_headers, json={"event": event})
+            assert retry.status_code == 200 and retry.json()["credited"] == 0
+            assert await original.iap_events.find_one({"event_id": event["id"]}) == retained
+            assert await original.iap_events.find_one({"event_id": "unrelated"}) == before
+            if state.startswith("deleted"):
+                assert await original.users.find_one({"id": uid}) is None
+            if state == "active":
+                assert (await original.users.find_one({"id": uid}))["freezes_available"] == 5
+    asyncio.run(run())
+
 def asgi_battle_player(server, client):
     response = client.post("/api/auth/register", json=payload("asgi-fixture-password"))
     assert response.status_code == 200
