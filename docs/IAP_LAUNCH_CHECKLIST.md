@@ -89,6 +89,40 @@ Before marking this channel live, retain:
 
 Keep full receipts, transaction/customer identifiers and provider payloads private. Public PR/HAE-12 evidence should contain redacted references, environment, timestamps and pass/fail results only.
 
+## 6. Webhook failure recovery and deletion privacy — December 10, 2026
+
+### Verified application evidence
+
+Candidate `16db80fd64749fe0da6e41ed0bfd244320161592` passed [application validation](https://github.com/ldavis2700/rmc-classics/actions/runs/48592505180), [iOS readiness](https://github.com/ldavis2700/rmc-classics/actions/runs/48592505490) and [Android readiness](https://github.com/ldavis2700/rmc-classics/actions/runs/48592505297). These are CI results, not a signed-device or provider acceptance receipt.
+
+The isolated HTTP suite covers pending/deleted accounts during purchase synchronization and event persistence. Eight failure-injection cases cover a failure after the event is persisted, during the account-state read, and during the pseudonym write. The failed request returns 500. Two identical replays repair pending/deleted account references without a second credit, preserve event metadata and unrelated records, and do not recreate a deleted account. The active-account fixture retains exactly five credits. See `test_iap_webhook_replay_repairs_interrupted_audit` in `backend/tests/test_password_boundary_http.py`.
+
+Reproduce locally only with synthetic data and the existing isolated fixture:
+
+```sh
+python -m pytest -q backend/tests/test_password_boundary_http.py -k 'iap_' --disable-warnings --tb=short
+python -m pytest -q backend/tests/test_iap_idempotency_unit.py
+```
+
+The December 10 focused result was 16 HTTP cases plus 2 credit-unit cases passing. This does not prove restart recovery, real MongoDB failure behavior, provider delivery or recovery without another request.
+
+### Read-only provider verification before any replay
+
+[RevenueCat's webhook documentation](https://www.revenuecat.com/docs/integrations/webhooks), checked December 10, says non-200 responses trigger up to five retries, roughly 2.5/5/10/20/40 minutes apart with jitter, then stop. Requests time out after 60 seconds. Dashboard Retry immediately sends the event again. Sandbox status belongs to the transaction; one customer can have both sandbox and production transactions. These documented behaviors are not evidence of RMC's configured service or deliveries.
+
+1. Match the RMC project, app, bundle/product, endpoint and environment filter to the authorized candidate/backend. Confirm existing webhook access/plan eligibility read-only; do not buy or change a plan.
+2. Inspect delivery status, attempt timestamps, HTTP status and response duration privately. Verify authorization/configuration presence without exposing headers, keys, customer identifiers or payloads.
+3. Confirm the affected event is SANDBOX and its target is the verified isolated backend before considering the separately authorized sandbox replay. A test customer name alone is insufficient. Do not replay a production event or change its payload/environment.
+4. Record redacted pass/fail evidence in HAE-12: candidate/backend, environment, attempt times/statuses, balance delta, event uniqueness, pseudonymization result and unrelated-record checks. Keep identifiers and receipts in the approved private provider context.
+
+### Recovery acceptance and stop conditions
+
+In the authorized isolated test only, inject one storage failure and confirm a non-200 response is visible in provider delivery history. Remove the failure, observe an automatic retry or use the existing dashboard Retry only within approved sandbox scope, then verify exactly one credit for an active account and no new credits for pending/deleted accounts. Confirm retained audit references are pseudonymous after deletion, metadata is preserved and replay does not recreate the account. A dashboard TEST event alone does not establish consumable purchase fulfillment.
+
+Do not acknowledge 200 before durable processing unless a separately reviewed durable queue provides equivalent recovery. The current handler performs work before acknowledgment. Do not add a new queue, service or schedule merely to complete this checklist.
+
+**Open paid-activation gate:** retries may exhaust while an original identifier remains between persistence and reconciliation. No durable sweeper, bounded erasure deadline or provider failure-alert coverage has been verified. If delivery stops, retain the redacted blocker and keep paid activation gated; do not silently mark cleanup complete, manually edit balances/database records, or issue a production replay. Resolve the recovery design and prove it in isolation before any authorized rollout. This guide authorizes no production mutation.
+
 ## Launch gate
 
 The channel is ready for customers only when every item above passes. Existing purchase verification does not establish refund handling, provider event delivery, signed-device readiness or proceeds. Every missing item remains unverified; this document does not activate or submit the product.
