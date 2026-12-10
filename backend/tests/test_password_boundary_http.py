@@ -206,6 +206,90 @@ def test_iap_audit_write_racing_deletion(server, monkeypatch, state):
                 assert (await original.users.find_one({"id": uid}))["freezes_available"] == 5
     asyncio.run(run())
 
+
+@pytest.mark.parametrize("state,fault", [
+    ("active", "after_upsert"), ("active", "account_read"),
+    ("pending", "after_upsert"), ("pending", "account_read"), ("pending", "pseudonym_write"),
+    ("deleted", "after_upsert"), ("deleted", "account_read"), ("deleted", "pseudonym_write"),
+])
+def test_iap_webhook_replay_repairs_interrupted_audit(server, monkeypatch, state, fault):
+    async def run():
+        await server.startup()
+        monkeypatch.setenv("REVENUECAT_WEBHOOK_TOKEN", "synthetic-recovery-token")
+        transport = httpx.ASGITransport(app=server.app, raise_app_exceptions=False)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            registered = await client.post("/api/auth/register", json=payload("iap-recovery-password"))
+            assert registered.status_code == 200
+            account = registered.json()
+            uid = account["user"]["id"]
+            original = server.db
+            if state == "pending":
+                await original.users.update_one({"id": uid}, {"$set": {"account_deletion_pending": True}})
+            elif state == "deleted":
+                deleted = await client.request("DELETE", "/api/auth/account",
+                    headers={"Authorization": "Bearer " + account["token"]},
+                    json={"password": "iap-recovery-password"})
+                assert deleted.status_code == 200
+            await original.iap_events.insert_one({"event_id": "unrelated-recovery", "app_user_id": "other-fixture"})
+            unrelated = await original.iap_events.find_one({"event_id": "unrelated-recovery"})
+            failed = False
+            def fail_once():
+                nonlocal failed
+                if not failed:
+                    failed = True
+                    raise RuntimeError("injected storage failure")
+            class Events:
+                def __getattr__(self, name):
+                    return getattr(original.iap_events, name)
+                async def update_one(self, query, update, *args, **kwargs):
+                    if "$set" in update and fault == "pseudonym_write":
+                        fail_once()
+                    result = await original.iap_events.update_one(query, update, *args, **kwargs)
+                    if "$setOnInsert" in update and fault == "after_upsert":
+                        fail_once()
+                    return result
+            class Users:
+                def __getattr__(self, name):
+                    return getattr(original.users, name)
+                async def find_one(self, *args, **kwargs):
+                    if fault == "account_read":
+                        fail_once()
+                    return await original.users.find_one(*args, **kwargs)
+            class Database:
+                iap_events = Events()
+                users = Users()
+                def __getattr__(self, name):
+                    return getattr(original, name)
+            monkeypatch.setattr(server, "db", Database())
+            event = {"id": "recovery-event", "app_user_id": uid, "type": "NON_RENEWING_PURCHASE",
+                "product_id": server.FREEZE_PACK_5_ID, "transaction_id": "recovery-transaction"}
+            headers = {"Authorization": "Bearer synthetic-recovery-token"}
+            response = await client.post("/api/iap/webhook", headers=headers, json={"event": event})
+            assert failed and response.status_code == 500
+            interrupted = await original.iap_events.find_one({"event_id": event["id"]})
+            assert interrupted["app_user_id"] == uid
+            user_after_failure = await original.users.find_one({"id": uid})
+            if state == "active":
+                assert user_after_failure["freezes_available"] == 5
+                assert user_after_failure["processed_iap"] == [event["transaction_id"]]
+            elif state == "pending":
+                assert user_after_failure.get("freezes_available", 0) == 0
+                assert event["transaction_id"] not in user_after_failure.get("processed_iap", [])
+            else:
+                assert user_after_failure is None
+            for _ in range(2):
+                retry = await client.post("/api/iap/webhook", headers=headers, json={"event": event})
+                assert retry.status_code == 200 and retry.json()["credited"] == 0
+                retained = await original.iap_events.find_one({"event_id": event["id"]})
+                expected = deepcopy(interrupted)
+                if state != "active":
+                    expected.update(app_user_id=server._deleted_account_ref(uid), account_deleted=True)
+                assert retained == expected
+                assert await original.users.find_one({"id": uid}) == user_after_failure
+                assert await original.iap_events.count_documents({"event_id": event["id"]}) == 1
+                assert await original.iap_events.find_one({"event_id": "unrelated-recovery"}) == unrelated
+    asyncio.run(run())
+
 def asgi_battle_player(server, client):
     response = client.post("/api/auth/register", json=payload("asgi-fixture-password"))
     assert response.status_code == 200
