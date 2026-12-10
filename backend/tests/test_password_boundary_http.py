@@ -57,6 +57,7 @@ def asgi_battle_player(server, client):
     ("missing", 4401), ("malformed", 4401), ("expired", 4401),
     ("wrong_type", 4401), ("missing_sub", 4401), ("unknown_user", 4401),
     ("database_failure", 1011), ("outsider", 4403), ("missing_room", 4404),
+    ("pending_deletion", 4401),
 ])
 def test_battle_asgi_rejects_invalid_connections(server, monkeypatch, case, code):
     with TestClient(server.app) as client:
@@ -76,6 +77,10 @@ def test_battle_asgi_rejects_invalid_connections(server, monkeypatch, case, code
             else:
                 claims["sub"] = "nonexistent-fixture"
             token = server.pyjwt.encode(claims, server.get_jwt_secret(), algorithm=server.JWT_ALGORITHM)
+        elif case == "pending_deletion":
+            async def mark_pending():
+                await server.db.users.update_one({"id": user["id"]}, {"$set": {"account_deletion_pending": True}})
+            client.portal.call(mark_pending)
         elif case == "database_failure":
             failed_lookup = AsyncMock(side_effect=RuntimeError("synthetic outage"))
             monkeypatch.setattr(server, "db", SimpleNamespace(
@@ -100,7 +105,7 @@ def test_battle_asgi_rejects_invalid_connections(server, monkeypatch, case, code
 
 
 @pytest.mark.parametrize("event", ["move", "broadcast"])
-@pytest.mark.parametrize("state", ["deleted", "disabled", "terms", "rotated"])
+@pytest.mark.parametrize("state", ["deleted", "disabled", "terms", "rotated", "pending"])
 def test_battle_asgi_connected_session_revocation(server, state, event):
     with TestClient(server.app) as client:
         user, token, room = asgi_battle_player(server, client)
@@ -116,7 +121,7 @@ def test_battle_asgi_connected_session_revocation(server, state, event):
                 if state == "deleted":
                     await server.db.users.delete_one({"id": user["id"]})
                 else:
-                    field, value = {"disabled": ("disabled", True), "terms": ("terms_version", "old"),
+                    field, value = {"pending": ("account_deletion_pending", True), "disabled": ("disabled", True), "terms": ("terms_version", "old"),
                                     "rotated": ("operator_session_id", "after")}[state]
                     await set_fields({field: value})
             client.portal.call(revoke)
@@ -148,7 +153,7 @@ def test_battle_asgi_valid_player_recovers_and_moves_once(server):
     assert not server._battle_tokens
 
 
-@pytest.mark.parametrize("state", ["deleted", "disabled", "terms", "rotated"])
+@pytest.mark.parametrize("state", ["deleted", "disabled", "terms", "rotated", "pending"])
 @pytest.mark.parametrize("winning_move", [False, True])
 def test_battle_two_peers_isolate_revocation_and_apply_result_once(server, state, winning_move):
     with TestClient(server.app) as client:
@@ -177,7 +182,7 @@ def test_battle_two_peers_isolate_revocation_and_apply_result_once(server, state
                     if state == "deleted":
                         await server.db.users.delete_one({"id": guest["id"]})
                     else:
-                        field, value = {"disabled": ("disabled", True), "terms": ("terms_version", "old"),
+                        field, value = {"pending": ("account_deletion_pending", True), "disabled": ("disabled", True), "terms": ("terms_version", "old"),
                                         "rotated": ("operator_session_id", "after")}[state]
                         await guest_fields({field: value})
                 client.portal.call(revoke_guest)
@@ -215,7 +220,7 @@ def test_battle_two_peers_isolate_revocation_and_apply_result_once(server, state
     assert not server._battle_tokens
 
 
-@pytest.mark.parametrize("state", ["deleted", "disabled", "terms", "rotated"])
+@pytest.mark.parametrize("state", ["deleted", "disabled", "terms", "rotated", "pending"])
 @pytest.mark.parametrize("phase", ["connect", "message", "broadcast", "malformed"])
 def test_battle_revoked_accounts_receive_no_further_state_or_moves(server, state, phase):
     async def run():
@@ -235,7 +240,7 @@ def test_battle_revoked_accounts_receive_no_further_state_or_moves(server, state
             if state == "deleted":
                 await server.db.users.delete_one({"id": uid})
             else:
-                field, value = {"disabled": ("disabled", True), "terms": ("terms_version", "old"),
+                field, value = {"pending": ("account_deletion_pending", True), "disabled": ("disabled", True), "terms": ("terms_version", "old"),
                                 "rotated": ("operator_session_id", "replacement-session")}[state]
                 await server.db.users.update_one({"id": uid}, {"$set": {field: value}})
 

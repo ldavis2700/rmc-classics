@@ -793,9 +793,14 @@ _battle_tokens: Dict[WebSocket, str] = {}
 async def battle_socket_user(websocket: WebSocket, token: str):
     """Use the HTTP account/session policy before any battle data or action."""
     try:
-        return await get_current_user(
+        user = await get_current_user(
             websocket, HTTPAuthorizationCredentials(scheme="Bearer", credentials=token)
         )
+        # Recovery login remains available for password-confirmed deletion retry,
+        # but must not authorize new sockets, moves or further room broadcasts.
+        if user.get("account_deletion_pending"):
+            raise HTTPException(status_code=401, detail="Account is being deleted")
+        return user
     except HTTPException as exc:
         await websocket.close(code=4403 if exc.status_code == 403 else 4401)
     except KeyError:
