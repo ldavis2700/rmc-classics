@@ -123,6 +123,35 @@ Do not acknowledge 200 before durable processing unless a separately reviewed du
 
 **Open paid-activation gate:** retries may exhaust while an original identifier remains between persistence and reconciliation. No durable sweeper, bounded erasure deadline or provider failure-alert coverage has been verified. If delivery stops, retain the redacted blocker and keep paid activation gated; do not silently mark cleanup complete, manually edit balances/database records, or issue a production replay. Resolve the recovery design and prove it in isolation before any authorized rollout. This guide authorizes no production mutation.
 
+## 7. Environment isolation — observed December 10, 2026
+
+**Paid activation remains gated.** Six isolated probes of candidate `3e83a464542ab31932e550a8aab7afa7fea5118f` produced the following results. Each used a fresh synthetic account and transaction; no provider network calls, real purchases or production databases were used.
+
+| Route | Supplied marker | First status / balance | Replay status / balance |
+| --- | --- | --- | --- |
+| webhook | `environment: SANDBOX` | 200 / 5 | 200 / 5 |
+| webhook | `environment: PRODUCTION` | 200 / 5 | 200 / 5 |
+| webhook | absent | 200 / 5 | 200 / 5 |
+| sync | `is_sandbox: true` | 200 / 5 | 200 / 5 |
+| sync | `is_sandbox: false` | 200 / 5 | 200 / 5 |
+| sync | absent | 200 / 5 | 200 / 5 |
+
+These results demonstrate lack of application-level filtering, not a live cross-environment incident. The source does not inspect these markers. Duplicate transaction protection works for the tested requests; it does not establish environment isolation. No deployment environment was inferred from a domain, account name or test customer.
+
+The reusable manual diagnostic is `scripts/probe_iap_environment.py`. From the repository root, using the installed backend test dependencies, run:
+
+```sh
+python -m pytest -q -s scripts/probe_iap_environment.py
+```
+
+It imports the existing isolated fixture, disables local dotenv loading through that fixture, replaces the MongoDB client with synthetic in-memory storage and mocks the subscriber response. Output includes only route, supplied marker, HTTP status and balance. A pytest pass means the probe completed, not that a release gate passed. It is not added to default CI collection; do not convert observed unsafe behavior into an acceptance invariant.
+
+RevenueCat documents transaction-level environments and mixed sandbox/production history for a customer in [webhooks](https://www.revenuecat.com/docs/integrations/webhooks); the [REST v1 customer model](https://www.revenuecat.com/docs/api-v1/customer-info-model) includes `is_sandbox` on non-subscription entries. Documentation is not authenticated evidence of RMC's configuration.
+
+Before implementing or deploying environment enforcement, resolve the exact mapping of approved backend, database, webhook filter, app/bundle and signed candidate. Stage one policy across webhook AND subscriber sync; filtering just webhook leaves sync able to grant the other environment. Missing/invalid markers and missing runtime configuration must not silently select production. Test mixed histories, disallowed transactions not being claimed, correct matching grants, cross-route replay, pending/deleted accounts and rollback compatibility in isolation. Any runtime/provider configuration or migration remains separately gated. Do not switch a database from sandbox to production or relabel existing balances to complete this check.
+
+Next code work may prepare a pure, tested marker-normalization/selection component without enabling it; integration must include both routes and the release checklist. Existing refund, recovery, signing and data-preservation gates remain in force.
+
 ## Launch gate
 
 The channel is ready for customers only when every item above passes. Existing purchase verification does not establish refund handling, provider event delivery, signed-device readiness or proceeds. Every missing item remains unverified; this document does not activate or submit the product.
