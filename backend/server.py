@@ -1636,7 +1636,8 @@ async def _credit_freeze_pack(user_id: str, transaction_ids: List[str]) -> int:
         # The transaction claim and balance increment happen in one document update.
         # Concurrent sync/webhook requests therefore cannot credit the same purchase twice.
         result = await db.users.update_one(
-            {"id": user_id, "processed_iap": {"$ne": transaction_id}},
+            {"id": user_id, "processed_iap": {"$ne": transaction_id},
+             "account_deletion_pending": {"$ne": True}},
             {
                 "$inc": {"freezes_available": FREEZE_PACK_5_QTY},
                 "$addToSet": {"processed_iap": transaction_id},
@@ -1658,7 +1659,7 @@ class IAPSyncIn(BaseModel):
 
 
 @api.post("/iap/sync")
-async def iap_sync(body: IAPSyncIn, user: dict = Depends(get_current_user)):
+async def iap_sync(body: IAPSyncIn, user: dict = Depends(get_active_user)):
     """Client calls this after a successful RevenueCat purchase.
     We fetch authoritative subscriber state from RevenueCat with our secret key
     and idempotently credit any un-processed freeze packs.
@@ -1679,6 +1680,8 @@ async def iap_sync(body: IAPSyncIn, user: dict = Depends(get_current_user)):
     credited = await _credit_freeze_pack(user["id"], transaction_ids)
 
     updated = await db.users.find_one({"id": user["id"]}, {"_id": 0})
+    if not updated or updated.get("account_deletion_pending"):
+        raise HTTPException(status_code=401, detail="Account is being deleted")
     return {
         "credited_packs": credited,
         "freezes_available": int((updated or {}).get("freezes_available", 0)),

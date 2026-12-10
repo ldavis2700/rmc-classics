@@ -94,6 +94,60 @@ def test_battle_join_rechecks_deletion_after_host_lookup(server, monkeypatch, de
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("state", ["active", "pending_before", "pending_during", "deleted_during"])
+def test_iap_sync_preserves_deletion_boundary(server, monkeypatch, state):
+    async def run():
+        await server.startup()
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app), base_url="http://test") as client:
+            registered = await client.post("/api/auth/register", json=payload("iap-boundary-password"))
+            assert registered.status_code == 200
+            account = registered.json()
+            uid = account["user"]["id"]
+            headers = {"Authorization": "Bearer " + account["token"]}
+            await server.db.users.update_one({"id": uid}, {"$set": {"freezes_available": 2}})
+            initial = await server.db.users.find_one({"id": uid})
+            if state == "pending_before":
+                await server.db.users.update_one({"id": uid}, {"$set": {"account_deletion_pending": True}})
+            async def subscriber(user_id):
+                assert user_id == uid
+                if state == "pending_during":
+                    await server.db.users.update_one({"id": uid}, {"$set": {"account_deletion_pending": True}})
+                elif state == "deleted_during":
+                    response = await client.request("DELETE", "/api/auth/account", headers=headers,
+                        json={"password": "iap-boundary-password"})
+                    assert response.status_code == 200
+                return {"non_subscriptions": {server.FREEZE_PACK_5_ID: [{"id": "synthetic-transaction"}]}}
+            provider = AsyncMock(side_effect=subscriber)
+            monkeypatch.setattr(server, "_rc_get_subscriber", provider)
+            body = {"product_id": server.FREEZE_PACK_5_ID}
+            synced = await client.post("/api/iap/sync", headers=headers, json=body)
+            current = await server.db.users.find_one({"id": uid})
+            if state == "active":
+                assert synced.status_code == 200 and synced.json()["credited"] == 5
+                assert current["freezes_available"] == initial["freezes_available"] + 5
+                retry = await client.post("/api/iap/sync", headers=headers, json=body)
+                assert retry.status_code == 200 and retry.json()["credited"] == 0
+                assert (await server.db.users.find_one({"id": uid}))["freezes_available"] == current["freezes_available"]
+            else:
+                assert synced.status_code == 401
+                if state == "pending_before":
+                    provider.assert_not_awaited()
+                else:
+                    provider.assert_awaited_once_with(uid)
+                if state == "deleted_during":
+                    assert current is None
+                else:
+                    assert current["freezes_available"] == initial["freezes_available"]
+                    assert "synthetic-transaction" not in current.get("processed_iap", [])
+                    assert await server._credit_freeze_pack(uid, ["synthetic-direct-retry"]) == 0
+                    after = await server.db.users.find_one({"id": uid})
+                    assert after == current
+                    deleted = await client.request("DELETE", "/api/auth/account", headers=headers,
+                        json={"password": "iap-boundary-password"})
+                    assert deleted.status_code == 200
+    asyncio.run(run())
+
+
 def asgi_battle_player(server, client):
     response = client.post("/api/auth/register", json=payload("asgi-fixture-password"))
     assert response.status_code == 200
