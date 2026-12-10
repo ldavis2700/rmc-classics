@@ -150,7 +150,13 @@ RevenueCat documents transaction-level environments and mixed sandbox/production
 
 Before implementing or deploying environment enforcement, resolve the exact mapping of approved backend, database, webhook filter, app/bundle and signed candidate. Stage one policy across webhook AND subscriber sync; filtering just webhook leaves sync able to grant the other environment. Missing/invalid markers and missing runtime configuration must not silently select production. Test mixed histories, disallowed transactions not being claimed, correct matching grants, cross-route replay, pending/deleted accounts and rollback compatibility in isolation. Any runtime/provider configuration or migration remains separately gated. Do not switch a database from sandbox to production or relabel existing balances to complete this check.
 
-Next code work may prepare a pure, tested marker-normalization/selection component without enabling it; integration must include both routes and the release checklist. Existing refund, recovery, signing and data-preservation gates remain in force.
+### Prepared component; not active in routes
+
+`backend/iap_environment.py` now provides strict webhook/runtime enum normalization, boolean-only subscriber normalization, a fail-closed environment comparison and an ordered, deduplicated transaction selector for mixed subscriber histories. It reads no configuration, makes no provider calls and claims no transactions. Missing/invalid runtime or markers cannot authorize a transaction. This component is **not imported by the API routes**; the observed route gap above remains open.
+
+Run `python -m pytest -q backend/tests/test_iap_environment_unit.py backend/tests/test_iap_idempotency_unit.py`. The component's 36 cases cover both environments, cross-environment rejection, invalid/missing inputs, boolean lookalikes, malformed/mixed histories, nonmutation, repeat selection and rejected entries not reserving IDs. The existing two credit tests cover atomic duplicate/concurrent fulfillment. The focused suite passed 38 cases locally on December 10; provider and signed-device acceptance remain unverified. New component tests are included in the existing PR-validation workflow.
+
+Next integration requires the verified runtime mapping described above and both routes in one reviewed change, including grant/no-claim behavior, mixed histories, cross-route replay, pending/deleted accounts and rollback tests. No runtime/provider configuration is enabled by adding this module. Existing refund, recovery, signing and data-preservation gates remain in force.
 
 ## Launch gate
 
