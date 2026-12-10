@@ -1783,3 +1783,57 @@ def test_revenuecat_lookup_logs_exclude_private_url_and_payload(server, monkeypa
                 'transport': 'RevenueCat subscriber lookup transport failed'}
     if result in expected:
         assert expected[result] in caplog.text
+
+@pytest.mark.parametrize('refill_date', [None, '2020-01-01', 'invalid-date', 'recent'])
+@pytest.mark.parametrize('balance', [0, 5])
+def test_game_refill_preserves_unused_freeze_credits(server, monkeypatch, refill_date, balance):
+    async def run():
+        await server.startup()
+        today = server.today_str()
+        stored_date = today if refill_date == 'recent' else refill_date
+        monkeypatch.setattr(server, 'get_todays_challenge', lambda: {'type': 'plays', 'goal': 999})
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app), base_url='http://test') as client:
+            account = (await client.post('/api/auth/register', json=payload('freeze-retention-password'))).json()
+            uid = account['user']['id']
+            await server.db.users.update_one({'id': uid}, {'$set': {
+                'freezes_available': balance, 'freezes_last_refill': stored_date,
+                'processed_iap': ['synthetic-already-credited-purchase']}})
+            args = {'headers': {'Authorization': 'Bearer ' + account['token']},
+                    'json': {'game_id': sorted(server.GAME_IDS)[0], 'won': False, 'score': 1}}
+            expected = balance if refill_date == 'recent' else max(balance, 1)
+            for _ in range(2):
+                response = await client.post('/api/games/submit', **args)
+                assert response.status_code == 200
+                assert response.json()['user']['freezes_available'] == expected
+                assert response.json()['freeze_used'] is False
+                current = await server.db.users.find_one({'id': uid})
+                assert current['freezes_available'] == expected
+                assert current['freezes_last_refill'] == today
+                assert current['processed_iap'] == ['synthetic-already-credited-purchase']
+    asyncio.run(run())
+
+@pytest.mark.parametrize('refill_date', [None, '2020-01-01', 'invalid-date', 'recent'])
+def test_game_refill_consumes_only_one_credit_for_streak_protection(server, monkeypatch, refill_date):
+    async def run():
+        await server.startup()
+        today = server.today_str()
+        day_before = (server.datetime.now(server.timezone.utc).date() - server.timedelta(days=2)).isoformat()
+        monkeypatch.setattr(server, 'get_todays_challenge', lambda: {'type': 'plays', 'goal': 1})
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app), base_url='http://test') as client:
+            account = (await client.post('/api/auth/register', json=payload('freeze-consumption-password'))).json()
+            uid = account['user']['id']
+            await server.db.users.update_one({'id': uid}, {'$set': {
+                'freezes_available': 5, 'freezes_last_refill': today if refill_date == 'recent' else refill_date,
+                'streak': 3, 'streak_last_date': day_before}})
+            args = {'headers': {'Authorization': 'Bearer ' + account['token']},
+                    'json': {'game_id': sorted(server.GAME_IDS)[0], 'won': False, 'score': 1}}
+            response = await client.post('/api/games/submit', **args)
+            assert response.status_code == 200
+            assert response.json()['freeze_used'] is True
+            assert response.json()['user']['streak'] == 4
+            assert response.json()['user']['freezes_available'] == 4
+            repeat = await client.post('/api/games/submit', **args)
+            assert repeat.status_code == 200
+            assert repeat.json()['freeze_used'] is False
+            assert repeat.json()['user']['freezes_available'] == 4
+    asyncio.run(run())

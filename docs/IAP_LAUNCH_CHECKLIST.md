@@ -183,6 +183,14 @@ Run `python -m pytest -q backend/tests/test_password_boundary_http.py -k 'iap_ o
 
 This minimizes future logs from the tested application paths only. It does not establish historical log erasure, proxy/provider logging policy, deployed configuration, retention deadlines or closure of issue #60. Verify those through the existing authorized provider pass; do not delete operational records or change provider retention without applicable authorization.
 
+## 10. Weekly freeze refill retention — December 10, 2026
+
+Game submission previously assigned a balance of one when the refill timestamp was missing, invalid or at least seven days old. Three isolated regressions demonstrated an existing five-credit balance dropping to one. The refill now uses a minimum of one while preserving larger unused balances; it does not stack an extra free credit onto an existing balance.
+
+Twelve route tests cover zero/five balances with missing, expired, invalid and recent refill dates, repeat submissions, preserved purchase-deduplication IDs, and consuming exactly one credit when protecting a missed-day streak. The focused purchase/score suite passes 74 cases locally. No purchase or production account was used. These checks establish sequential refill retention, not concurrent purchase/score safety or provider settlement.
+
+**Next credit-integrity check:** score submission still computes and writes a balance from an earlier account snapshot. Test interleaving an IAP credit with the score write before paid activation; any correction must preserve credits, daily-claim/consumption semantics, deletion guards and retry behavior. Do not treat the refill fix as closing concurrency, refund, provider or signed-device gates.
+
 ## Launch gate
 
 The channel is ready for customers only when every item above passes. Existing purchase verification does not establish refund handling, provider event delivery, signed-device readiness or proceeds. Every missing item remains unverified; this document does not activate or submit the product.

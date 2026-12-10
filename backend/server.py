@@ -606,18 +606,18 @@ async def submit_score(body: SubmitScoreIn, user: dict = Depends(get_current_use
     freezes_last_refill = user.get("freezes_last_refill")
     today_date = datetime.now(timezone.utc).date()
 
-    # Refill: 1 freeze available every 7 days
+    # Refill to a minimum of one every 7 days; never discard unused credits.
     if not freezes_last_refill:
-        freezes_available = 1
+        freezes_available = max(freezes_available, 1)
         freezes_last_refill = today
     else:
         try:
             last_refill_date = datetime.strptime(freezes_last_refill, "%Y-%m-%d").date()
             if (today_date - last_refill_date).days >= 7:
-                freezes_available = 1
+                freezes_available = max(freezes_available, 1)
                 freezes_last_refill = today
         except Exception:
-            freezes_available = 1
+            freezes_available = max(freezes_available, 1)
             freezes_last_refill = today
 
     if matches and not daily.get("claimed") and int(daily.get("progress", 0)) >= int(challenge["goal"]):
