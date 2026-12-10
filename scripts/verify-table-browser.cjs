@@ -338,6 +338,9 @@ async function signIn(page, email) {
   await page.getByTestId("login-password").fill(password);
   await page.getByTestId("login-terms-checkbox").check();
   await page.getByTestId("login-submit").click();
+  // A click does not await async authentication; navigation could abort login.
+  await page.waitForURL(`${base}/profile`);
+  await page.getByTestId("profile-email").filter({ hasText: email }).waitFor();
 }
 async function captureActualApp(browser, user) {
   const output = process.env.RMC_APP_CAPTURE_DIR;
