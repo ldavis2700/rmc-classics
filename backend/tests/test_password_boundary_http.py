@@ -1718,3 +1718,68 @@ def test_iap_sync_accepts_empty_purchase_history(server, monkeypatch, subscriber
             assert response.status_code == 200 and response.json()['credited'] == 0
             assert await database_snapshot(server.db) == before
     asyncio.run(run())
+
+@pytest.mark.parametrize('route', ['sync', 'webhook'])
+def test_iap_credit_logs_exclude_account_and_transaction_identifiers(server, monkeypatch, caplog, route):
+    import logging
+    async def run():
+        await server.startup()
+        caplog.set_level(logging.INFO)
+        monkeypatch.setenv('REVENUECAT_WEBHOOK_TOKEN', 'synthetic-private-webhook-token')
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app), base_url='http://test') as client:
+            account = (await client.post('/api/auth/register', json=payload('private-log-password'))).json()
+            uid = account['user']['id']
+            transaction_id = 'synthetic-private-transaction'
+            if route == 'sync':
+                monkeypatch.setattr(server, '_rc_get_subscriber', AsyncMock(return_value={
+                    'non_subscriptions': {server.FREEZE_PACK_5_ID: [{'id': transaction_id}]}}))
+                args = {'headers': {'Authorization': 'Bearer ' + account['token']},
+                        'json': {'product_id': server.FREEZE_PACK_5_ID}}
+            else:
+                args = {'headers': {'Authorization': 'Bearer synthetic-private-webhook-token'},
+                        'json': {'event': {'id': 'synthetic-private-event', 'app_user_id': uid,
+                            'product_id': server.FREEZE_PACK_5_ID, 'transaction_id': transaction_id,
+                            'type': 'NON_RENEWING_PURCHASE'}}}
+            caplog.clear()
+            response = await client.post('/api/iap/' + route, **args)
+            assert response.status_code == 200
+            assert (await server.db.users.find_one({'id': uid}))['freezes_available'] == 5
+            assert 'IAP: credited 5 freezes across 1 transaction(s)' in caplog.text
+            for sensitive in (uid, transaction_id, account['token'], 'synthetic-private-webhook-token', 'synthetic-private-event'):
+                assert sensitive not in caplog.text
+            caplog.clear()
+            replay = await client.post('/api/iap/' + route, **args)
+            assert replay.status_code == 200
+            assert 'IAP: credited' not in caplog.text
+    asyncio.run(run())
+
+@pytest.mark.parametrize('result', ['success', 'status', 'json', 'transport'])
+def test_revenuecat_lookup_logs_exclude_private_url_and_payload(server, monkeypatch, caplog, result):
+    import logging
+    from urllib.parse import quote
+    private_id = 'synthetic-private-user+email@example.test'
+    private_secret = 'synthetic-private-provider-key'
+    private_payload = 'synthetic-private-provider-payload'
+    monkeypatch.setenv('REVENUECAT_SECRET_KEY', private_secret)
+    caplog.set_level(logging.INFO)
+    real_client = httpx.AsyncClient
+    def handler(request):
+        assert request.headers['Authorization'] == 'Bearer ' + private_secret
+        if result == 'transport':
+            raise httpx.ConnectError(private_payload + str(request.url), request=request)
+        if result == 'status':
+            return httpx.Response(503, text=private_payload)
+        if result == 'json':
+            return httpx.Response(200, text=private_payload)
+        return httpx.Response(200, json={'subscriber': {'non_subscriptions': {}}})
+    monkeypatch.setattr(httpx, 'AsyncClient', lambda **kwargs: real_client(transport=httpx.MockTransport(handler), **kwargs))
+    caplog.clear()
+    response = asyncio.run(server._rc_get_subscriber(private_id))
+    assert response == ({'non_subscriptions': {}} if result == 'success' else None)
+    for sensitive in (private_id, quote(private_id, safe=''), private_secret, private_payload, '/subscribers/'):
+        assert sensitive not in caplog.text
+    expected = {'status': 'RevenueCat subscriber lookup returned status 503',
+                'json': 'RevenueCat subscriber response was not valid JSON',
+                'transport': 'RevenueCat subscriber lookup transport failed'}
+    if result in expected:
+        assert expected[result] in caplog.text

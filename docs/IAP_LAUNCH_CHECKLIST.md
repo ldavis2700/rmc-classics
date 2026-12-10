@@ -173,6 +173,16 @@ python -m pytest -q backend/tests/test_password_boundary_http.py -k iap_ --disab
 python -m pytest -q backend/tests/test_iap_environment_unit.py backend/tests/test_iap_idempotency_unit.py
 ```
 
+## 9. Purchase log minimization — December 10, 2026
+
+Successful grants log only credited quantities and transaction counts, without the account ID. HTTPX logging is set to WARNING at application initialization because its INFO request lines contain the subscriber ID in the provider URL. Application warnings retain sanitized lookup failure categories and HTTP status without request URLs, response bodies, credentials or exception text. This changes process-wide HTTPX verbosity; operators must not re-enable request/debug logging with real subscriber data without reviewing redaction.
+
+Six isolated runtime checks exercise sync/webhook grants and replay, plus real HTTPX request construction through MockTransport for provider success, non-200 status, invalid JSON and transport failure. Five failed before the fix; all six pass afterward. The full focused HTTP set passes 62 cases, with another 38 policy/credit unit cases passing. No network calls or real records were used.
+
+Run `python -m pytest -q backend/tests/test_password_boundary_http.py -k 'iap_ or revenuecat_lookup_logs' --disable-warnings --tb=short`.
+
+This minimizes future logs from the tested application paths only. It does not establish historical log erasure, proxy/provider logging policy, deployed configuration, retention deadlines or closure of issue #60. Verify those through the existing authorized provider pass; do not delete operational records or change provider retention without applicable authorization.
+
 ## Launch gate
 
 The channel is ready for customers only when every item above passes. Existing purchase verification does not establish refund handling, provider event delivery, signed-device readiness or proceeds. Every missing item remains unverified; this document does not activate or submit the product.

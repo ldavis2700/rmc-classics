@@ -196,6 +196,9 @@ app.add_middleware(
 )
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
+# HTTPX INFO request lines include subscriber IDs in RevenueCat URLs. Keep
+# library diagnostics at WARNING; application lookup failures log only status.
+logging.getLogger("httpx").setLevel(logging.WARNING)
 logger = logging.getLogger("rmc")
 
 security = HTTPBearer(auto_error=False)
@@ -1646,9 +1649,8 @@ async def _credit_freeze_pack(user_id: str, transaction_ids: List[str]) -> int:
         credited += int(result.modified_count)
     if credited:
         logger.info(
-            "IAP: credited %d freezes to %s across %d transaction(s)",
+            "IAP: credited %d freezes across %d transaction(s)",
             credited * FREEZE_PACK_5_QTY,
-            user_id,
             credited,
         )
     return credited
