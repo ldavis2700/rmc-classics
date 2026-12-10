@@ -302,6 +302,13 @@ async def get_current_user(
         raise HTTPException(status_code=401, detail="Invalid token")
 
 
+async def get_active_user(user: dict = Depends(get_current_user)) -> dict:
+    """Require gameplay access while leaving authenticated deletion recovery available."""
+    if user.get("account_deletion_pending"):
+        raise HTTPException(status_code=401, detail="Account is being deleted")
+    return user
+
+
 async def get_moderation_operator(user: dict = Depends(get_current_user)) -> dict:
     """Require an explicitly provisioned moderation operator account."""
     if user.get("account_deletion_pending"):
@@ -899,7 +906,7 @@ class MoveIn(BaseModel):
 
 
 @api.post("/battle/create")
-async def create_battle(user: dict = Depends(get_current_user)):
+async def create_battle(user: dict = Depends(get_active_user)):
     rid = uuid.uuid4().hex[:6].upper()
     room = {
         "id": rid,
@@ -920,7 +927,7 @@ async def create_battle(user: dict = Depends(get_current_user)):
 
 
 @api.post("/battle/{room_id}/join")
-async def join_battle(room_id: str, user: dict = Depends(get_current_user)):
+async def join_battle(room_id: str, user: dict = Depends(get_active_user)):
     room = _battle_rooms.get(room_id.upper())
     if not room:
         raise HTTPException(status_code=404, detail="Battle not found")
@@ -956,7 +963,7 @@ async def join_battle(room_id: str, user: dict = Depends(get_current_user)):
 
 
 @api.get("/battle/{room_id}")
-async def get_battle(room_id: str, user: dict = Depends(get_current_user)):
+async def get_battle(room_id: str, user: dict = Depends(get_active_user)):
     room = _battle_rooms.get(room_id.upper())
     if not room:
         raise HTTPException(status_code=404, detail="Battle not found")
@@ -964,7 +971,7 @@ async def get_battle(room_id: str, user: dict = Depends(get_current_user)):
 
 
 @api.post("/battle/{room_id}/move")
-async def battle_move(room_id: str, body: MoveIn, user: dict = Depends(get_current_user)):
+async def battle_move(room_id: str, body: MoveIn, user: dict = Depends(get_active_user)):
     room = _battle_rooms.get(room_id.upper())
     if not room:
         raise HTTPException(status_code=404, detail="Battle not found")
@@ -1133,7 +1140,7 @@ async def ws_battle(websocket: WebSocket, room_id: str, token: str = Query(None)
 
 
 @api.post("/battle/{room_id}/rematch")
-async def rematch_battle(room_id: str, user: dict = Depends(get_current_user)):
+async def rematch_battle(room_id: str, user: dict = Depends(get_active_user)):
     old = _battle_rooms.get(room_id.upper())
     if not old:
         raise HTTPException(status_code=404, detail="Battle not found")

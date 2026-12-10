@@ -53,6 +53,36 @@ def asgi_battle_player(server, client):
     return user, response.json()["token"], room
 
 
+@pytest.mark.parametrize("operation", ["create", "join", "read", "move", "rematch"])
+@pytest.mark.parametrize("pending", [False, True])
+def test_battle_http_pending_account_cannot_resume_play(server, operation, pending):
+    with TestClient(server.app) as client:
+        user, token, room = asgi_battle_player(server, client)
+        if operation == "rematch":
+            room.update(status="ended", winner="host")
+        if pending:
+            async def mark_pending():
+                await server.db.users.update_one({"id": user["id"]}, {"$set": {"account_deletion_pending": True}})
+            client.portal.call(mark_pending)
+        before = deepcopy(server._battle_rooms)
+        headers = {"Authorization": "Bearer " + token}
+        if operation == "read":
+            response = client.get("/api/battle/ABC123", headers=headers)
+        else:
+            path = "/api/battle/create" if operation == "create" else "/api/battle/ABC123/" + operation
+            response = client.post(path, headers=headers, json={"col": 2} if operation == "move" else {})
+        assert response.status_code == (401 if pending else 200)
+        if pending:
+            assert response.json() == {"detail": "Account is being deleted"}
+            assert server._battle_rooms == before
+            # A rejected gameplay request must not prevent explicit deletion recovery.
+            assert client.get("/api/auth/me", headers=headers).json()["user"]["account_deletion_pending"] is True
+            deleted = client.request("DELETE", "/api/auth/account", headers=headers,
+                json={"password": "asgi-fixture-password"})
+            assert deleted.status_code == 200
+            assert client.get("/api/auth/me", headers=headers).status_code == 401
+
+
 @pytest.mark.parametrize("case,code", [
     ("missing", 4401), ("malformed", 4401), ("expired", 4401),
     ("wrong_type", 4401), ("missing_sub", 4401), ("unknown_user", 4401),
