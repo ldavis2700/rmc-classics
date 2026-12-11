@@ -1,5 +1,6 @@
 from dotenv import load_dotenv
 from pathlib import Path
+from copy import deepcopy
 
 ROOT_DIR = Path(__file__).parent
 load_dotenv(ROOT_DIR / '.env')
@@ -555,113 +556,127 @@ async def delete_account(body: AccountDeletionIn, user: dict = Depends(get_curre
 async def submit_score(body: SubmitScoreIn, user: dict = Depends(get_current_user)):
     if user.get("account_deletion_pending"):
         raise HTTPException(status_code=401, detail="Account is being deleted")
-    gid = body.game_id
-    if gid not in GAME_IDS:
-        raise HTTPException(status_code=400, detail="Unknown game_id")
-    stats = user.get("stats") or empty_stats()
-    gstat = stats.get(gid) or {"plays": 0, "wins": 0, "best_score": None}
-    gstat["plays"] = int(gstat.get("plays", 0)) + 1
-    if body.won:
-        gstat["wins"] = int(gstat.get("wins", 0)) + 1
-    if body.score is not None:
-        direction = GAME_META[gid]["score_dir"]
-        current = gstat.get("best_score")
-        if current is None:
-            gstat["best_score"] = body.score
-        elif direction == "asc" and body.score < current:
-            gstat["best_score"] = body.score
-        elif direction == "desc" and body.score > current:
-            gstat["best_score"] = body.score
-    stats[gid] = gstat
-    total_plays = sum(int(s.get("plays", 0)) for s in stats.values())
-    total_wins = sum(int(s.get("wins", 0)) for s in stats.values())
+    # Compare the scoring inputs in the same atomic write as the new progress.
+    # A purchase or another score cannot be overwritten by a stale snapshot.
+    # Recompute at most twice; no event is inserted for a rejected attempt.
+    for attempt in range(3):
+        score_guard = {"id": user["id"], "account_deletion_pending": {"$ne": True}}
+        for field in ("stats", "total_wins", "total_plays", "xp", "daily", "streak",
+                      "streak_last_date", "freezes_available", "freezes_last_refill"):
+            score_guard[field] = {"$eq": deepcopy(user[field])} if field in user else {"$exists": False}
+        gid = body.game_id
+        if gid not in GAME_IDS:
+            raise HTTPException(status_code=400, detail="Unknown game_id")
+        stats = user.get("stats") or empty_stats()
+        gstat = stats.get(gid) or {"plays": 0, "wins": 0, "best_score": None}
+        gstat["plays"] = int(gstat.get("plays", 0)) + 1
+        if body.won:
+            gstat["wins"] = int(gstat.get("wins", 0)) + 1
+        if body.score is not None:
+            direction = GAME_META[gid]["score_dir"]
+            current = gstat.get("best_score")
+            if current is None:
+                gstat["best_score"] = body.score
+            elif direction == "asc" and body.score < current:
+                gstat["best_score"] = body.score
+            elif direction == "desc" and body.score > current:
+                gstat["best_score"] = body.score
+        stats[gid] = gstat
+        total_plays = sum(int(s.get("plays", 0)) for s in stats.values())
+        total_wins = sum(int(s.get("wins", 0)) for s in stats.values())
 
-    # XP with streak multiplier
-    streak = int(user.get("streak", 0))
-    mult = streak_multiplier(streak)
-    base_xp = XP_PLAY + (XP_WIN if body.won else 0)
-    xp_gain = int(base_xp * mult)
+        # XP with streak multiplier
+        streak = int(user.get("streak", 0))
+        mult = streak_multiplier(streak)
+        base_xp = XP_PLAY + (XP_WIN if body.won else 0)
+        xp_gain = int(base_xp * mult)
 
-    # Daily challenge progress
-    today = today_str()
-    daily = user.get("daily") or {}
-    if daily.get("date") != today:
-        daily = {"date": today, "progress": 0, "claimed": False}
-    challenge = get_todays_challenge()
-    matches = False
-    if not daily.get("claimed"):
-        if challenge["type"] == "win" and body.won and challenge.get("game_id") == gid:
-            daily["progress"] = int(daily.get("progress", 0)) + 1
-            matches = True
-        elif challenge["type"] == "wins" and body.won:
-            daily["progress"] = int(daily.get("progress", 0)) + 1
-            matches = True
-        elif challenge["type"] == "plays":
-            daily["progress"] = int(daily.get("progress", 0)) + 1
-            matches = True
-    challenge_completed = False
-    new_streak = streak
-    freeze_used = False
-    freezes_available = int(user.get("freezes_available", 1))
-    freezes_last_refill = user.get("freezes_last_refill")
-    today_date = datetime.now(timezone.utc).date()
+        # Daily challenge progress
+        today = today_str()
+        daily = user.get("daily") or {}
+        if daily.get("date") != today:
+            daily = {"date": today, "progress": 0, "claimed": False}
+        challenge = get_todays_challenge()
+        matches = False
+        if not daily.get("claimed"):
+            if challenge["type"] == "win" and body.won and challenge.get("game_id") == gid:
+                daily["progress"] = int(daily.get("progress", 0)) + 1
+                matches = True
+            elif challenge["type"] == "wins" and body.won:
+                daily["progress"] = int(daily.get("progress", 0)) + 1
+                matches = True
+            elif challenge["type"] == "plays":
+                daily["progress"] = int(daily.get("progress", 0)) + 1
+                matches = True
+        challenge_completed = False
+        new_streak = streak
+        freeze_used = False
+        freezes_available = int(user.get("freezes_available", 1))
+        freezes_last_refill = user.get("freezes_last_refill")
+        today_date = datetime.now(timezone.utc).date()
 
-    # Refill to a minimum of one every 7 days; never discard unused credits.
-    if not freezes_last_refill:
-        freezes_available = max(freezes_available, 1)
-        freezes_last_refill = today
-    else:
-        try:
-            last_refill_date = datetime.strptime(freezes_last_refill, "%Y-%m-%d").date()
-            if (today_date - last_refill_date).days >= 7:
-                freezes_available = max(freezes_available, 1)
-                freezes_last_refill = today
-        except Exception:
+        # Refill to a minimum of one every 7 days; never discard unused credits.
+        if not freezes_last_refill:
             freezes_available = max(freezes_available, 1)
             freezes_last_refill = today
-
-    if matches and not daily.get("claimed") and int(daily.get("progress", 0)) >= int(challenge["goal"]):
-        daily["claimed"] = True
-        last_claim = user.get("streak_last_date")
-        yesterday = (today_date - timedelta(days=1)).strftime("%Y-%m-%d")
-        day_before = (today_date - timedelta(days=2)).strftime("%Y-%m-%d")
-        if last_claim == yesterday:
-            new_streak = streak + 1
-        elif last_claim == today:
-            new_streak = streak
-        elif last_claim == day_before and freezes_available > 0:
-            # Use a streak freeze to preserve
-            new_streak = streak + 1
-            freezes_available -= 1
-            freeze_used = True
         else:
-            new_streak = 1
-        mult_after = streak_multiplier(new_streak)
-        bonus = int(XP_DAILY_BONUS * mult_after)
-        xp_gain += bonus
-        challenge_completed = True
+            try:
+                last_refill_date = datetime.strptime(freezes_last_refill, "%Y-%m-%d").date()
+                if (today_date - last_refill_date).days >= 7:
+                    freezes_available = max(freezes_available, 1)
+                    freezes_last_refill = today
+            except Exception:
+                freezes_available = max(freezes_available, 1)
+                freezes_last_refill = today
 
-    new_xp = int(user.get("xp", 0)) + xp_gain
+        if matches and not daily.get("claimed") and int(daily.get("progress", 0)) >= int(challenge["goal"]):
+            daily["claimed"] = True
+            last_claim = user.get("streak_last_date")
+            yesterday = (today_date - timedelta(days=1)).strftime("%Y-%m-%d")
+            day_before = (today_date - timedelta(days=2)).strftime("%Y-%m-%d")
+            if last_claim == yesterday:
+                new_streak = streak + 1
+            elif last_claim == today:
+                new_streak = streak
+            elif last_claim == day_before and freezes_available > 0:
+                # Use a streak freeze to preserve
+                new_streak = streak + 1
+                freezes_available -= 1
+                freeze_used = True
+            else:
+                new_streak = 1
+            mult_after = streak_multiplier(new_streak)
+            bonus = int(XP_DAILY_BONUS * mult_after)
+            xp_gain += bonus
+            challenge_completed = True
 
-    update_fields = {
-        "stats": stats,
-        "total_wins": total_wins,
-        "total_plays": total_plays,
-        "xp": new_xp,
-        "daily": daily,
-        "freezes_available": freezes_available,
-        "freezes_last_refill": freezes_last_refill,
-    }
-    if challenge_completed:
-        update_fields["streak"] = new_streak
-        update_fields["streak_last_date"] = today
+        new_xp = int(user.get("xp", 0)) + xp_gain
 
-    result = await db.users.update_one(
-        {"id": user["id"], "account_deletion_pending": {"$ne": True}},
-        {"$set": update_fields},
-    )
-    if not result.matched_count:
-        raise HTTPException(status_code=401, detail="Account is being deleted")
+        update_fields = {
+            "stats": stats,
+            "total_wins": total_wins,
+            "total_plays": total_plays,
+            "xp": new_xp,
+            "daily": daily,
+            "freezes_available": freezes_available,
+            "freezes_last_refill": freezes_last_refill,
+        }
+        if challenge_completed:
+            update_fields["streak"] = new_streak
+            update_fields["streak_last_date"] = today
+
+        result = await db.users.update_one(
+            score_guard,
+            {"$set": update_fields},
+        )
+        if result.matched_count:
+            break
+        current = await db.users.find_one({"id": user["id"]}, {"_id": 0})
+        if not current or current.get("account_deletion_pending"):
+            raise HTTPException(status_code=401, detail="Account is being deleted")
+        if attempt == 2:
+            raise HTTPException(status_code=409, detail="Game progress changed; please retry")
+        user = current
     event_id = str(uuid.uuid4())
     await db.game_events.insert_one({
         "id": event_id,

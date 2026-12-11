@@ -189,7 +189,17 @@ Game submission previously assigned a balance of one when the refill timestamp w
 
 Twelve route tests cover zero/five balances with missing, expired, invalid and recent refill dates, repeat submissions, preserved purchase-deduplication IDs, and consuming exactly one credit when protecting a missed-day streak. The focused purchase/score suite passes 74 cases locally. No purchase or production account was used. These checks establish sequential refill retention, not concurrent purchase/score safety or provider settlement.
 
-**Next credit-integrity check:** score submission still computes and writes a balance from an earlier account snapshot. Test interleaving an IAP credit with the score write before paid activation; any correction must preserve credits, daily-claim/consumption semantics, deletion guards and retry behavior. Do not treat the refill fix as closing concurrency, refund, provider or signed-device gates.
+The subsequent guarded-write change below addresses tested interleaved purchase/score writes. Sequential refill retention alone does not close concurrency, refund, provider or signed-device gates.
+
+## 11. Guarded score writes preserve concurrent credits — December 10, 2026
+
+Score submission now compares its scoring inputs in the same atomic account update that saves progress. The guard includes stats, totals, XP, daily state, streak, freeze balance and refill dates, with an explicit missing-field condition for legacy accounts. Values are copied before calculation mutates local stats. A purchase or another score that changes these fields causes the stale write to fail without altering progress.
+
+The route rereads the account and recalculates, allowing at most three write attempts. Missing/pending-deletion accounts return401. Continued contention returns409 with a retry message, without this request's score event or progress mutation. No background worker, new database field or migration is introduced. Purchase deduplication and atomic credit grants remain unchanged.
+
+Six deterministic isolated interleaving cases failed against the previous source and pass with this change: purchase arrivals with/without refill and streak consumption (four cases), overlapping scores with one daily reward/one freeze consumption, and exhausted conflict retries preserving all injected purchase credits without score side effects. The focused score/purchase/deletion suite passes80 cases and policy/credit unit suites pass38 (118 total). Existing deletion races and sequential refill cases remain covered.
+
+These tests use the isolated in-memory database fixture; they do not establish production load behavior or signed-device acceptance. The request is not globally idempotent: a network/storage failure after an accepted score write remains a separate recovery concern. Validate disposable real-Mongo concurrency and frontend409 handling before rollout. Deploy compatible backend writers together; an older writer that lacks the guard can still overwrite a newer balance. Preserve existing synchronized release and rollback gates.
 
 ## Launch gate
 

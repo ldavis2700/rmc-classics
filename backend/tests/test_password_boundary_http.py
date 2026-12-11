@@ -1837,3 +1837,112 @@ def test_game_refill_consumes_only_one_credit_for_streak_protection(server, monk
             assert repeat.json()['freeze_used'] is False
             assert repeat.json()['user']['freezes_available'] == 4
     asyncio.run(run())
+
+@pytest.mark.parametrize('consume', [False, True])
+@pytest.mark.parametrize('refill_due', [False, True])
+def test_score_racing_purchase_preserves_credit(server, monkeypatch, consume, refill_due):
+    async def run():
+        await server.startup()
+        monkeypatch.setattr(server, 'get_todays_challenge', lambda: {'type': 'plays', 'goal': 1 if consume else 999})
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app), base_url='http://test') as client:
+            account = (await client.post('/api/auth/register', json=payload('score-purchase-race'))).json()
+            uid = account['user']['id']
+            day_before = (server.datetime.now(server.timezone.utc).date() - server.timedelta(days=2)).isoformat()
+            await server.db.users.update_one({'id': uid}, {'$set': {'freezes_available': 2,
+                'freezes_last_refill': '2020-01-01' if refill_due else server.today_str(),
+                'streak': 3, 'streak_last_date': day_before}})
+            original = server.db.users.update_one
+            injected = False
+            async def interleave(query, update, *args, **kwargs):
+                nonlocal injected
+                if 'stats' in update.get('$set', {}) and not injected:
+                    injected = True
+                    assert await server._credit_freeze_pack(uid, ['synthetic-racing-purchase']) == 1
+                return await original(query, update, *args, **kwargs)
+            install_score_update_hook(server, monkeypatch, interleave)
+            response = await client.post('/api/games/submit', headers={'Authorization': 'Bearer ' + account['token']},
+                json={'game_id': 'chess', 'won': False, 'score': 1})
+            assert response.status_code == 200
+            current = await server.db.users.find_one({'id': uid})
+            assert current['freezes_available'] == 7 - int(consume)
+            assert current['total_plays'] == 1
+            assert current['processed_iap'] == ['synthetic-racing-purchase']
+            assert await server.db.game_events.count_documents({'user_id': uid}) == 1
+            assert await server._credit_freeze_pack(uid, ['synthetic-racing-purchase']) == 0
+    asyncio.run(run())
+
+
+def test_score_racing_score_claims_daily_reward_and_freeze_once(server, monkeypatch):
+    async def run():
+        await server.startup()
+        monkeypatch.setattr(server, 'get_todays_challenge', lambda: {'type': 'plays', 'goal': 1})
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app), base_url='http://test') as client:
+            account = (await client.post('/api/auth/register', json=payload('score-score-race'))).json()
+            uid = account['user']['id']
+            await server.db.users.update_one({'id': uid}, {'$set': {'freezes_available': 2,
+                'freezes_last_refill': server.today_str(), 'streak': 3,
+                'streak_last_date': (server.datetime.now(server.timezone.utc).date() - server.timedelta(days=2)).isoformat()}})
+            original = server.db.users.update_one
+            other = None
+            injected = False
+            args = {'headers': {'Authorization': 'Bearer ' + account['token']},
+                    'json': {'game_id': 'chess', 'won': False, 'score': 1}}
+            async def interleave(query, update, *a, **kw):
+                nonlocal injected, other
+                if 'stats' in update.get('$set', {}) and not injected:
+                    injected = True
+                    other = await client.post('/api/games/submit', **args)
+                return await original(query, update, *a, **kw)
+            install_score_update_hook(server, monkeypatch, interleave)
+            first = await client.post('/api/games/submit', **args)
+            assert first.status_code == other.status_code == 200
+            current = await server.db.users.find_one({'id': uid})
+            assert current['total_plays'] == 2
+            assert current['freezes_available'] == 1 and current['streak'] == 4
+            assert sum(r.json()['challenge_completed'] for r in (first, other)) == 1
+            assert sum(r.json()['freeze_used'] for r in (first, other)) == 1
+            assert current['xp'] == sum(r.json()['xp_gained'] for r in (first, other))
+            assert await server.db.game_events.count_documents({'user_id': uid}) == 2
+    asyncio.run(run())
+
+
+def test_score_conflict_retry_is_bounded_without_score_side_effects(server, monkeypatch):
+    async def run():
+        await server.startup()
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app), base_url='http://test') as client:
+            account = (await client.post('/api/auth/register', json=payload('score-contention-test'))).json()
+            uid = account['user']['id']
+            await server.db.users.update_one({'id': uid}, {'$set': {'freezes_available': 0}})
+            before = await server.db.users.find_one({'id': uid})
+            original = server.db.users.update_one
+            attempts = 0
+            async def interleave(query, update, *a, **kw):
+                nonlocal attempts
+                if 'stats' in update.get('$set', {}):
+                    attempts += 1
+                    assert attempts <= 3
+                    await server._credit_freeze_pack(uid, ['synthetic-contention-' + str(attempts)])
+                return await original(query, update, *a, **kw)
+            install_score_update_hook(server, monkeypatch, interleave)
+            response = await client.post('/api/games/submit', headers={'Authorization': 'Bearer ' + account['token']},
+                json={'game_id': 'chess', 'won': False, 'score': 1})
+            assert response.status_code == 409 and attempts == 3
+            current = await server.db.users.find_one({'id': uid})
+            assert current['freezes_available'] == 15
+            for field in ('stats', 'daily', 'xp', 'total_plays', 'streak'):
+                assert current.get(field) == before.get(field)
+            assert await server.db.game_events.count_documents({'user_id': uid}) == 0
+    asyncio.run(run())
+
+
+def install_score_update_hook(server, monkeypatch, interleave):
+    original = server.db
+    users = original.users
+    class Users:
+        update_one = staticmethod(interleave)
+        def __getattr__(self, name):
+            return getattr(users, name)
+    class Database:
+        def __getattr__(self, name):
+            return Users() if name == 'users' else getattr(original, name)
+    monkeypatch.setattr(server, 'db', Database())
