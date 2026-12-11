@@ -316,3 +316,36 @@ Local check: 53 tests passed and 12 Mongo cases skipped for missing local servic
 This comparison tests one way to avoid the demonstrated cross-document race; it does not select a production architecture. An embedded boolean is not a complete game event, and the four-receipt synthetic capacity is not viable production retention. Real scoring, bounded replay windows, event queries/leaderboards, archival, indexes, privacy cleanup and migration/rollback must be designed and tested before integration. Never dual-write into the existing event collection and assume the single-document guarantee carries over.
 
 Next action: inspect the four new hosted cases; if they pass, assess an adapter contract for immutable receipt/event payloads and current leaderboard readers, with explicit bounded retention and deletion behavior. Keep the live route and schema unchanged until compatibility and actual host/database evidence support integration.
+
+
+## 19. Score recovery retention and reader contract — December 11, 2026
+
+This section supersedes the pending execution notes in sections 16–18. It is a release integration contract, not permission to change production storage or enable retries.
+
+### Verified baseline
+
+Candidate `3f3dbb94a1781a5dc9bb889cea4e96b1a7ebff1d` passed [application run 48811973808, job 150077450820](https://github.com/ldavis2700/rmc-classics/actions/runs/48811973808/job/150077450820): 158 focused and 373 backend cases, including all 15 disposable Mongo cases. iOS readiness 48811973524 and Android readiness 48811973783 passed. The three new cases verify capacity under concurrent distinct requests, replay/conflict preservation at capacity, and the unsafe eviction negative control. They test application-level writes on disposable MongoDB, not database failover or production durability.
+
+### Decisions required by the observed failures
+
+- Reject silent receipt eviction, TTL-only removal and rolling-array truncation as a replay policy. The negative control removes the oldest receipt, retries its request ID, and raises XP from 20 to 25 despite only four logical rounds.
+- The staged identity helper accepts a client UUIDv4 and binds account/payload, but has no server-verified issuance or expiry. A missing receipt therefore cannot distinguish an expired retry from a new round. A client timestamp or replacement UUID cannot establish this distinction.
+- Keep the current synthetic capacity behavior fail-closed: existing matching identities remain replayable; conflicting payloads remain conflicts; new identities at capacity receive no award and evict nothing. The fixture cap of four is not a production setting or acceptable launch experience.
+- Do not connect the probe to the submit route while these requirements remain unmet. The candidate's current submit implementation still lacks atomic receipt/progress/event integration; passing the probe is not a duplicate-score fix.
+
+### Adapter acceptance contract
+
+| Boundary | Required behavior before integration |
+| --- | --- |
+| Identity and admission | Account identity comes from authentication. Bind the logical round ID to the validated game/outcome/score. If retention expires requests, establish a server-verifiable admission epoch or equivalent fence and reject expired requests **before** treating a missing receipt as new. No production window or mechanism is selected here. |
+| Atomic commit | Commit the immutable award/result and progress together under active-account/deletion and concurrency predicates. Account creation/upsert is forbidden. Derive real XP, daily, streak, freeze and badge changes from the accepted state; the fixed five-XP probe does not cover these calculations. |
+| Replay | Return the original immutable award/result, with a freshly authorized current profile. Never return a cached profile that can resurrect stale balances or deletion state. Payload mismatch cannot mutate progress. An uncertain response must not cause a new request ID or an automatic second score submission. |
+| Event representation | Preserve the currently consumed fields: event identity, account ID, game ID, outcome, score and original commit time. Replay must not move the event into a new week. The embedded boolean probe is insufficient event data. |
+| Readers | Overall/per-game rankings use user totals/stats; weekly rankings use game_events and then resolve visible accounts. Any replacement must retain those semantics, pending-deletion exclusion and bidirectional blocking. Do not sum legacy and replacement events for the same logical round. |
+| Deletion | Serialize materialization with the deletion fence. After account removal, an old worker must not recreate personal event data. A compensating cleanup after a separate insert is insufficient under abrupt worker loss. Expiry/admission state must not become a hidden permanent account identifier. |
+| Capacity and expiry | Prove boundary behavior immediately before/at/after expiry, delayed requests, clock assumptions, overlapping workers, full capacity and a retry after physical receipt removal. Garbage collection must not advance admission or re-enable an expired identity. Retention of replay evidence and retention of weekly-ranking data are separate requirements. |
+| Rollback | Reverting to a writer that ignores existing receipts can re-award an already committed round. Require a compatible rollback writer or pause score writes during rollback; preserve confirmed progress and privacy deletion. Never discard receipts merely to make the old writer work. |
+
+### Next executable acceptance work
+
+Stage the admission/expiry boundary independently of the live route and test that an expired identity remains rejected after its receipt is absent. Include a negative control for a client-controlled timestamp and a delayed worker crossing the boundary. Then validate the chosen database adapter against actual RMC host capabilities, immutable event payloads, current leaderboard readers and synchronized frontend/backend rollback. A finite replay window, storage cap, migration and production deployment remain unselected and gated.
