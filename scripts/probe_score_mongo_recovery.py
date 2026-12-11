@@ -75,6 +75,58 @@ def advance_epoch(collection, account, expected, next_epoch):
 
 
 
+
+def persist_authorized_round(collection, account, authorization_id, game, expected_epoch):
+    """Disposable probe: one durable round per trusted server authorization.
+
+    Authorization ID and expected epoch MUST come from server-side admission
+    policy, never arbitrary client input. Retry with the same authorization;
+    never replace it after an ambiguous write. No signing, upsert, eviction or
+    cleanup. Capacity four is a test bound, not a production launch policy.
+    """
+    from uuid import uuid4
+    if (any(type(v) is not str or not v or v.strip() != v or len(v) > limit
+            for v, limit in ((account,128),(authorization_id,128),(game,64)))
+            or type(expected_epoch) is not int or not 0 <= expected_epoch <= 2**63 - 1):
+        raise ValueError('Invalid trusted round authorization')
+    record = {'authorization_id':authorization_id, 'round_id':str(uuid4()),
+              'game':game, 'epoch':expected_epoch}
+    result = collection.update_one(
+        {'_id':account, 'deleting':False, 'acceptance_epoch':expected_epoch,
+         'round_admissions':{'$not':{'$elemMatch':{'authorization_id':authorization_id}}},
+         'round_admissions.3':{'$exists':False}},
+        {'$push':{'round_admissions':record}})
+    if result.matched_count:
+        return {'status':'created','record':record}
+    current = collection.find_one({'_id':account,'deleting':False})
+    if current is None:
+        return {'status':'deleted'}
+    current_epoch = current.get('acceptance_epoch')
+    if type(current_epoch) is not int or not 0 <= current_epoch <= 2**63 - 1:
+        return {'status':'uninitialized'}
+    records = current.get('round_admissions', [])
+    if type(records) is not list or any(type(r) is not dict for r in records):
+        return {'status':'invalid'}
+    matches = [r for r in records if r.get('authorization_id') == authorization_id]
+    if len(matches) > 1:
+        return {'status':'invalid'}
+    if matches:
+        original = matches[0]
+        if type(original.get('epoch')) is not int or not 0 <= original['epoch'] <= 2**63 - 1:
+            return {'status':'invalid'}
+        if original.get('game') != game:
+            return {'status':'conflict'}
+        if original.get('epoch') != current_epoch:
+            return {'status':'expired'}
+        # Caller cannot switch a persisted authorization to another epoch.
+        if original.get('epoch') != expected_epoch:
+            return {'status':'conflict'}
+        return {'status':'recovered','record':original}
+    if expected_epoch != current_epoch:
+        return {'status':'expired' if expected_epoch < current_epoch else 'unissued'}
+    return {'status':'capacity'}
+
+
 def recover_round_admission(collection, account, round_id, game, sign_admission):
     """Read-only disposable probe: recover an existing server-issued round.
 
