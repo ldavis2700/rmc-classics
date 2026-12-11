@@ -246,3 +246,34 @@ def test_epoch_fence_rejects_rollback_stale_writer_and_deleted_account(db):
     assert not p.advance_epoch(db.accounts, 'fixture-A', 2, 3)
     assert p.commit_epoch(db.accounts, 'fixture-A', 'round', 'digest', 2) == 'deleted'
     assert db.accounts.count_documents({}) == 0
+
+
+@pytest.mark.parametrize('advance_before_commit', [False, True])
+def test_authenticated_admission_composes_with_atomic_epoch_fence(db, advance_before_commit):
+    spec = importlib.util.spec_from_file_location('mongo_score_admission',
+        Path(__file__).parents[1] / 'score_attempt_identity.py')
+    identity = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = identity
+    spec.loader.exec_module(identity)
+    key = bytes(range(32))  # Disposable test key, never a provider credential.
+    round_id = '13f467ed-6c0b-481e-8317-603894d32525'
+    token = identity.issue_score_admission('fixture-A', round_id, 'chess', 0, key)
+    bound = identity.bind_score_attempt('fixture-A', round_id, 'chess', True, 1)
+    verified_epoch = identity.verify_score_admission(token, 'fixture-A', round_id, 'chess', key)
+    db.accounts.update_one({'_id': 'fixture-A'}, {'$set': {'acceptance_epoch': 0}})
+    if advance_before_commit:
+        assert p.advance_epoch(db.accounts, 'fixture-A', 0, 1)
+    # The verified value is held across the fence; it is never refreshed from DB.
+    assert p.commit_epoch(db.accounts, bound.account_id, bound.request_id,
+        bound.payload_digest, verified_epoch) == ('expired' if advance_before_commit else 'committed')
+    if not advance_before_commit:
+        assert p.advance_epoch(db.accounts, 'fixture-A', 0, 1)
+    before = db.accounts.find_one({'_id': 'fixture-A'})
+    assert before['xp'] == (0 if advance_before_commit else 5)
+    forged = token.replace('v1.0.', 'v1.1.', 1)
+    with pytest.raises(ValueError):
+        identity.verify_score_admission(forged, 'fixture-A', round_id, 'chess', key)
+    assert p.commit_epoch(db.accounts, bound.account_id, bound.request_id,
+        bound.payload_digest, identity.verify_score_admission(
+            token, 'fixture-A', round_id, 'chess', key)) == 'expired'
+    assert db.accounts.find_one({'_id': 'fixture-A'}) == before

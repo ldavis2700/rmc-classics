@@ -53,3 +53,89 @@ def test_identity_is_immutable_and_comparison_rejects_untyped_records():
         bind().request_id = OTHER
     with pytest.raises(ValueError):
         m.compare_score_attempt({}, bind())
+
+
+# Synthetic key only. This module does not read .env, provider secrets or the API.
+ADMISSION_KEY = bytes(range(32))
+
+
+def admission(epoch=0, **overrides):
+    args = dict(account_id='fixture-A', request_id=KEY, game_id='chess',
+                epoch=epoch, signing_key=ADMISSION_KEY)
+    args.update(overrides)
+    return m.issue_score_admission(**args)
+
+
+def verify(token, **overrides):
+    args = dict(account_id='fixture-A', request_id=KEY, game_id='chess',
+                signing_key=ADMISSION_KEY)
+    args.update(overrides)
+    return m.verify_score_admission(token, **args)
+
+
+@pytest.mark.parametrize('epoch', [0, 1, 2**63 - 1])
+def test_admission_round_trip_returns_original_epoch(epoch):
+    assert verify(admission(epoch)) == epoch
+
+
+@pytest.mark.parametrize('overrides', [dict(account_id='fixture-B'),
+    dict(request_id=OTHER), dict(game_id='gofish'), dict(signing_key=b'z'*32)])
+def test_admission_cannot_cross_account_round_game_or_key(overrides):
+    with pytest.raises(ValueError):
+        verify(admission(), **overrides)
+
+
+def test_client_cannot_refresh_epoch_or_alter_signature():
+    token = admission(0)
+    signature = token.rsplit('.', 1)[1]
+    for forged in ['v1.1.' + signature, token[:-1] + ('0' if token[-1] != '0' else '1')]:
+        with pytest.raises(ValueError):
+            verify(forged)
+
+
+@pytest.mark.parametrize('bad', [None, b'v1', '', 'v2.0.'+'0'*64,
+    'v1.00.'+'0'*64, 'v1.-1.'+'0'*64, 'v1.1.0.'+'0'*64,
+    'v1.9223372036854775808.'+'0'*64, 'v1.0.'+'A'*64,
+    'v1.0.'+'0'*63, 'v1.0.'+'0'*65, 'x'*10000])
+def test_malformed_admissions_fail_closed(bad):
+    with pytest.raises(ValueError):
+        verify(bad)
+
+
+@pytest.mark.parametrize('bad', [True, -1, 1.0, '1', 2**63])
+def test_issuance_rejects_noncanonical_or_unstorable_epochs(bad):
+    with pytest.raises(ValueError):
+        admission(bad)
+
+
+@pytest.mark.parametrize('bad', [None, 'x'*32, b'x'*31, bytearray(32)])
+def test_issuance_and_verification_require_explicit_dedicated_key(bad):
+    with pytest.raises(ValueError):
+        admission(signing_key=bad)
+    with pytest.raises(ValueError):
+        verify(admission(), signing_key=bad)
+
+
+def test_valid_old_admission_stays_expired_after_restart_and_receipt_cleanup():
+    spec = importlib.util.spec_from_file_location('admission_recovery_model',
+        Path(__file__).parents[2] / 'scripts' / 'model_score_recovery.py')
+    model_module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = model_module
+    spec.loader.exec_module(model_module)
+    model = model_module.EpochRecoveryModel()
+    token = admission(0)
+    identity = bind()
+    verified_epoch = verify(token)
+    assert model.commit_admitted(KEY, identity.payload_digest, verified_epoch) == 'committed'
+    assert model.commit_admitted(KEY, bind(score=2).payload_digest, verified_epoch) == 'conflict'
+    model.materialize((0, KEY))
+    model.advance_epoch(1)
+    model.collect_expired_materialized_receipts()
+    restarted = model_module.EpochRecoveryModel(model.durable)
+    # Cryptographic validity does not become authorization in the newer epoch.
+    assert verify(token) == 0
+    assert restarted.commit_admitted(KEY, identity.payload_digest, verify(token)) == 'expired'
+    assert restarted.durable.xp == 5 and not restarted.durable.receipts
+    assert len(restarted.durable.events) == 1
+    restarted.fence_deletion()
+    assert restarted.commit_admitted(KEY, identity.payload_digest, verify(token)) == 'deleted'
