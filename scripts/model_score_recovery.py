@@ -15,6 +15,7 @@ class DurableState:
     receipts: dict = field(default_factory=dict)
     events: dict = field(default_factory=dict)
     capacity: int = 4
+    acceptance_epoch: int = 0
 
 
 class RecoveryModel:
@@ -110,3 +111,54 @@ def run_schedule(schedule, *, delete=False, **mutations):
         else:
             model.reply('round-A', 'digest-A')
     return model.durable
+
+
+class EpochRecoveryModel(RecoveryModel):
+    """Abstract server-verified admission epochs; NOT a token verifier.
+
+    The caller supplies an epoch only AFTER verifying server-issued admission
+    bound to this account and round. No client epoch/timestamp is trustworthy.
+    Epoch advancement plus the commit predicate must be serialized by a real
+    adapter. There is no wall clock, production window or signing key here.
+    """
+    def __init__(self, durable=None, *, epoch=None):
+        super().__init__(durable)
+        if epoch is not None:
+            if durable is not None or type(epoch) is not int or epoch < 0:
+                raise ValueError('Only fresh state may set an initial epoch')
+            self.durable.acceptance_epoch = epoch
+
+    @property
+    def epoch(self):
+        return self.durable.acceptance_epoch
+
+    def commit_admitted(self, key, digest, verified_epoch, award=5):
+        if not self.durable.active or self.durable.pending_deletion:
+            return 'deleted'
+        if type(verified_epoch) is not int or verified_epoch < 0:
+            return 'invalid'
+        if verified_epoch < self.epoch:
+            return 'expired'
+        if verified_epoch > self.epoch:
+            return 'unissued'
+        return self.commit((verified_epoch, key), digest, award)
+
+    def advance_epoch(self, next_epoch):
+        """ASSUMED durable monotonic admission fence, before receipt cleanup."""
+        if type(next_epoch) is not int or next_epoch <= self.epoch:
+            raise ValueError('Epoch must advance monotonically')
+        self.durable.acceptance_epoch = next_epoch
+
+    def collect_expired_materialized_receipts(self):
+        """Only after the fence; preserve events needed by ranking readers.
+
+        Incomplete events retain their receipts. This deliberately does not
+        promise a storage bound or authorize dropping unmaterialized events.
+        """
+        s = self.durable
+        removed = []
+        for key in list(s.receipts):
+            if key[0] < self.epoch and key in s.events:
+                del s.receipts[key]
+                removed.append(key)
+        return removed

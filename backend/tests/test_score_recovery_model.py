@@ -95,3 +95,80 @@ def test_negative_controls_show_invariants_detect_unsafe_implementations():
     resurrected = [m.run_schedule(s, delete=True, unfenced_event=True)
                    for s in m.interleavings((3, 3, 2))]
     assert any(s.events for s in resurrected)
+
+
+def test_expired_admission_stays_rejected_after_receipt_removal():
+    model = m.EpochRecoveryModel()
+    assert model.commit_admitted('round', 'digest', 0) == 'committed'
+    assert model.commit_admitted('round', 'digest', 0) == 'replay'
+    model.materialize((0, 'round'))
+    model.advance_epoch(1)
+    assert model.commit_admitted('round', 'digest', 0) == 'expired'
+    assert model.collect_expired_materialized_receipts() == [(0, 'round')]
+    assert model.commit_admitted('round', 'digest', 0) == 'expired'
+    assert model.durable.xp == 5 and len(model.durable.events) == 1
+
+
+def test_delayed_worker_must_recheck_epoch_at_atomic_commit():
+    model = m.EpochRecoveryModel()
+    captured_epoch = model.epoch
+    model.advance_epoch(1)
+    before = deepcopy(model.durable)
+    assert model.commit_admitted('late', 'digest', captured_epoch) == 'expired'
+    assert model.durable == before
+    assert model.commit_admitted('new', 'digest', 1) == 'committed'
+
+
+def test_expiry_does_not_drop_unmaterialized_event_or_bypass_capacity():
+    model = m.EpochRecoveryModel(m.DurableState(capacity=1))
+    model.commit_admitted('old', 'digest', 0)
+    model.advance_epoch(1)
+    assert model.collect_expired_materialized_receipts() == []
+    assert model.commit_admitted('new', 'digest', 1) == 'capacity'
+    model.materialize((0, 'old'))
+    model.collect_expired_materialized_receipts()
+    assert model.commit_admitted('new', 'digest', 1) == 'committed'
+    assert model.durable.events[(0, 'old')] == ((0, 'old'), 'digest')
+
+
+@pytest.mark.parametrize('invalid', [-1, True, '1', None, 1.0])
+def test_invalid_admission_epoch_cannot_mutate_state(invalid):
+    model = m.EpochRecoveryModel()
+    before = deepcopy(model.durable)
+    assert model.commit_admitted('round', 'digest', invalid) == 'invalid'
+    assert model.durable == before
+
+
+def test_future_epoch_and_fence_rollback_are_rejected():
+    model = m.EpochRecoveryModel(epoch=2)
+    assert model.commit_admitted('round', 'digest', 3) == 'unissued'
+    for value in [2, 1, -1, True]:
+        with pytest.raises(ValueError):
+            model.advance_epoch(value)
+    assert model.epoch == 2 and model.durable.xp == 0
+
+
+def test_restart_must_restore_durable_epoch_and_deletion_fence():
+    model = m.EpochRecoveryModel()
+    model.commit_admitted('round', 'digest', 0)
+    model.materialize((0, 'round'))
+    model.advance_epoch(1)
+    model.collect_expired_materialized_receipts()
+    restarted = m.EpochRecoveryModel(model.durable)
+    assert restarted.commit_admitted('round', 'digest', 0) == 'expired'
+    restarted.fence_deletion()
+    assert restarted.commit_admitted('new', 'digest', 1) == 'deleted'
+    restarted.finish_deletion()
+    assert not restarted.durable.receipts and not restarted.durable.events
+
+
+def test_client_controlled_epoch_negative_control_can_reaward_old_round():
+    model = m.EpochRecoveryModel()
+    model.commit_admitted('old', 'digest', 0)
+    model.materialize((0, 'old'))
+    model.advance_epoch(1)
+    model.collect_expired_materialized_receipts()
+    # Deliberately violate the verifier precondition by accepting a client epoch.
+    # This demonstrates why a client timestamp/new epoch is NOT authorization.
+    assert model.commit_admitted('old', 'digest', 1) == 'committed'
+    assert model.durable.xp == 10
