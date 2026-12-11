@@ -248,3 +248,21 @@ Candidate evidence, checked December 10, 2026 at 23:20 Pacific:
 | Protected founding-pilot preview | Deployment `dpl_pEaMsnhejJb2E13eX8T2S6hVKu9B` READY, target null, SSO enabled | Main-game host, API mapping, production database and rollback remain unverified |
 
 No additional build or artifact audit is needed to re-establish these same candidate facts. Documentation-only descendants must cite this validated code candidate explicitly; do not relabel these run results as a later commit's validation. Resubmission remains blocked on actual synchronized deployment, signed-device/reviewer evidence and the existing provider/security gates. Financial receipts, refunds, costs, net contribution and bank deposits remain unknown.
+
+
+## 14. Score attempt identity — staged, not active (December 11, 2026)
+
+`backend/score_attempt_identity.py` supplies a pure account/request/payload binding primitive. It is intentionally not imported by `server.py` and does not change the request schema, submit route, database, frontend or retry behavior. Its 37 isolated tests pass without importing the server or reading provider configuration.
+
+A canonical lowercase UUIDv4 identifies a proposed logical round. The storage identity must include the server-authenticated account ID, never a body-supplied account. A versioned SHA-256 digest binds the account, validated game, boolean outcome and normalized finite float metric. Integers/floats with the same route-model value and signed zero normalize consistently; absent score remains distinct from zero. Same account/key with a different payload is a conflict; different accounts or keys remain distinct. Matching identity alone is **not** proof that a score committed and does not authorize a mutation or response replay. These hashes are neither authentication nor anonymization; never expose/log account bindings.
+
+Integration acceptance requirements:
+
+- Verify actual production database capabilities and choose an atomic progress-plus-receipt strategy. A separately inserted request row followed by the existing profile write leaves the same crash window and is insufficient.
+- Persist the original award result and immutable event payload with the accepted progress. Current profile totals cannot reconstruct which round earned XP, challenge completion, freeze consumption or badges. An event repair must use committed evidence, never recompute or award progress.
+- Test interruption before/after each durable boundary, concurrent identical requests, mismatched reuse and response loss. One committed logical round must yield one progress award and one event; a replay must not regress the current profile with a cached user snapshot.
+- Fence recovery against missing/pending-deletion accounts. Deletion must remove any added account-linked attempt/outbox records and prevent in-flight repair from recreating them. Existing score/event deletion fencing alone does not cover a new collection.
+- Define bounded retention and old-key behavior before enabling replay. Silently expiring a key and treating its retry as new permits duplicate awards; fail closed outside the supported window. UUID bounds do not provide storage retention.
+- Preserve legacy-client behavior until a synchronized frontend/backend rollout and rollback is approved. The client creates one ID per logical round and retains it across an explicitly supported recovery; it must not regenerate an ID to bypass conflict or automatically resend uncertain failures.
+
+Next executable action: implement an isolated crash/restart model for atomic progress/receipt plus idempotent event materialization, including concurrent replay and deletion races, before choosing a production persistence integration. This staged helper does not close the duplicate-score defect, enable purchases, establish signed-device/provider acceptance or authorize a migration.
