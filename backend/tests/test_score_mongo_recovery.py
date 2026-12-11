@@ -161,3 +161,41 @@ def test_deletion_after_embedded_materialization_removes_all_evidence(db):
     assert db.events.count_documents({}) == 0
 
 
+
+def test_full_receipt_capacity_preserves_replay_conflict_and_progress(db):
+    for i in range(4):
+        assert p.commit(db.accounts, 'fixture-A', f'round-{i}', f'digest-{i}') == 'committed'
+    before = db.accounts.find_one({'_id': 'fixture-A'})
+    assert before['xp'] == 20 and len(before['receipts']) == 4
+    assert p.commit(db.accounts, 'fixture-A', 'round-4', 'digest-4') == 'capacity'
+    assert p.commit(db.accounts, 'fixture-A', 'round-0', 'digest-0') == 'replay'
+    assert p.commit(db.accounts, 'fixture-A', 'round-0', 'changed') == 'conflict'
+    assert db.accounts.find_one({'_id': 'fixture-A'}) == before
+
+
+def test_concurrent_distinct_requests_cannot_overfill_receipt_capacity(db):
+    with ThreadPoolExecutor(max_workers=8) as executor:
+        outcomes = list(executor.map(
+            lambda i: p.commit(db.accounts, 'fixture-A', f'round-{i}', f'digest-{i}'),
+            range(16)))
+    assert outcomes.count('committed') == 4
+    assert outcomes.count('capacity') == 12
+    before = db.accounts.find_one({'_id': 'fixture-A'})
+    assert before['xp'] == 20 and len(before['receipts']) == 4
+    assert len({r['key'] for r in before['receipts']}) == 4
+    for i, outcome in enumerate(outcomes):
+        assert p.commit(db.accounts, 'fixture-A', f'round-{i}', f'digest-{i}') == (
+            'replay' if outcome == 'committed' else 'capacity')
+    assert db.accounts.find_one({'_id': 'fixture-A'}) == before
+
+
+def test_receipt_eviction_negative_control_exposes_duplicate_award(db):
+    for i in range(4):
+        assert p.commit(db.accounts, 'fixture-A', f'round-{i}', f'digest-{i}') == 'committed'
+    # Deliberately unsafe retention policy, confined to this disposable fixture.
+    # Removing identity evidence makes an old retry look like a new request.
+    db.accounts.update_one({'_id': 'fixture-A'}, {'$pop': {'receipts': -1}})
+    assert p.commit(db.accounts, 'fixture-A', 'round-0', 'digest-0') == 'committed'
+    state = db.accounts.find_one({'_id': 'fixture-A'})
+    assert state['xp'] == 25 and len(state['receipts']) == 4
+    # This detects an unsafe strategy; it does not approve receipt eviction.
