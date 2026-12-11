@@ -157,7 +157,7 @@ jobs:
           python tests/test_release_identity.py
           python -m py_compile backend/server.py
           python -m pip install --disable-pip-version-check pytest==8.3.5 PyYAML==6.0.2 playwright==1.62.0
-          python -m pytest -q backend/tests/test_iap_environment_unit.py backend/tests/test_iap_idempotency_unit.py backend/tests/test_username_safety_unit.py backend/tests/test_block_visibility_unit.py backend/tests/test_safety_moderation_unit.py backend/tests/test_account_deletion_unit.py backend/tests/test_terms_consent_unit.py backend/tests/test_battle_invite_unit.py backend/tests/test_battle_join_unit.py backend/tests/test_battle_rematch_unit.py tests/test_public_shell_privacy.py tests/test_route_metadata.py tests/test_iap_session_runtime.py
+          python -m pytest -q backend/tests/test_score_attempt_identity.py backend/tests/test_score_recovery_model.py backend/tests/test_iap_environment_unit.py backend/tests/test_iap_idempotency_unit.py backend/tests/test_username_safety_unit.py backend/tests/test_block_visibility_unit.py backend/tests/test_safety_moderation_unit.py backend/tests/test_account_deletion_unit.py backend/tests/test_terms_consent_unit.py backend/tests/test_battle_invite_unit.py backend/tests/test_battle_join_unit.py backend/tests/test_battle_rematch_unit.py tests/test_public_shell_privacy.py tests/test_route_metadata.py tests/test_iap_session_runtime.py
 
       - name: Test battle WebSocket input recovery
         # WebSocket protocol tests use only the standard library and fake I/O.
@@ -175,7 +175,7 @@ jobs:
           python -m pip install fastapi==0.110.1 motor==3.3.1 pymongo==4.6.3 httpx==0.27.2 mongomock-motor==0.0.36 uvicorn==0.25.0 wsproto==1.2.0 bcrypt==4.1.3 PyJWT==2.15.1 python-dotenv==1.2.4 email-validator==2.3.0
           python tests/test_websocket_transport.py
           python -m unittest discover -s backend/tests -p 'test_password_boundary_unit.py' -v
-          python -m pytest -q backend/tests/test_table_rules.py backend/tests/test_game_tables.py backend/tests/test_password_boundary_http.py backend/tests/test_account_deletion_mongo_http.py
+          python -m pytest -q backend/tests/test_table_rules.py backend/tests/test_game_tables.py backend/tests/test_password_boundary_http.py backend/tests/test_account_deletion_mongo_http.py backend/tests/test_score_mongo_recovery.py
 
       - name: Verify production bundle through real API and disposable MongoDB
         env:

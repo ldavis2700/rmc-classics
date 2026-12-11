@@ -1,0 +1,65 @@
+"""Disposable MongoDB design probe; never used by the production API.
+
+Tests only a bounded single-document progress/receipt write. Does NOT implement
+real scoring, event materialization, retention, auth or production migration.
+"""
+import os
+import re
+import sys
+
+URI = 'mongodb://127.0.0.1:27017/?serverSelectionTimeoutMS=5000'
+
+
+def validate_target(uri, name):
+    if uri != URI or not re.fullmatch(r'rmc_score_probe_[0-9a-f]{32}', name):
+        raise ValueError('Requires exact disposable loopback probe target')
+
+
+def commit(collection, account, key, digest):
+    """One-document CAS; no upsert, eviction or automatic new key on failure."""
+    result = collection.update_one(
+        {'_id': account, 'deleting': False,
+         'receipts': {'$not': {'$elemMatch': {'key': key}}},
+         'receipts.3': {'$exists': False}},
+        {'$inc': {'xp': 5}, '$push': {'receipts': {'key': key, 'digest': digest, 'award': 5}}})
+    if result.matched_count:
+        return 'committed'
+    current = collection.find_one({'_id': account, 'deleting': False})
+    if current is None:
+        return 'deleted'
+    for receipt in current['receipts']:
+        if receipt['key'] == key:
+            return 'replay' if receipt['digest'] == digest else 'conflict'
+    return 'capacity'
+
+
+def main(argv):
+    # No arbitrary URI from env, no .env reads, no server imports.
+    if len(argv) != 3:
+        raise ValueError('Expected generated database, phase and strategy')
+    name, phase, strategy = argv
+    validate_target(URI, name)
+    if phase not in ('before', 'after', 'complete') or strategy not in ('atomic', 'naive'):
+        raise ValueError('Unknown probe mode')
+    from pymongo import MongoClient
+    client = MongoClient(URI)
+    collection = client[name]['accounts']
+    if phase == 'before':
+        os._exit(77)
+    if strategy == 'atomic':
+        commit(collection, 'fixture-A', 'round-A', 'digest-A')
+    else:
+        # Negative control: separate writes leave progress without a receipt.
+        if not collection.find_one({'_id': 'fixture-A', 'receipts.key': 'round-A'}):
+            collection.update_one({'_id': 'fixture-A', 'deleting': False}, {'$inc': {'xp': 5}})
+            if phase == 'after':
+                os._exit(77)
+            collection.update_one({'_id': 'fixture-A', 'deleting': False},
+                                  {'$push': {'receipts': {'key': 'round-A', 'digest': 'digest-A', 'award': 5}}})
+    if phase == 'after':
+        os._exit(77)
+    client.close()
+
+
+if __name__ == '__main__':
+    main(sys.argv[1:])

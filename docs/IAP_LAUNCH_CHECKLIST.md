@@ -279,3 +279,16 @@ Local validation: 12 model tests plus the 37 identity tests pass (49 total). Exh
 The bounded-capacity model deliberately refuses new work rather than silently evicting old receipts. It is not a product-ready retention policy. No replay window, production cap, migration or automatic retry has been selected or activated.
 
 Next executable action: compare these atomicity requirements against a disposable database adapter test that includes actual process interruption and deletion/event races, while keeping the production route disconnected. Retain a failing test for a naïve separate receipt/profile write to expose the crash window. Production integration still requires verified host/database capabilities, retention policy, privacy cleanup and synchronized frontend/backend rollback evidence.
+
+
+## 16. Disposable MongoDB subprocess probe and CI coverage
+
+The PR workflow now explicitly selects the 37 identity and 12 model tests. Earlier green workflow results did not run these files because the workflow uses explicit test lists; their earlier pass counts were local evidence only.
+
+`scripts/probe_score_mongo_recovery.py` and `backend/tests/test_score_mongo_recovery.py` stage a disposable MongoDB test for a bounded single-document progress/receipt write. The helper refuses all targets except the exact loopback CI URI and a generated `rmc_score_probe_<32 hex>` database name. It never imports the server, reads .env or upserts an account. Fixture cleanup drops only its generated database.
+
+Six real-database cases are selected in the existing MongoDB 7 CI step: fresh child-interpreter retry after exits before/after the atomic write and after completion; a negative control where separate writes produce duplicate XP after interruption; 16 concurrent identical requests plus changed-payload conflict; and restarted workers after deletion fencing/removal. The child uses abrupt `os._exit(77)`, so normal cleanup does not run at the injected boundary. This tests application-process loss after an acknowledged write, not MongoDB process failure, power-loss durability or replica failover. The fixture checks actual persisted documents and creates no real users, purchases or provider traffic.
+
+Local validation: 53 tests passed (49 existing identity/model plus 4 target guards); 6 database cases skipped because no local mongod/service is installed. Those skips are **not acceptance**. Exact-head hosted execution with the configured disposable service must show all six cases passing before reporting database validation. Neither this probe nor the identity helper is connected to the live submit route.
+
+The probe covers only atomic progress/receipt, using a fixed synthetic five-XP award and a four-receipt capacity. It does not implement the real game's rewards, event collection, deletion/event serialization, retention or production configuration. No production strategy or migration is approved by these tests. Next action: inspect exact-head CI to confirm all 49 previously omitted tests and all six database cases execute without skips; then add actual event-materialization/deletion race tests before any API integration.
