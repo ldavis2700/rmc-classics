@@ -199,3 +199,50 @@ def test_receipt_eviction_negative_control_exposes_duplicate_award(db):
     state = db.accounts.find_one({'_id': 'fixture-A'})
     assert state['xp'] == 25 and len(state['receipts']) == 4
     # This detects an unsafe strategy; it does not approve receipt eviction.
+
+
+def test_epoch_replay_then_expiry_survives_receipt_removal_and_process_restart(db):
+    db.accounts.update_one({'_id': 'fixture-A'}, {'$set': {'acceptance_epoch': 0}})
+    event_worker(db, 'after', strategy='epoch')
+    assert p.commit_epoch(db.accounts, 'fixture-A', 'round-A', 'digest-A', 0) == 'replay'
+    assert p.commit_epoch(db.accounts, 'fixture-A', 'round-A', 'changed', 0) == 'conflict'
+    assert p.advance_epoch(db.accounts, 'fixture-A', 0, 1)
+    # Deliberately remove receipt evidence in the disposable fixture. This tests
+    # rejection without evidence, NOT approval of event/receipt garbage collection.
+    db.accounts.update_one({'_id': 'fixture-A'}, {'$set': {'receipts': []}})
+    event_worker(db, 'complete', strategy='epoch')
+    assert p.commit_epoch(db.accounts, 'fixture-A', 'round-A', 'digest-A', 0) == 'expired'
+    state = db.accounts.find_one({'_id': 'fixture-A'})
+    assert state['xp'] == 5 and state['receipts'] == [] and state['acceptance_epoch'] == 1
+
+
+@pytest.mark.parametrize('fence_before_commit', [False, True])
+def test_epoch_fence_and_delayed_worker_orderings(db, fence_before_commit):
+    db.accounts.update_one({'_id': 'fixture-A'}, {'$set': {'acceptance_epoch': 0}})
+    def advance():
+        assert p.advance_epoch(db.accounts, 'fixture-A', 0, 1)
+    event_worker(db, 'after', advance if fence_before_commit else lambda: None, strategy='epoch')
+    if not fence_before_commit:
+        advance()
+    before = db.accounts.find_one({'_id': 'fixture-A'})
+    assert before['xp'] == (0 if fence_before_commit else 5)
+    event_worker(db, 'complete', strategy='epoch')
+    assert db.accounts.find_one({'_id': 'fixture-A'}) == before
+
+
+def test_epoch_fence_rejects_rollback_stale_writer_and_deleted_account(db):
+    db.accounts.update_one({'_id': 'fixture-A'}, {'$set': {'acceptance_epoch': 0}})
+    assert p.advance_epoch(db.accounts, 'fixture-A', 0, 2)
+    before = db.accounts.find_one({'_id': 'fixture-A'})
+    assert not p.advance_epoch(db.accounts, 'fixture-A', 0, 1)
+    with pytest.raises(ValueError):
+        p.advance_epoch(db.accounts, 'fixture-A', 2, 1)
+    assert p.commit_epoch(db.accounts, 'fixture-A', 'round', 'digest', 3) == 'unissued'
+    assert db.accounts.find_one({'_id': 'fixture-A'}) == before
+    db.accounts.update_one({'_id': 'fixture-A'}, {'$set': {'deleting': True}})
+    assert not p.advance_epoch(db.accounts, 'fixture-A', 2, 3)
+    assert p.commit_epoch(db.accounts, 'fixture-A', 'round', 'digest', 2) == 'deleted'
+    db.accounts.delete_one({'_id': 'fixture-A'})
+    assert not p.advance_epoch(db.accounts, 'fixture-A', 2, 3)
+    assert p.commit_epoch(db.accounts, 'fixture-A', 'round', 'digest', 2) == 'deleted'
+    assert db.accounts.count_documents({}) == 0

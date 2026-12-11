@@ -33,17 +33,69 @@ def commit(collection, account, key, digest):
     return 'capacity'
 
 
+
+def commit_epoch(collection, account, key, digest, verified_epoch):
+    """Disposable probe only; assumes account/round-bound server verification.
+
+    No token verifier, clock, expiry policy or production integration. Predicate
+    and award share one write so an old admission cannot pass a newer fence.
+    """
+    if type(verified_epoch) is not int or verified_epoch < 0:
+        return 'invalid'
+    result = collection.update_one(
+        {'_id': account, 'deleting': False, 'acceptance_epoch': verified_epoch,
+         'receipts': {'$not': {'$elemMatch': {'key': key, 'epoch': verified_epoch}}},
+         'receipts.3': {'$exists': False}},
+        {'$inc': {'xp': 5}, '$push': {'receipts': {
+            'key': key, 'digest': digest, 'award': 5, 'epoch': verified_epoch}}})
+    if result.matched_count:
+        return 'committed'
+    current = collection.find_one({'_id': account, 'deleting': False})
+    if current is None:
+        return 'deleted'
+    epoch = current.get('acceptance_epoch')
+    if type(epoch) is not int:
+        return 'uninitialized'
+    if verified_epoch != epoch:
+        return 'expired' if verified_epoch < epoch else 'unissued'
+    for receipt in current['receipts']:
+        if receipt['key'] == key and receipt.get('epoch') == verified_epoch:
+            return 'replay' if receipt['digest'] == digest else 'conflict'
+    return 'capacity'
+
+
+def advance_epoch(collection, account, expected, next_epoch):
+    """CAS fence only, no receipt deletion, no account upsert."""
+    if (type(expected) is not int or type(next_epoch) is not int
+            or expected < 0 or next_epoch <= expected):
+        raise ValueError('Epoch must advance monotonically')
+    return bool(collection.update_one(
+        {'_id': account, 'deleting': False, 'acceptance_epoch': expected},
+        {'$set': {'acceptance_epoch': next_epoch}}).matched_count)
+
+
 def main(argv):
     # No arbitrary URI from env, no .env reads, no server imports.
     if len(argv) != 3:
         raise ValueError('Expected generated database, phase and strategy')
     name, phase, strategy = argv
     validate_target(URI, name)
-    if phase not in ('before', 'after', 'complete') or strategy not in ('atomic', 'naive', 'unsafe_event', 'embedded_event'):
+    if phase not in ('before', 'after', 'complete') or strategy not in ('atomic', 'naive', 'unsafe_event', 'embedded_event', 'epoch'):
         raise ValueError('Unknown probe mode')
     from pymongo import MongoClient
     client = MongoClient(URI)
     collection = client[name]['accounts']
+    if strategy == 'epoch':
+        # Fixed synthetic admission epoch 0; never refreshed from a client value
+        # or from the account's new epoch after the barrier.
+        print('READY', flush=True)
+        if sys.stdin.readline().strip() != 'continue':
+            raise ValueError('Missing isolated test barrier')
+        commit_epoch(collection, 'fixture-A', 'round-A', 'digest-A', 0)
+        if phase == 'after':
+            os._exit(77)
+        client.close()
+        return
     if strategy in ('unsafe_event', 'embedded_event'):
         # Compare separate-insert negative control with embedded materialization.
         # Both intentionally retain the initial snapshot across the test barrier.
