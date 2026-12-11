@@ -742,6 +742,7 @@ async def overall_leaderboard(
             "id": {"$nin": list(set(user.get("blocked_user_ids") or []))},
             "blocked_user_ids": {"$ne": user["id"]},
         }
+    query["account_deletion_pending"] = {"$ne": True}
     cursor = db.users.find(query, {"_id": 0, "id": 1, "name": 1, "avatar": 1,
                                 "total_wins": 1, "total_plays": 1}).sort("total_wins", -1).limit(limit)
     rows = await cursor.to_list(limit)
@@ -764,6 +765,7 @@ async def game_leaderboard(
             "id": {"$nin": list(set(user.get("blocked_user_ids") or []))},
             "blocked_user_ids": {"$ne": user["id"]},
         })
+    query["account_deletion_pending"] = {"$ne": True}
     users = await db.users.find(
         query,
         {"_id": 0, "id": 1, "name": 1, "avatar": 1, f"stats.{game_id}": 1},
@@ -1254,6 +1256,7 @@ async def weekly_leaderboard(
             "id": {"$in": visible_ids},
             "blocked_user_ids": {"$ne": user["id"]},
         }
+    user_query["account_deletion_pending"] = {"$ne": True}
     users = await db.users.find(user_query, {"_id": 0, "id": 1, "name": 1, "avatar": 1}).to_list(1000)
     name_map = {u["id"]: u for u in users}
     rows = []

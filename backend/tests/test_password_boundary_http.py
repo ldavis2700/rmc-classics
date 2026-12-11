@@ -1946,3 +1946,40 @@ def install_score_update_hook(server, monkeypatch, interleave):
         def __getattr__(self, name):
             return Users() if name == 'users' else getattr(original, name)
     monkeypatch.setattr(server, 'db', Database())
+
+
+@pytest.mark.parametrize("signed_in", [False, True])
+@pytest.mark.parametrize("endpoint", [
+    "/api/games/leaderboard",
+    "/api/games/leaderboard/chess",
+    "/api/games/leaderboard-week",
+])
+def test_leaderboards_hide_pending_deletion_preserve_blocking(server, signed_in, endpoint):
+    async def run():
+        viewer = {"id": "viewer", "blocked_user_ids": ["blocked-by-viewer"]}
+        async def optional_viewer():
+            return viewer if signed_in else None
+        server.app.dependency_overrides[server.get_optional_current_user] = optional_viewer
+        ids = ["active", "pending", "blocked-by-viewer", "blocks-viewer"]
+        for uid in ids:
+            doc = {"id": uid, "name": uid, "total_wins": 1, "total_plays": 1,
+                   "stats": {"chess": {"plays": 1, "wins": 1, "best_score": 10}}}
+            if uid == "pending":
+                doc["account_deletion_pending"] = True
+            if uid == "blocks-viewer":
+                doc["blocked_user_ids"] = ["viewer"]
+            # Active legacy accounts intentionally have no deletion marker.
+            await server.db.users.insert_one(doc)
+            await server.db.game_events.insert_one({
+                "user_id": uid, "game_id": "chess", "won": True,
+                "created_at": server.datetime.now(server.timezone.utc).isoformat(),
+            })
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app),
+                                     base_url="http://test") as client:
+            response = await client.get(endpoint)
+        assert response.status_code == 200, response.text
+        rows = response.json()["rows"]
+        visible = {row.get("user_id", row.get("id")) for row in rows}
+        expected = {"active"} if signed_in else {"active", "blocked-by-viewer", "blocks-viewer"}
+        assert visible == expected
+    asyncio.run(run())
