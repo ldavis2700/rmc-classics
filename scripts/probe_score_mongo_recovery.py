@@ -39,14 +39,14 @@ def main(argv):
         raise ValueError('Expected generated database, phase and strategy')
     name, phase, strategy = argv
     validate_target(URI, name)
-    if phase not in ('before', 'after', 'complete') or strategy not in ('atomic', 'naive', 'unsafe_event'):
+    if phase not in ('before', 'after', 'complete') or strategy not in ('atomic', 'naive', 'unsafe_event', 'embedded_event'):
         raise ValueError('Unknown probe mode')
     from pymongo import MongoClient
     client = MongoClient(URI)
     collection = client[name]['accounts']
-    if strategy == 'unsafe_event':
-        # Negative control only: deterministic IDs prevent duplicates but a
-        # check followed by a separate insert does not serialize with deletion.
+    if strategy in ('unsafe_event', 'embedded_event'):
+        # Compare separate-insert negative control with embedded materialization.
+        # Both intentionally retain the initial snapshot across the test barrier.
         account = collection.find_one({'_id': 'fixture-A', 'deleting': False})
         if not account:
             client.close()
@@ -55,10 +55,19 @@ def main(argv):
         print('READY', flush=True)
         if sys.stdin.readline().strip() != 'continue':
             raise ValueError('Missing isolated test barrier')
-        client[name]['events'].update_one(
-            {'_id': 'fixture-A:round-A'},
-            {'$setOnInsert': {'account_id': 'fixture-A', 'digest': receipt['digest'], 'award': receipt['award']}},
-            upsert=True)
+        if strategy == 'embedded_event':
+            # Alternative probe: materialize within the existing account receipt.
+            # Deletion and the conditional update share one document; no upsert
+            # and no secondary event write can recreate deleted account data.
+            collection.update_one(
+                {'_id': 'fixture-A', 'deleting': False,
+                 'receipts': {'$elemMatch': {'key': 'round-A', 'digest': receipt['digest']}}},
+                {'$set': {'receipts.$.materialized': True}})
+        else:
+            client[name]['events'].update_one(
+                {'_id': 'fixture-A:round-A'},
+                {'$setOnInsert': {'account_id': 'fixture-A', 'digest': receipt['digest'], 'award': receipt['award']}},
+                upsert=True)
         if phase == 'after':
             # Abrupt loss before a compensating post-insert check/cleanup.
             os._exit(77)
@@ -83,4 +92,5 @@ def main(argv):
 
 if __name__ == '__main__':
     main(sys.argv[1:])
+
 

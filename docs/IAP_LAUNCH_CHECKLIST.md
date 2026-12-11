@@ -303,3 +303,16 @@ Two further Mongo cases now extend the same disposable fixture. A child reads th
 The new helper mode is explicitly named `unsafe_event`, lives only in the guarded disposable probe, and is never imported by the API. Child processes have bounded waits and are killed/reaped on failure. Local validation: 53 tests passed and all eight Mongo cases skipped because the local service is unavailable; syntax passed. The earlier six-case hosted result must not be extended to the two new cases.
 
 Next action: inspect the new exact-head hosted result, then use its observed deletion race to evaluate a serialization strategy that survives worker loss without recreating personal event data. Do not integrate a check-then-insert event repair or rely only on eventual cleanup. Actual production database capabilities, privacy cleanup, retention, signed-device/provider and synchronized rollback gates remain open.
+
+
+## 18. Verified deletion-race diagnostic and embedded comparison
+
+On candidate `f87cb56fdded24a5591443bfaec84114c35c04c1`, [run 48772475726, job 149939863104](https://github.com/ldavis2700/rmc-classics/actions/runs/48772475726/job/149939863104) passed 158 focused cases and 336 backend cases without pytest skips, including all eight Mongo subprocess cases. The deterministic event ID prevented duplicate events; the deliberately unsafe read/delete/insert ordering produced the expected orphan after worker exit. This confirms the isolated negative control, not a production incident or a safe repair. Browser acceptance matched the exact candidate; iOS48772476008 and Android48772475659 readiness passed.
+
+The guarded probe now compares an `embedded_event` alternative: conditionally mark the matching receipt materialized inside the existing account document, with active-account/deletion predicates and no upsert. It writes no secondary event collection. Four new database cases cover replay after worker loss, a deletion fence before the update, full account removal before the update, and deletion after materialization. The initial receipt snapshot is deliberately held across the same process barrier used by the unsafe control.
+
+Local check: 53 tests passed and 12 Mongo cases skipped for missing local service; syntax passed before the final comment-only edit. The four new cases require exact-head hosted execution. They must not inherit acceptance from the older eight-case run.
+
+This comparison tests one way to avoid the demonstrated cross-document race; it does not select a production architecture. An embedded boolean is not a complete game event, and the four-receipt synthetic capacity is not viable production retention. Real scoring, bounded replay windows, event queries/leaderboards, archival, indexes, privacy cleanup and migration/rollback must be designed and tested before integration. Never dual-write into the existing event collection and assume the single-document guarantee carries over.
+
+Next action: inspect the four new hosted cases; if they pass, assess an adapter contract for immutable receipt/event payloads and current leaderboard readers, with explicit bounded retention and deletion behavior. Keep the live route and schema unchanged until compatibility and actual host/database evidence support integration.

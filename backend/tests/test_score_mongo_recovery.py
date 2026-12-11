@@ -85,9 +85,9 @@ def test_deleted_account_is_not_recreated_by_restarted_worker(db):
     assert db.accounts.count_documents({}) == 0
 
 
-def event_worker(db, phase, between_read_and_insert=lambda: None):
+def event_worker(db, phase, between_read_and_insert=lambda: None, strategy='unsafe_event'):
     child = subprocess.Popen(
-        [sys.executable, str(SCRIPT), db.name, phase, 'unsafe_event'],
+        [sys.executable, str(SCRIPT), db.name, phase, strategy],
         env={'PATH': os.defpath}, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
         stderr=subprocess.PIPE, text=True)
     try:
@@ -122,4 +122,42 @@ def test_check_then_insert_negative_control_exposes_event_resurrection(db):
     # This assertion detects the known unsafe strategy; it is not acceptance.
     assert db.accounts.count_documents({}) == 0
     assert db.events.count_documents({'account_id': 'fixture-A'}) == 1
+
+
+def test_embedded_materialization_survives_worker_loss_without_extra_award(db):
+    worker(db, 'complete')
+    event_worker(db, 'after', strategy='embedded_event')
+    event_worker(db, 'complete', strategy='embedded_event')
+    account = db.accounts.find_one({'_id': 'fixture-A'})
+    assert account['xp'] == 5
+    assert account['receipts'] == [{'key': 'round-A', 'digest': 'digest-A', 'award': 5, 'materialized': True}]
+    assert db.events.count_documents({}) == 0
+
+
+@pytest.mark.parametrize('remove_account', [False, True])
+def test_embedded_materialization_cannot_pass_deletion_fence(db, remove_account):
+    worker(db, 'complete')
+    def delete_after_worker_read():
+        db.accounts.update_one({'_id': 'fixture-A'}, {'$set': {'deleting': True}})
+        if remove_account:
+            db.accounts.delete_one({'_id': 'fixture-A'})
+    event_worker(db, 'after', delete_after_worker_read, strategy='embedded_event')
+    assert db.events.count_documents({}) == 0
+    account = db.accounts.find_one({'_id': 'fixture-A'})
+    if remove_account:
+        assert account is None
+    else:
+        assert account['xp'] == 5
+        assert all('materialized' not in receipt for receipt in account['receipts'])
+
+
+def test_deletion_after_embedded_materialization_removes_all_evidence(db):
+    worker(db, 'complete')
+    event_worker(db, 'after', strategy='embedded_event')
+    db.accounts.update_one({'_id': 'fixture-A'}, {'$set': {'deleting': True}})
+    db.accounts.delete_one({'_id': 'fixture-A'})
+    worker(db, 'complete')
+    assert db.accounts.count_documents({}) == 0
+    assert db.events.count_documents({}) == 0
+
 
