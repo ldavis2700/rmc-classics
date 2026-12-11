@@ -277,3 +277,84 @@ def test_authenticated_admission_composes_with_atomic_epoch_fence(db, advance_be
         bound.payload_digest, identity.verify_score_admission(
             token, 'fixture-A', round_id, 'chess', key)) == 'expired'
     assert db.accounts.find_one({'_id': 'fixture-A'}) == before
+
+
+@pytest.mark.parametrize('record,epoch,game,status', [
+    (None, 0, 'chess', 'missing'),
+    ({'round_id':'round-A','game':'chess','epoch':0}, 1, 'chess', 'expired'),
+    ({'round_id':'round-A','game':'chess','epoch':1}, 0, 'chess', 'unissued'),
+    ({'round_id':'round-A','game':'chess','epoch':0}, 0, 'gofish', 'conflict'),
+])
+def test_round_recovery_never_mints_missing_or_refreshes_old_admission(db,record,epoch,game,status):
+    db.accounts.update_one({'_id':'fixture-A'}, {'$set':{
+        'acceptance_epoch':epoch, 'round_admissions':[] if record is None else [record]}})
+    before = db.accounts.find_one({'_id':'fixture-A'})
+    def forbidden_signer(*args):
+        pytest.fail('Rejected admission must never be signed')
+    assert p.recover_round_admission(db.accounts,'fixture-A','round-A',game,forbidden_signer) == {'status':status}
+    assert db.accounts.find_one({'_id':'fixture-A'}) == before
+
+
+def test_round_recovery_is_stable_and_delayed_signing_cannot_pass_deletion(db):
+    record = {'round_id':'round-A','game':'chess','epoch':0}
+    db.accounts.update_one({'_id':'fixture-A'}, {'$set':{
+        'acceptance_epoch':0, 'round_admissions':[record]}})
+    before = db.accounts.find_one({'_id':'fixture-A'})
+    calls = []
+    def signer(*args):
+        calls.append(args)
+        return 'synthetic-token'
+    for _ in range(2):
+        assert p.recover_round_admission(db.accounts,'fixture-A','round-A','chess',signer) == {
+            'status':'ready','token':'synthetic-token'}
+    assert calls == [('fixture-A','round-A','chess',0)] * 2
+    assert db.accounts.find_one({'_id':'fixture-A'}) == before
+    def deletion_during_sign(*args):
+        db.accounts.update_one({'_id':'fixture-A'}, {'$set':{'deleting':True}})
+        return signer(*args)
+    assert p.recover_round_admission(db.accounts,'fixture-A','round-A','chess',deletion_during_sign)['status'] == 'ready'
+    # A token prepared from a valid snapshot does not authorize a later write.
+    assert p.commit_epoch(db.accounts,'fixture-A','round-A','digest-A',calls[-1][3]) == 'deleted'
+    assert p.recover_round_admission(db.accounts,'fixture-A','round-A','chess',signer) == {'status':'deleted'}
+    db.accounts.delete_one({'_id':'fixture-A'})
+    assert p.recover_round_admission(db.accounts,'fixture-A','round-A','chess',signer) == {'status':'deleted'}
+    assert db.accounts.count_documents({}) == 0
+
+
+@pytest.mark.parametrize('patch,status', [
+    ({}, 'missing'),
+    ({'acceptance_epoch':True}, 'uninitialized'),
+    ({'acceptance_epoch':-1}, 'uninitialized'),
+    ({'round_admissions':{}}, 'invalid'),
+    ({'round_admissions':[None]}, 'invalid'),
+    ({'round_admissions':[{'round_id':'round-A','game':'chess','epoch':True}]}, 'invalid'),
+    ({'round_admissions':[{'round_id':'round-A','game':'chess','epoch':0}]*2}, 'invalid'),
+])
+def test_invalid_round_snapshots_fail_closed_without_signing(patch,status):
+    class ReadOnlyCollection:
+        def find_one(self, query):
+            assert query == {'_id':'fixture-A','deleting':False}
+            return {'acceptance_epoch':0, **patch}
+    def forbidden_signer(*args):
+        pytest.fail('Invalid or missing record must never be signed')
+    assert p.recover_round_admission(ReadOnlyCollection(),'fixture-A','round-A','chess',forbidden_signer) == {'status':status}
+
+
+def test_round_recovery_preserves_original_fields_and_does_not_retry_signer():
+    class ReadOnlyCollection:
+        def find_one(self, query):
+            return {'acceptance_epoch':7, 'round_admissions':[
+                {'round_id':'round-A','game':'chess','epoch':7}]}
+    calls = []
+    def signer(*args):
+        calls.append(args)
+        return 'fixture-token'
+    assert p.recover_round_admission(ReadOnlyCollection(),'fixture-A','round-A','chess',signer) == {
+        'status':'ready','token':'fixture-token'}
+    assert calls == [('fixture-A','round-A','chess',7)]
+    def failed_signer(*args):
+        calls.append(args)
+        raise RuntimeError('isolated signing failure')
+    with pytest.raises(RuntimeError, match='isolated signing failure'):
+        p.recover_round_admission(ReadOnlyCollection(),'fixture-A','round-A','chess',failed_signer)
+    assert len(calls) == 2

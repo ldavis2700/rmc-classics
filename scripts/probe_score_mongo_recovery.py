@@ -74,6 +74,42 @@ def advance_epoch(collection, account, expected, next_epoch):
         {'$set': {'acceptance_epoch': next_epoch}}).matched_count)
 
 
+
+def recover_round_admission(collection, account, round_id, game, sign_admission):
+    """Read-only disposable probe: recover an existing server-issued round.
+
+    The records must come from trusted server issuance, not a request body.
+    No minting, upsert, epoch refresh, cleanup or key access happens here. The
+    caller supplies its isolated signer. A concurrent deletion/epoch change
+    after this snapshot still MUST be fenced by commit_epoch at the write.
+    This is not a round issuance endpoint or a production persistence schema.
+    """
+    current = collection.find_one({'_id': account, 'deleting': False})
+    if current is None:
+        return {'status': 'deleted'}
+    epoch = current.get('acceptance_epoch')
+    if type(epoch) is not int or not 0 <= epoch <= 2**63 - 1:
+        return {'status': 'uninitialized'}
+    records = current.get('round_admissions', [])
+    if type(records) is not list or any(type(r) is not dict for r in records):
+        return {'status': 'invalid'}
+    matches = [r for r in records if r.get('round_id') == round_id]
+    if not matches:
+        return {'status': 'missing'}
+    if len(matches) != 1:
+        return {'status': 'invalid'}
+    record = matches[0]
+    original_epoch = record.get('epoch')
+    if type(original_epoch) is not int or not 0 <= original_epoch <= 2**63 - 1:
+        return {'status': 'invalid'}
+    if record.get('game') != game:
+        return {'status': 'conflict'}
+    if original_epoch != epoch:
+        return {'status': 'expired' if original_epoch < epoch else 'unissued'}
+    return {'status': 'ready', 'token': sign_admission(
+        account, round_id, game, original_epoch)}
+
+
 def main(argv):
     # No arbitrary URI from env, no .env reads, no server imports.
     if len(argv) != 3:
