@@ -2052,3 +2052,46 @@ def test_game_leaderboard_missing_scores_rank_last_within_equal_wins(server, gam
         assert limited.json()['rows'] == rows[:2]
         assert next(row for row in rows if row['user_id'] == 'score-zero')['best_score'] == 0
     asyncio.run(run())
+
+
+@pytest.mark.parametrize('instant', ['2026-12-11T15:00:00+00:00', '2026-12-14T00:00:00+00:00'])
+@pytest.mark.parametrize('game_filter', [None, 'chess'])
+@pytest.mark.parametrize('signed_in', [False, True])
+def test_weekly_leaderboard_uses_one_clock_and_excludes_future_results(server, monkeypatch, instant, game_filter, signed_in):
+    real_datetime = server.datetime
+    now = real_datetime.fromisoformat(instant)
+    day = now - server.timedelta(days=now.weekday())
+    start = real_datetime(day.year,day.month,day.day,tzinfo=server.timezone.utc)
+    clock_calls = []
+    class RequestClock(real_datetime):
+        @classmethod
+        def now(cls, tz=None):
+            clock_calls.append(tz)
+            # A second clock read can cross a boundary; the request must use one instant.
+            return now if len(clock_calls) == 1 else now + server.timedelta(days=7)
+    monkeypatch.setattr(server, 'datetime', RequestClock)
+    async def run():
+        async def optional_viewer():
+            return {'id':'viewer','blocked_user_ids':[]} if signed_in else None
+        server.app.dependency_overrides[server.get_optional_current_user] = optional_viewer
+        for uid in ['current','old-only','future-only']:
+            await server.db.users.insert_one({'id':uid,'name':uid})
+        fixtures = [
+            ('current','chess',start,True), ('current','chess',now,False),
+            ('current','memory',now,True),
+            ('old-only','chess',start-server.timedelta(microseconds=1),True),
+            ('future-only','chess',now+server.timedelta(microseconds=1),True),
+            ('future-only','chess',start+server.timedelta(days=7),True),
+        ]
+        for uid,game,stamp,won in fixtures:
+            await server.db.game_events.insert_one({'user_id':uid,'game_id':game,
+                'created_at':stamp.isoformat(),'won':won})
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app),base_url='http://test') as client:
+            response = await client.get('/api/games/leaderboard-week',params={} if game_filter is None else {'game_id':game_filter})
+        assert response.status_code == 200
+        result = response.json()
+        assert result['window'] == 'week' and result['since'] == start.isoformat()
+        assert [r['user_id'] for r in result['rows']] == ['current']
+        assert (result['rows'][0]['plays'],result['rows'][0]['wins']) == ((3,2) if game_filter is None else (2,1))
+        assert clock_calls == [server.timezone.utc]
+    asyncio.run(run())

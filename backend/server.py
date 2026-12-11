@@ -1219,8 +1219,9 @@ async def rematch_battle(room_id: str, user: dict = Depends(get_active_user)):
 
 
 # ---------- Weekly leaderboard (from game_events) ----------
-def _week_start_utc() -> datetime:
-    now = datetime.now(timezone.utc)
+def _week_start_utc(now: Optional[datetime] = None) -> datetime:
+    if now is None:
+        now = datetime.now(timezone.utc)
     # Monday as start of week
     d = now - timedelta(days=now.weekday())
     return datetime(d.year, d.month, d.day, tzinfo=timezone.utc)
@@ -1232,8 +1233,10 @@ async def weekly_leaderboard(
     limit: int = Query(default=20, ge=1, le=1000),
     user: Optional[dict] = Depends(get_optional_current_user),
 ):
-    start = _week_start_utc().isoformat()
-    q = {"created_at": {"$gte": start}}
+    now = datetime.now(timezone.utc)
+    start = _week_start_utc(now).isoformat()
+    # Bound both ends using one instant, including across Monday rollover.
+    q = {"created_at": {"$gte": start, "$lte": now.isoformat()}}
     if game_id:
         if game_id not in GAME_IDS:
             raise HTTPException(status_code=400, detail="Unknown game_id")
