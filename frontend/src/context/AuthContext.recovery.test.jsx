@@ -135,12 +135,12 @@ test("score conflict refreshes the rendered balance without retrying the score",
   expect(submitLeaderboardScore).toHaveBeenCalledTimes(1);
 });
 
-test("failed score-conflict refresh preserves account and exposes refresh error", async () => {
+test.each([409, 500, null])("failed score reconciliation (%s) preserves account and exposes refresh error", async status => {
   localStorage.setItem("rmc_token", "fixture-token");
   api.get.mockResolvedValueOnce({ data: { user: { id: "A", freezes_available: 2 } } });
   await render();
   api.get.mockRejectedValueOnce({ response: { status: 503 } });
-  api.post.mockRejectedValueOnce({ response: { status: 409 } });
+  api.post.mockRejectedValueOnce(status ? { response: { status } } : new Error("offline"));
   await act(async () => { expect((await auth.submitScore({ game_id: "chess", score: 1 })).ok).toBe(false); });
   expect(auth.user.freezes_available).toBe(2);
   expect(auth.refreshError).toContain("Unable to refresh");
@@ -149,7 +149,7 @@ test("failed score-conflict refresh preserves account and exposes refresh error"
   expect(submitLeaderboardScore).not.toHaveBeenCalled();
 });
 
-test("late score conflict does not refresh a newly signed-in account", async () => {
+test.each([409, 500, null])("late score failure (%s) does not refresh a newly signed-in account", async status => {
   localStorage.setItem("rmc_token", "fixture-token");
   api.get.mockResolvedValueOnce({ data: { user: { id: "A" } } });
   await render();
@@ -159,14 +159,14 @@ test("late score conflict does not refresh a newly signed-in account", async () 
   api.post.mockResolvedValueOnce({ data: { token: "B-token", user: { id: "B" } } });
   await act(async () => { await auth.login("b", "b", true); });
   api.get.mockClear();
-  await act(async () => { reject({ response: { status: 409 } }); await scoreRequest; });
+  await act(async () => { reject(status ? { response: { status } } : new Error("offline")); await scoreRequest; });
   expect(api.get).not.toHaveBeenCalled();
   expect(auth.user.id).toBe("B");
   expect(localStorage.getItem("rmc_token")).toBe("B-token");
   expect(submitLeaderboardScore).not.toHaveBeenCalled();
 });
 
-test("overlapping score conflicts share one profile refresh after both settle", async () => {
+test.each([409, 500, null])("overlapping score failures (%s) share one profile refresh after both settle", async status => {
   localStorage.setItem("rmc_token", "fixture-token");
   api.get.mockResolvedValueOnce({ data: { user: { id: "A", freezes_available: 2 } } });
   await render();
@@ -178,12 +178,46 @@ test("overlapping score conflicts share one profile refresh after both settle", 
     second = auth.submitScore({ game_id: "chess", score: 1 });
   });
   api.get.mockClear();
-  await act(async () => { rejectFirst({ response: { status: 409 } }); await first; });
+  await act(async () => { rejectFirst(status ? { response: { status } } : new Error("offline")); await first; });
   expect(api.get).not.toHaveBeenCalled();
   api.get.mockResolvedValueOnce({ data: { user: { id: "A", freezes_available: 12 } } });
-  await act(async () => { rejectSecond({ response: { status: 409 } }); await second; });
+  await act(async () => { rejectSecond(status ? { response: { status } } : new Error("offline")); await second; });
   expect(api.get).toHaveBeenCalledTimes(1);
   expect(auth.user.freezes_available).toBe(12);
   expect(api.post).toHaveBeenCalledTimes(2);
+  expect(submitLeaderboardScore).not.toHaveBeenCalled();
+});
+
+
+test.each([500, 503, null])("ambiguous score failure (%s) refreshes totals but does not confirm or resend the round", async status => {
+  localStorage.setItem("rmc_token", "fixture-token");
+  api.get.mockResolvedValueOnce({ data: { user: { id: "A", xp: 0, total_plays: 0 } } });
+  await render();
+  api.get.mockResolvedValueOnce({ data: { user: { id: "A", xp: 5, total_plays: 1 } } });
+  api.post.mockRejectedValueOnce(status ? { response: { status, data: { detail: "Internal error", xp_gained: 999 } } } : new Error("timeout"));
+  let result;
+  await act(async () => { result = await auth.submitScore({ game_id: "chess", score: 1 }); });
+  expect(result).toEqual({ ok: false, uncertain: true, error: "Unable to confirm whether your score was saved. Check your profile before trying again." });
+  expect(auth.user.xp).toBe(5);
+  expect(auth.user.total_plays).toBe(1);
+  expect(api.get).toHaveBeenCalledTimes(2);
+  expect(api.post).toHaveBeenCalledTimes(1);
+  expect(submitLeaderboardScore).not.toHaveBeenCalled();
+  expect(suspendIAP).not.toHaveBeenCalled();
+  expect(localStorage.getItem("rmc_token")).toBe("fixture-token");
+});
+
+test.each([400, 422, 429])("explicit score rejection (%s) does not claim uncertainty or refresh", async status => {
+  localStorage.setItem("rmc_token", "fixture-token");
+  api.get.mockResolvedValueOnce({ data: { user: { id: "A", xp: 0 } } });
+  await render();
+  api.post.mockRejectedValueOnce({ response: { status } });
+  let result;
+  await act(async () => { result = await auth.submitScore({ game_id: "chess", score: 1 }); });
+  expect(result.ok).toBe(false);
+  expect(result.uncertain).toBeUndefined();
+  expect(api.get).toHaveBeenCalledTimes(1);
+  expect(api.post).toHaveBeenCalledTimes(1);
+  expect(auth.user.xp).toBe(0);
   expect(submitLeaderboardScore).not.toHaveBeenCalled();
 });

@@ -1870,8 +1870,8 @@ async function verifyGoFishFailedSaves(browser) {
       const modal = page.getByTestId("share-card-modal");
       await modal.waitFor();
       rounds++;
-      assert.equal(profileReads - readsBefore, mode === "conflict" ? 1 : 0,
-        "Only a score conflict reconciles the profile, exactly once");
+      assert.equal(profileReads - readsBefore, 1,
+        "A conflict or uncertain score failure reconciles the profile exactly once");
       assert.deepEqual(routeErrors, []);
       assert.equal(submissions.length, rounds);
       assert(await modal.getByText("WIN", { exact: true }).isVisible());
@@ -1895,7 +1895,7 @@ async function verifyGoFishFailedSaves(browser) {
     await page.waitForURL(`${base}/library`);
     assert.equal(submissions.length, rounds, "Navigation must not resend rejected scores");
     assert.equal(await page.getByTestId("share-card-modal").count(), 0);
-    console.log("PASS: compiled Go Fish HTTP503/network/409 failures preserve legal win/books, award nothing, submit once, reconcile409 once, leave stored rewards unchanged and reset/navigate safely");
+    console.log("PASS: compiled Go Fish HTTP503/network/409 failures preserve legal win/books, award nothing, submit once, reconcile once, leave stored rewards unchanged and reset/navigate safely");
   } finally {
     await context.close();
     const deleted = await fetch(`${base}/api/auth/account`, { method: "DELETE",

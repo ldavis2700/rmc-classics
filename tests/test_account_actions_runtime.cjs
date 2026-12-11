@@ -53,7 +53,7 @@ for (const action of ['deleteAccount', 'submitScore']) {
     h.reject(new Error('Network failure'));
     assert.equal((await pending).ok, false);
     assert.equal(h.state.token, 'original-token');
-    assert.deepEqual(h.calls, action === 'deleteAccount' ? ['request', 'refresh'] : ['request']);
+    assert.deepEqual(h.calls, ['request', 'refresh']);
   });
 }
 test('current successful deletion still signs out and suspends purchases', async () => {
@@ -142,3 +142,26 @@ test('account change during reconciliation preserves the new account', async () 
   h.gets[0].resolve({data:{user:{xp:40}}});await b;
   assert.equal(h.state.user.xp,99);
 });
+
+for (const failure of [new Error('timeout'), {response:{status:500}}]) {
+  const label = failure.response ? '500' : 'timeout';
+  test(`uncertain ${label} reconciliation cannot replace a newer score batch`, async () => {
+    const h = overlappingHarness(), first = h.actions.submitScore(score);
+    h.posts[0].reject(failure); await tick();
+    assert.equal(h.gets.length, 1);
+    const next = h.actions.submitScore(score);
+    h.posts[1].resolve({data:{user:{xp:60},xp_gained:20}}); await next;
+    h.gets[0].resolve({data:{user:{xp:40}}});
+    const result = await first;
+    assert.equal(result.ok, false); assert.equal(result.uncertain, true);
+    assert.equal(h.state.user.xp, 60); assert.equal(h.posts.length, 2);
+  });
+  test(`uncertain ${label} reconciliation cannot replace a new account`, async () => {
+    const h = overlappingHarness(), first = h.actions.submitScore(score);
+    h.posts[0].reject(failure); await tick();
+    assert.equal(h.gets.length, 1);
+    h.state.token = 'new-account'; h.state.user = {xp:99};
+    h.gets[0].resolve({data:{user:{xp:40}}}); await first;
+    assert.equal(h.state.user.xp, 99); assert.equal(h.posts.length, 1);
+  });
+}

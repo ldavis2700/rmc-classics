@@ -165,9 +165,13 @@ export function AuthProvider({ children }) {
         newly_unlocked_badges: data.newly_unlocked_badges || [],
       };
     } catch (e) {
-      // A rejected compare-and-set means another write changed the profile.
-      // Read the latest balance after the batch settles; never resend a score.
-      if (e.response?.status === 409) batch.reconcile = true;
+      // A transport/server failure may arrive after the score write committed.
+      // Refresh totals after the batch settles, but never infer this round's
+      // outcome from totals or automatically resend a possibly accepted score.
+      const status = e.response?.status;
+      const uncertain = !e.response || (status >= 500 && status < 600);
+      if (status === 409 || uncertain) batch.reconcile = true;
+      if (uncertain) return { ok: false, uncertain: true, error: "Unable to confirm whether your score was saved. Check your profile before trying again." };
       return { ok: false, error: formatApiErrorDetail(e.response?.data?.detail) };
     } finally {
       batch.pending -= 1;
@@ -187,3 +191,4 @@ export function AuthProvider({ children }) {
 export function useAuth() {
   return useContext(AuthContext);
 }
+
