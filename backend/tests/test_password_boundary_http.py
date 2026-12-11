@@ -2016,3 +2016,39 @@ def test_leaderboards_accept_bounded_limits(server, endpoint, limit):
         assert response.status_code == 200
         assert response.json()["rows"] == []
     asyncio.run(run())
+
+
+@pytest.mark.parametrize('game_id', [
+    'memory','snakes','connect4','checkers','rps','crazy8','chess','uno',
+    'ludo','scrabble','dominoes','spades','gofish','oldmaid','jenga',
+])
+@pytest.mark.parametrize('signed_in', [False, True])
+def test_game_leaderboard_missing_scores_rank_last_within_equal_wins(server, game_id, signed_in):
+    async def run():
+        async def optional_viewer():
+            return {'id':'viewer','blocked_user_ids':[]} if signed_in else None
+        server.app.dependency_overrides[server.get_optional_current_user] = optional_viewer
+        fixtures = [
+            ('no-score',2,None), ('score-ten',2,10), ('score-one',2,1),
+            ('score-zero',2,0), ('more-wins',3,None), ('fewer-wins',1,10000),
+        ]
+        for uid,wins,score in fixtures:
+            await server.db.users.insert_one({'id':uid,'name':uid,
+                'stats':{game_id:{'plays':5,'wins':wins,'best_score':score}}})
+        await server.db.users.insert_one({'id':'missing-field','name':'missing-field',
+            'stats':{game_id:{'plays':5,'wins':2}}})
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app),
+                                     base_url='http://test') as client:
+            full = await client.get('/api/games/leaderboard/' + game_id)
+            limited = await client.get('/api/games/leaderboard/' + game_id, params={'limit':2})
+        assert full.status_code == limited.status_code == 200
+        rows = full.json()['rows']
+        expected_scores = (['score-zero','score-one','score-ten'] if game_id == 'memory'
+                           else ['score-ten','score-one','score-zero'])
+        assert [row['user_id'] for row in rows[:4]] == ['more-wins'] + expected_scores
+        assert {row['user_id'] for row in rows[4:6]} == {'no-score','missing-field'}
+        assert all(row['best_score'] is None for row in rows[4:6])
+        assert rows[-1]['user_id'] == 'fewer-wins'
+        assert limited.json()['rows'] == rows[:2]
+        assert next(row for row in rows if row['user_id'] == 'score-zero')['best_score'] == 0
+    asyncio.run(run())

@@ -789,7 +789,8 @@ async def game_leaderboard(
         wins = -r["wins"]
         bs = r["best_score"]
         if bs is None:
-            secondary = float("inf") if direction == "asc" else float("-inf")
+            # Missing scores sort last after either numeric direction is normalized.
+            secondary = float("inf")
         else:
             secondary = bs if direction == "asc" else -bs
         return (wins, secondary)
