@@ -139,7 +139,7 @@ export function AuthProvider({ children }) {
     const token = localStorage.getItem("rmc_token");
     if (!token) return { ok: false, error: "Please sign in first." };
     if (!scoreBatch.current || scoreBatch.current.token !== token || scoreBatch.current.pending === 0) {
-      scoreBatch.current = { token, pending: 0, overlap: false };
+      scoreBatch.current = { token, pending: 0, overlap: false, reconcile: false };
     }
     const batch = scoreBatch.current;
     batch.pending += 1;
@@ -165,10 +165,13 @@ export function AuthProvider({ children }) {
         newly_unlocked_badges: data.newly_unlocked_badges || [],
       };
     } catch (e) {
+      // A rejected compare-and-set means another write changed the profile.
+      // Read the latest balance after the batch settles; never resend a score.
+      if (e.response?.status === 409) batch.reconcile = true;
       return { ok: false, error: formatApiErrorDetail(e.response?.data?.detail) };
     } finally {
       batch.pending -= 1;
-      if (batch.overlap && batch.pending === 0 && localStorage.getItem("rmc_token") === token) {
+      if ((batch.overlap || batch.reconcile) && batch.pending === 0 && localStorage.getItem("rmc_token") === token) {
         await refresh(() => scoreBatch.current === batch && batch.pending === 0);
       }
     }

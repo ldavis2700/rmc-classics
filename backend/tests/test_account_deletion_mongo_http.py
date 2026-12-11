@@ -1,4 +1,4 @@
-"""Authenticated table deletion against CI's disposable loopback MongoDB.
+"""Authenticated deletion and score writes against CI's disposable MongoDB.
 
 Reuses the HTTP acceptance scenarios without substituting in-memory storage.
 Never reads .env or accepts a remote database URI.
@@ -13,6 +13,9 @@ import motor.motor_asyncio
 import pytest
 
 from test_password_boundary_http import (
+    test_score_racing_purchase_preserves_credit,
+    test_score_racing_score_claims_daily_reward_and_freeze_once,
+    test_score_conflict_retry_is_bounded_without_score_side_effects,
     test_deletion_recovery_state_survives_login_and_refresh,
     test_login_rechecks_account_after_initial_lookup,
     test_session_profile_does_not_return_deleted_account,
@@ -62,3 +65,4 @@ def server(monkeypatch):
             mongo.delegate.drop_database(db_name)
         finally:
             mongo.close()
+
