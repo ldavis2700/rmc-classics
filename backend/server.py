@@ -733,7 +733,7 @@ async def challenge_today(user: dict = Depends(get_current_user)):
 
 @api.get("/games/leaderboard")
 async def overall_leaderboard(
-    limit: int = 20,
+    limit: int = Query(default=20, ge=1, le=1000),
     user: Optional[dict] = Depends(get_optional_current_user),
 ):
     query = {}
@@ -752,7 +752,7 @@ async def overall_leaderboard(
 @api.get("/games/leaderboard/{game_id}")
 async def game_leaderboard(
     game_id: str,
-    limit: int = 20,
+    limit: int = Query(default=20, ge=1, le=1000),
     user: Optional[dict] = Depends(get_optional_current_user),
 ):
     if game_id not in GAME_IDS:
@@ -1228,7 +1228,7 @@ def _week_start_utc() -> datetime:
 @api.get("/games/leaderboard-week")
 async def weekly_leaderboard(
     game_id: Optional[str] = None,
-    limit: int = 20,
+    limit: int = Query(default=20, ge=1, le=1000),
     user: Optional[dict] = Depends(get_optional_current_user),
 ):
     start = _week_start_utc().isoformat()

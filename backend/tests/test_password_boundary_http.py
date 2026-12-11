@@ -1983,3 +1983,36 @@ def test_leaderboards_hide_pending_deletion_preserve_blocking(server, signed_in,
         expected = {"active"} if signed_in else {"active", "blocked-by-viewer", "blocks-viewer"}
         assert visible == expected
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("endpoint", [
+    "/api/games/leaderboard", "/api/games/leaderboard/chess", "/api/games/leaderboard-week",
+])
+@pytest.mark.parametrize("limit", ["-1", "0", "1001", "999999999999999999999999999999"])
+def test_leaderboards_reject_invalid_limits_before_database(server, monkeypatch, endpoint, limit):
+    class NoDatabase:
+        name = server.db.name
+        def __getattr__(self, key):
+            raise AssertionError("Invalid limit must not query the database")
+    monkeypatch.setattr(server, "db", NoDatabase())
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app),
+                                     base_url="http://test") as client:
+            response = await client.get(endpoint, params={"limit": limit})
+        assert response.status_code == 422
+        assert any(e["loc"] == ["query", "limit"] for e in response.json()["detail"])
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("endpoint", [
+    "/api/games/leaderboard", "/api/games/leaderboard/chess", "/api/games/leaderboard-week",
+])
+@pytest.mark.parametrize("limit", [None, "1", "20", "1000"])
+def test_leaderboards_accept_bounded_limits(server, endpoint, limit):
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app),
+                                     base_url="http://test") as client:
+            response = await client.get(endpoint, params={} if limit is None else {"limit": limit})
+        assert response.status_code == 200
+        assert response.json()["rows"] == []
+    asyncio.run(run())
