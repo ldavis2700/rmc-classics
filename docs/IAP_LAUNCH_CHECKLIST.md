@@ -265,4 +265,17 @@ Integration acceptance requirements:
 - Define bounded retention and old-key behavior before enabling replay. Silently expiring a key and treating its retry as new permits duplicate awards; fail closed outside the supported window. UUID bounds do not provide storage retention.
 - Preserve legacy-client behavior until a synchronized frontend/backend rollout and rollback is approved. The client creates one ID per logical round and retains it across an explicitly supported recovery; it must not regenerate an ID to bypass conflict or automatically resend uncertain failures.
 
-Next executable action: implement an isolated crash/restart model for atomic progress/receipt plus idempotent event materialization, including concurrent replay and deletion races, before choosing a production persistence integration. This staged helper does not close the duplicate-score defect, enable purchases, establish signed-device/provider acceptance or authorize a migration.
+The isolated crash/restart design model is now recorded in section 15; a production persistence integration is still unimplemented. This staged helper does not close the duplicate-score defect, enable purchases, establish signed-device/provider acceptance or authorize a migration.
+
+
+## 15. Executable recovery design model (December 11, 2026)
+
+`scripts/model_score_recovery.py` and `backend/tests/test_score_recovery_model.py` exercise a proposed recovery contract without a database, network, credentials or server import. This is an executable design model, not an implementation of the current submit endpoint and not a production recovery command.
+
+Local validation: 12 model tests plus the 37 identity tests pass (49 total). Exhaustive enumeration covers all 20 orderings of two three-step workers and all 560 orderings with an additional two-step deletion actor. Replays award once and materialize one event; deletion clears account-linked evidence and prevents a worker retaining an old receipt from recreating an event. Simulated restart tests discard worker state at commit/event/response boundaries. Further cases reject changed-payload reuse, preserve the original award without returning a cached profile, and reject new attempts at capacity without forgetting old keys. Deliberately unsafe duplicate-award and unfenced-event variants violate the tested invariants, demonstrating useful negative controls.
+
+**Required assumptions:** progress plus immutable receipt commit atomically with an active-account check; event materialization is atomic with respect to deletion fencing; an event key is deterministic and unique within the account. These are abstract model transitions, not verified MongoDB capabilities. A check-then-insert sequence across collections is not equivalent. Deep-copying the simulated durable state tests restart semantics, not disk durability or real process crashes. The model is scoped to one account; account separation is covered by the independent identity tests. It does not calculate real XP/challenge/freeze/badge rewards.
+
+The bounded-capacity model deliberately refuses new work rather than silently evicting old receipts. It is not a product-ready retention policy. No replay window, production cap, migration or automatic retry has been selected or activated.
+
+Next executable action: compare these atomicity requirements against a disposable database adapter test that includes actual process interruption and deletion/event races, while keeping the production route disconnected. Retain a failing test for a naïve separate receipt/profile write to expose the crash window. Production integration still requires verified host/database capabilities, retention policy, privacy cleanup and synchronized frontend/backend rollback evidence.
