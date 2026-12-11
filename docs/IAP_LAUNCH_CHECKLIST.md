@@ -205,6 +205,16 @@ The same run passed 15 rendered account-recovery tests and the compiled Go Fish 
 
 The request is not globally idempotent: a network/storage failure after an accepted score write remains a separate recovery concern. Neither database nor browser acceptance establishes signed-device or provider acceptance. Deploy compatible backend writers together; an older writer that lacks the guard can still overwrite a newer balance. Preserve existing synchronized release and rollback gates.
 
+## 12. Accepted score with failed response — isolated diagnostic
+
+Run `python -m pytest -q -s scripts/probe_score_commit_recovery.py` manually with the existing isolated test dependencies. This probe is not part of release acceptance and a passing probe means it completed, not that replay is safe. It never uses live accounts, credentials, provider requests or a real database.
+
+On code candidate `c8a610bf1a5195e5d7548d9ca9d5d282eaca549b`, an injected event-insert failure before storage returned HTTP 500 after one play and five XP were saved, with zero events. An injected failure after event storage returned HTTP 500 with one play, five XP and one event. In both cases, a deliberate identical synthetic replay returned 200 and increased totals to two plays and ten XP. The no-failure control also counted two explicit submissions as two games. These are synthetic observations, not a confirmed production incident.
+
+Repeated authenticated profile reads preserved stored state and revealed committed progress. They cannot prove which logical round committed or repair a missing event. Recovery must not automatically resend the mutation, reverse XP, backfill guessed events or report an uncertain save as definitely rejected. A future request-ID/replay design must bind an identifier to the account and payload, reject mismatched reuse, survive process interruption, preserve deletion/privacy rules and make score/event recovery compatible with the verified production database capabilities. Do not assume transaction support or introduce a production migration before that verification.
+
+Next safe client improvement: reconcile profile after ambiguous transport/server failures while keeping the score result uncertain, preserving current-account/newer-request guards, and never issuing an automatic second POST. Existing HTTP409 handling addresses rejected contention only. None of this establishes exactly-once scoring or closes the provider, signed-device and rollback gates.
+
 ## Launch gate
 
 The channel is ready for customers only when every item above passes. Existing purchase verification does not establish refund handling, provider event delivery, signed-device readiness or proceeds. Every missing item remains unverified; this document does not activate or submit the product.
