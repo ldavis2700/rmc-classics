@@ -39,11 +39,31 @@ def main(argv):
         raise ValueError('Expected generated database, phase and strategy')
     name, phase, strategy = argv
     validate_target(URI, name)
-    if phase not in ('before', 'after', 'complete') or strategy not in ('atomic', 'naive'):
+    if phase not in ('before', 'after', 'complete') or strategy not in ('atomic', 'naive', 'unsafe_event'):
         raise ValueError('Unknown probe mode')
     from pymongo import MongoClient
     client = MongoClient(URI)
     collection = client[name]['accounts']
+    if strategy == 'unsafe_event':
+        # Negative control only: deterministic IDs prevent duplicates but a
+        # check followed by a separate insert does not serialize with deletion.
+        account = collection.find_one({'_id': 'fixture-A', 'deleting': False})
+        if not account:
+            client.close()
+            return
+        receipt = next(r for r in account['receipts'] if r['key'] == 'round-A')
+        print('READY', flush=True)
+        if sys.stdin.readline().strip() != 'continue':
+            raise ValueError('Missing isolated test barrier')
+        client[name]['events'].update_one(
+            {'_id': 'fixture-A:round-A'},
+            {'$setOnInsert': {'account_id': 'fixture-A', 'digest': receipt['digest'], 'award': receipt['award']}},
+            upsert=True)
+        if phase == 'after':
+            # Abrupt loss before a compensating post-insert check/cleanup.
+            os._exit(77)
+        client.close()
+        return
     if phase == 'before':
         os._exit(77)
     if strategy == 'atomic':
@@ -63,3 +83,4 @@ def main(argv):
 
 if __name__ == '__main__':
     main(sys.argv[1:])
+

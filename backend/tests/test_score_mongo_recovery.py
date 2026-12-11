@@ -3,6 +3,7 @@ import importlib.util
 import os
 from pathlib import Path
 import subprocess
+import select
 import sys
 from concurrent.futures import ThreadPoolExecutor
 import uuid
@@ -82,3 +83,43 @@ def test_deleted_account_is_not_recreated_by_restarted_worker(db):
     db.accounts.delete_one({'_id':'fixture-A'})
     worker(db,'complete')
     assert db.accounts.count_documents({}) == 0
+
+
+def event_worker(db, phase, between_read_and_insert=lambda: None):
+    child = subprocess.Popen(
+        [sys.executable, str(SCRIPT), db.name, phase, 'unsafe_event'],
+        env={'PATH': os.defpath}, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE, text=True)
+    try:
+        ready, _, _ = select.select([child.stdout], [], [], 15)
+        assert ready and child.stdout.readline().strip() == 'READY', 'Event worker did not reach barrier'
+        between_read_and_insert()
+        _, stderr = child.communicate('continue\n', timeout=20)
+        assert child.returncode == (77 if phase == 'after' else 0), stderr
+    finally:
+        if child.poll() is None:
+            child.kill()
+        child.communicate()
+
+
+def test_event_identity_deduplicates_replay_without_reawarding_progress(db):
+    worker(db, 'complete')
+    event_worker(db, 'after')
+    event_worker(db, 'complete')
+    assert db.events.count_documents({}) == 1
+    event = db.events.find_one({})
+    assert event['digest'] == 'digest-A' and event['award'] == 5
+    assert db.accounts.find_one({'_id': 'fixture-A'})['xp'] == 5
+
+
+def test_check_then_insert_negative_control_exposes_event_resurrection(db):
+    worker(db, 'complete')
+    def delete_after_worker_read():
+        db.accounts.update_one({'_id': 'fixture-A'}, {'$set': {'deleting': True}})
+        db.events.delete_many({'account_id': 'fixture-A'})
+        db.accounts.delete_one({'_id': 'fixture-A'})
+    event_worker(db, 'after', delete_after_worker_read)
+    # This assertion detects the known unsafe strategy; it is not acceptance.
+    assert db.accounts.count_documents({}) == 0
+    assert db.events.count_documents({'account_id': 'fixture-A'}) == 1
+
