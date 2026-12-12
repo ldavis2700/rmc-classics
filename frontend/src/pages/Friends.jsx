@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import { UserPlus, Swords, Trash2, Users, Flag, Ban } from "lucide-react";
 import { toast } from "sonner";
@@ -10,20 +10,28 @@ export default function Friends() {
   const [email, setEmail] = useState("");
   const [loading, setLoading] = useState(true);
   const [adding, setAdding] = useState(false);
+  const listSession = useRef(null);
 
   const load = () => {
+    const scope = listSession.current;
+    if (!scope?.active) return;
+    const version = ++scope.version;
+    const token = localStorage.getItem("rmc_token");
+    const isCurrent = () => scope.active && listSession.current === scope && scope.version === version && localStorage.getItem("rmc_token") === token;
     setLoading(true);
     api
       .get("/friends")
-      .then((res) => setFriends(res.data.friends || []))
-      .catch(() => setFriends([]))
-      .finally(() => setLoading(false));
+      .then((res) => { if (isCurrent()) setFriends(res.data.friends || []); })
+      .catch(() => { if (isCurrent()) setFriends([]); })
+      .finally(() => { if (isCurrent()) setLoading(false); });
   };
 
   useEffect(() => {
+    const scope = { active: true, version: 0 };
+    listSession.current = scope;
     load();
     const t = setInterval(load, 20000);
-    return () => clearInterval(t);
+    return () => { scope.active = false; clearInterval(t); };
   }, []);
 
   const addFriend = async (e) => {
@@ -47,6 +55,9 @@ export default function Friends() {
     sfx.click();
     try {
       await api.delete(`/friends/${id}`);
+      // Discard snapshots requested before this confirmed list mutation.
+      if (listSession.current) listSession.current.version += 1;
+      setLoading(false);
       setFriends((f) => f.filter((x) => x.id !== id));
     } catch (e) {
       toast.error("Couldn't remove");
@@ -87,6 +98,8 @@ export default function Friends() {
         toast.error("Unable to confirm this player was blocked. Their blocking status is unverified.");
         return;
       }
+      if (listSession.current) listSession.current.version += 1;
+      setLoading(false);
       setFriends((current) => current.filter((x) => x.id !== friend.id));
       toast.success("User blocked and removed from your view.");
     } catch (err) {
