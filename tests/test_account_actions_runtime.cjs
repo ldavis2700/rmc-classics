@@ -235,3 +235,36 @@ for (const nextState of ['new score batch', 'new account']) {
     assert.equal(h.posts.length, nextState === 'new score batch' ? 2 : 1);
   });
 }
+
+for (const [label, fields] of [
+  ['string XP', {xp_gained:'20'}], ['object XP', {xp_gained:{amount:20}}],
+  ['negative XP', {xp_gained:-1}], ['fractional XP', {xp_gained:1.5}],
+  ['nonfinite XP', {xp_gained:Infinity}], ['null XP', {xp_gained:null}],
+  ['string challenge flag', {challenge_completed:'false'}],
+  ['numeric freeze flag', {freeze_used:1}], ['null freeze flag', {freeze_used:null}],
+  ['string badges', {newly_unlocked_badges:'first_win'}],
+  ['object badges', {newly_unlocked_badges:{length:1}}],
+  ['null badges', {newly_unlocked_badges:null}],
+  ['null badge entry', {newly_unlocked_badges:[null]}],
+  ['missing badge fields', {newly_unlocked_badges:[{id:'first_win'}]}],
+  ['object badge label', {newly_unlocked_badges:[{id:'first_win',name:{text:'Win'},desc:'Win',icon:'X',color:'#FFFFFF'}]}],
+]) {
+  test('malformed score award: ' + label + ' does not reach profile or leaderboard', async () => {
+    const h = harness(), pending = h.actions.submitScore(score);
+    h.resolve({data:{user:{id:'original-user',xp:120},...fields}});
+    const result = await pending;
+    assert.equal(result.ok, false); assert.equal(result.uncertain, true);
+    assert.equal(h.state.user.id, 'original-user'); assert.equal(h.state.user.xp, undefined);
+    assert.deepEqual(h.calls, ['request','refresh']);
+  });
+}
+test('valid score award metadata is preserved including zero and false values', async () => {
+  const h = harness(), pending = h.actions.submitScore(score);
+  const badge = {id:'first_win',name:'First Blood',desc:'Win your first game',icon:'X',color:'#FF479A'};
+  h.resolve({data:{user:{id:'original-user'},xp_gained:0,challenge_completed:false,freeze_used:false,newly_unlocked_badges:[badge]}});
+  const result = await pending;
+  assert.equal(result.ok,true); assert.equal(result.xp_gained,0);
+  assert.equal(result.challenge_completed,false); assert.equal(result.freeze_used,false);
+  assert.deepEqual(result.newly_unlocked_badges,[badge]);
+  assert.deepEqual(h.calls,['request','user','leaderboard']);
+});

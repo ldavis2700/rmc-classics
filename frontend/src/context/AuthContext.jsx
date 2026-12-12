@@ -182,6 +182,15 @@ export function AuthProvider({ children }) {
         // The write may have completed: reconcile once, never resend it automatically.
         throw new Error("Unconfirmed score submission");
       }
+      const invalidAwards =
+        (data.xp_gained !== undefined && (!Number.isSafeInteger(data.xp_gained) || data.xp_gained < 0)) ||
+        ["challenge_completed", "freeze_used"].some(key => data[key] !== undefined && typeof data[key] !== "boolean") ||
+        (data.newly_unlocked_badges !== undefined && (
+          !Array.isArray(data.newly_unlocked_badges) ||
+          data.newly_unlocked_badges.some(badge => !badge || typeof badge !== "object" || Array.isArray(badge) ||
+            ["id", "name", "desc", "icon", "color"].some(key => typeof badge[key] !== "string") || !badge.id.trim())
+        ));
+      if (invalidAwards) throw new Error("Unconfirmed score awards");
       setRefreshError(null);
       // Concurrent responses are snapshots with no server revision ordering.
       // Reconcile the profile once the batch settles instead of guessing by arrival.

@@ -227,6 +227,9 @@ test.each([
   ["HTML shell", "<html>RMC CLASSICS</html>"],
   ["missing player", {}],
   ["invalid player identity", { user: { id: " " } }],
+  ["object XP", { user: { id: "A" }, xp_gained: { amount: 20 } }],
+  ["string challenge flag", { user: { id: "A" }, challenge_completed: "false" }],
+  ["string badges", { user: { id: "A" }, newly_unlocked_badges: "first_win" }],
 ])("malformed score acknowledgement (%s) reconciles the profile without confirming or resending", async (_label, data) => {
   localStorage.setItem("rmc_token", "fixture-token");
   api.get.mockResolvedValueOnce({ data: { user: { id: "A", xp: 0, total_plays: 0 } } });
