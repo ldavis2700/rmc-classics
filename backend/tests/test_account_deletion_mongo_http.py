@@ -34,6 +34,7 @@ from test_password_boundary_http import (
     test_friend_add_rejects_pending_deletion_without_writes,
     test_friend_add_respects_blocks_before_and_during_writes,
     test_authenticated_friend_retry_after_uncertain_write,
+    test_staged_block_audit_materialization_recovers_without_duplicates,
 )
 
 

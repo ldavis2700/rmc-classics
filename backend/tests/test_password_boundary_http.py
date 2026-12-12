@@ -2292,3 +2292,55 @@ def test_authenticated_friend_retry_after_uncertain_write(server, monkeypatch, f
                 assert user.get('blocked_user_ids', []) == ([ids[1 - i]] if i == blocker else [])
             assert await original.users.find_one({'id': ids[2]}) == unrelated
     asyncio.run(run())
+
+
+@pytest.mark.parametrize('failure', [None, 'before', 'after'])
+@pytest.mark.parametrize('deleted_role', [None, 'reporter_user_id', 'reported_user_id'])
+def test_staged_block_audit_materialization_recovers_without_duplicates(server, monkeypatch, failure, deleted_role):
+    from block_audit_recovery import retain_block_audit_once
+    from pymongo.errors import AutoReconnect
+    async def run():
+        original = server.db
+        for uid in ['actor', 'target']:
+            await original.users.insert_one({'id': uid})
+        report = {'id': str(uuid.uuid4()), 'reporter_user_id': 'actor',
+            'reported_user_id': 'target', 'context': 'block', 'status': 'open',
+            'reason': 'Synthetic block', 'created_at': '2026-12-12T00:00:00+00:00'}
+        calls = 0
+        class Reports:
+            def __getattr__(self, name): return getattr(original.safety_reports, name)
+            async def update_one(self, query, update, *args, **kwargs):
+                nonlocal calls
+                if '$setOnInsert' in update:
+                    calls += 1
+                    if calls == 1 and failure:
+                        if failure == 'after':
+                            await original.safety_reports.update_one(query, update, *args, **kwargs)
+                        raise AutoReconnect('synthetic audit acknowledgment failure')
+                return await original.safety_reports.update_one(query, update, *args, **kwargs)
+        class Database:
+            safety_reports = Reports()
+            def __getattr__(self, name): return getattr(original, name)
+        db = Database()
+        if failure:
+            with pytest.raises(AutoReconnect):
+                await retain_block_audit_once(db, report, server._deleted_account_ref)
+        if deleted_role:
+            await original.users.delete_one({'id': report[deleted_role]})
+        results = await asyncio.gather(*[retain_block_audit_once(db, deepcopy(report), server._deleted_account_ref) for _ in range(16)])
+        assert results == [report['id']] * 16
+        assert await original.safety_reports.count_documents({}) == 1
+        stored = await original.safety_reports.find_one({'id': report['id']})
+        assert stored['created_at'] == report['created_at']
+        if deleted_role:
+            assert stored[deleted_role] == server._deleted_account_ref(report[deleted_role])
+        await original.safety_reports.update_one({'id': report['id']}, {'$set': {'status': 'resolved', 'resolution_note': 'Keep decision'}})
+        before = await original.safety_reports.find_one({'id': report['id']})
+        await retain_block_audit_once(db, report, server._deleted_account_ref)
+        assert await original.safety_reports.find_one({'id': report['id']}) == before
+        # A different block event retains separate history.
+        other = dict(report, id=str(uuid.uuid4()))
+        await retain_block_audit_once(db, other, server._deleted_account_ref)
+        assert await original.safety_reports.count_documents({}) == 2
+        assert report['reporter_user_id'] == 'actor' and report['reported_user_id'] == 'target'
+    asyncio.run(run())
