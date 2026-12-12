@@ -35,6 +35,9 @@ from test_password_boundary_http import (
     test_friend_add_respects_blocks_before_and_during_writes,
     test_authenticated_friend_retry_after_uncertain_write,
     test_staged_block_audit_materialization_recovers_without_duplicates,
+    test_staged_block_audit_rejects_invalid_payload_before_write,
+    test_staged_block_audit_rejects_identity_conflict_without_changes,
+    test_staged_block_audit_deletion_during_materialization,
 )
 
 

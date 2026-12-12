@@ -5,11 +5,26 @@ for retries. This helper alone cannot recover the route's missing audit intent.
 No provider access, background worker, migration or new index is introduced.
 """
 from copy import deepcopy
+from datetime import datetime
 from uuid import UUID
 from pymongo.errors import DuplicateKeyError
 
 
 async def retain_block_audit_once(db, report, deleted_ref):
+    fields = {'id', 'reporter_user_id', 'reported_user_id', 'context',
+              'status', 'reason', 'created_at'}
+    if not isinstance(report, dict) or set(report) != fields:
+        raise ValueError('Requires the original block audit payload')
+    if any(not isinstance(report[field], str) or not report[field].strip() for field in fields):
+        raise ValueError('Block audit fields must be nonempty strings')
+    if report['status'] != 'open':
+        raise ValueError('Recovered intent must retain its original open status')
+    try:
+        created_at = datetime.fromisoformat(report['created_at'])
+    except ValueError as exc:
+        raise ValueError('Invalid original audit timestamp') from exc
+    if created_at.tzinfo is None or created_at.utcoffset() is None:
+        raise ValueError('Original audit timestamp must include a timezone')
     report_id = report.get('id')
     parsed = UUID(report_id)
     if str(parsed) != report_id or parsed.version != 4 or report.get('context') != 'block':

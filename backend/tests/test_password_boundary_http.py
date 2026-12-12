@@ -2344,3 +2344,86 @@ def test_staged_block_audit_materialization_recovers_without_duplicates(server, 
         assert await original.safety_reports.count_documents({}) == 2
         assert report['reporter_user_id'] == 'actor' and report['reported_user_id'] == 'target'
     asyncio.run(run())
+
+
+@pytest.mark.parametrize('change', [
+    {'id': None}, {'id': 42}, {'id': 'not-a-uuid'},
+    {'reporter_user_id': None}, {'reported_user_id': []},
+    {'reporter_user_id': ''}, {'status': 'resolved'},
+    {'context': 'profile'}, {'created_at': 'invalid'},
+    {'created_at': '2026-12-12T00:00:00'},
+    {'reason': None}, {'_id': 'override'}, {'resolution_note': 'injected'},
+])
+def test_staged_block_audit_rejects_invalid_payload_before_write(server, change):
+    from block_audit_recovery import retain_block_audit_once
+    async def run():
+        report = {'id': str(uuid.uuid4()), 'reporter_user_id': 'actor',
+            'reported_user_id': 'target', 'context': 'block', 'status': 'open',
+            'reason': 'Synthetic block', 'created_at': '2026-12-12T00:00:00+00:00'}
+        report.update(change)
+        with pytest.raises(ValueError):
+            await retain_block_audit_once(server.db, report, server._deleted_account_ref)
+        assert await server.db.safety_reports.count_documents({}) == 0
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('field', ['reporter_user_id', 'reported_user_id'])
+def test_staged_block_audit_rejects_identity_conflict_without_changes(server, field):
+    from block_audit_recovery import retain_block_audit_once
+    async def run():
+        for uid in ['actor', 'target', 'other']:
+            await server.db.users.insert_one({'id': uid})
+        report = {'id': str(uuid.uuid4()), 'reporter_user_id': 'actor',
+            'reported_user_id': 'target', 'context': 'block', 'status': 'open',
+            'reason': 'Synthetic block', 'created_at': '2026-12-12T00:00:00+00:00'}
+        await retain_block_audit_once(server.db, report, server._deleted_account_ref)
+        before = await server.db.safety_reports.find({}).to_list(10)
+        with pytest.raises(ValueError):
+            await retain_block_audit_once(server.db, dict(report, **{field: 'other'}), server._deleted_account_ref)
+        assert await server.db.safety_reports.find({}).to_list(10) == before
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('field', ['reporter_user_id', 'reported_user_id'])
+@pytest.mark.parametrize('phase', ['before_upsert', 'after_upsert'])
+def test_staged_block_audit_deletion_during_materialization(server, monkeypatch, field, phase):
+    from block_audit_recovery import retain_block_audit_once
+    async def run():
+        original = server.db
+        for uid in ['actor', 'target']:
+            await original.users.insert_one({'id': uid})
+        report = {'id': str(uuid.uuid4()), 'reporter_user_id': 'actor',
+            'reported_user_id': 'target', 'context': 'block', 'status': 'open',
+            'reason': 'Synthetic block', 'created_at': '2026-12-12T00:00:00+00:00'}
+        entered, resume = asyncio.Event(), asyncio.Event()
+        class Reports:
+            def __getattr__(self, name): return getattr(original.safety_reports, name)
+            async def update_one(self, query, update, *args, **kwargs):
+                if '$setOnInsert' in update:
+                    if phase == 'after_upsert':
+                        result = await original.safety_reports.update_one(query, update, *args, **kwargs)
+                    entered.set()
+                    await asyncio.wait_for(resume.wait(), 5)
+                    if phase == 'after_upsert': return result
+                return await original.safety_reports.update_one(query, update, *args, **kwargs)
+        class Database:
+            safety_reports = Reports()
+            def __getattr__(self, name): return getattr(original, name)
+        task = asyncio.create_task(retain_block_audit_once(Database(), report, server._deleted_account_ref))
+        try:
+            await asyncio.wait_for(entered.wait(), 5)
+            uid = report[field]
+            # Reproduce the deletion fence, audit sweep and account removal order.
+            await original.users.update_one({'id': uid}, {'$set': {'account_deletion_pending': True}})
+            flag = 'reporter_user_deleted' if field == 'reporter_user_id' else 'reported_user_deleted'
+            await original.safety_reports.update_many({field: uid}, {'$set': {field: server._deleted_account_ref(uid), flag: True}})
+            await original.users.delete_one({'id': uid})
+        finally:
+            resume.set()
+        assert await asyncio.wait_for(task, 5) == report['id']
+        stored = await original.safety_reports.find_one({'id': report['id']})
+        assert stored[field] == server._deleted_account_ref(uid) and stored[flag] is True
+        assert await original.safety_reports.count_documents({field: uid}) == 0
+        await retain_block_audit_once(original, report, server._deleted_account_ref)
+        assert await original.safety_reports.find_one({'id': report['id']}) == stored
+    asyncio.run(run())
