@@ -123,7 +123,11 @@ function OnlineTable({ roomId }) {
     const scope = actionSession.current;
     if (!scope?.active || scope.busy) return;
     scope.busy = true; setBusy(true);
-    try { await api.post("/safety/report", { reported_user_id: report.id, reason: reason.trim(), context: "battle" }, { timeout: 12000, signal: scope.controller.signal }); if (!isActionCurrent(scope)) return; toast.success("Report received."); setReport(null); setReason(""); }
+    try { const { data } = await api.post("/safety/report", { reported_user_id: report.id, reason: reason.trim(), context: "battle" }, { timeout: 12000, signal: scope.controller.signal }); if (!isActionCurrent(scope)) return;
+      if (!data || typeof data !== "object" || Array.isArray(data) || data.ok !== true || typeof data.report_id !== "string" || !data.report_id.trim()) {
+        toast.error("Unable to confirm your report was received. Your text is preserved; please check before sending again."); return;
+      }
+      toast.success("Report received."); setReport(null); setReason(""); }
     catch (e) { if (isActionCurrent(scope)) toast.error(formatApiErrorDetail(e.response?.data?.detail)); }
     finally { scope.busy = false; if (isActionCurrent(scope)) setBusy(false); }
   };
@@ -131,7 +135,11 @@ function OnlineTable({ roomId }) {
     const scope = actionSession.current;
     if (!scope?.active || scope.busy || !window.confirm(`Block ${member.name}? This table will close and you won’t be matched together again.`)) return;
     scope.busy = true; setBusy(true);
-    try { await api.post(`/safety/block/${member.id}`, {}, { timeout: 12000, signal: scope.controller.signal }); if (!isActionCurrent(scope)) return; toast.success("Player blocked."); navigate("/tables"); }
+    try { const { data } = await api.post(`/safety/block/${member.id}`, {}, { timeout: 12000, signal: scope.controller.signal }); if (!isActionCurrent(scope)) return;
+      if (!data || typeof data !== "object" || Array.isArray(data) || data.ok !== true || data.blocked_user_id !== member.id) {
+        toast.error("Unable to confirm this player was blocked. You can leave the table while checking."); return;
+      }
+      toast.success("Player blocked."); navigate("/tables"); }
     catch (e) { if (isActionCurrent(scope)) toast.error(formatApiErrorDetail(e.response?.data?.detail)); }
     finally { scope.busy = false; if (isActionCurrent(scope)) setBusy(false); }
   };
