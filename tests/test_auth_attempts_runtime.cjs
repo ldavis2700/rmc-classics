@@ -125,3 +125,29 @@ for (const action of ['login', 'register']) {
     assert.deepEqual(h.configured, ['suspend']);
   });
 }
+
+for (const action of ['login', 'register']) {
+  for (const [label, data] of [
+    ['HTML shell', '<!doctype html><html>RMC CLASSICS</html>'],
+    ['null', null], ['empty object', {}], ['array', []],
+    ['missing token', {user:{id:'new'}}],
+    ['blank token', {token:'   ',user:{id:'new'}}],
+    ['numeric token', {token:123,user:{id:'new'}}],
+    ['missing user', {token:'new-token'}],
+    ['array user', {token:'new-token',user:[]}],
+    ['blank user id', {token:'new-token',user:{id:' '}}],
+    ['numeric user id', {token:'new-token',user:{id:1}}],
+  ]) {
+    test(action + ' rejects ' + label + ' without changing the existing session', async () => {
+      const h = harness();
+      h.state.token = 'existing-token'; h.state.user = {id:'existing'};
+      const pending = h.actions[action]('fixture');
+      h.requests[0].resolve({data});
+      assert.equal((await pending).ok, false);
+      assert.equal(h.state.token, 'existing-token');
+      assert.equal(h.state.user.id, 'existing');
+      assert.deepEqual(h.configured, []);
+      assert.equal(h.requests.length, 1);
+    });
+  }
+}

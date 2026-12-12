@@ -28,6 +28,12 @@ export function AuthProvider({ children }) {
       const { data } = await api.get("/auth/me");
       // Ignore responses belonging to an account that has since signed out or changed.
       if (attempt !== refreshAttempt.current || localStorage.getItem("rmc_token") !== token || !stillCurrent()) return;
+      if (!data || typeof data !== "object" || Array.isArray(data) ||
+          !data.user || typeof data.user !== "object" || Array.isArray(data.user) ||
+          typeof data.user.id !== "string" || !data.user.id.trim()) {
+        // Malformed server responses do not prove the existing token expired.
+        throw new Error("Invalid account response");
+      }
       setRefreshError(null);
       setUser(data.user);
       if (data.user?.account_deletion_pending) suspendIAP();
@@ -64,6 +70,14 @@ export function AuthProvider({ children }) {
         accepted_terms: acceptedTerms,
       });
       if (attempt !== authAttempt.current) return { ok: false, error: "Sign-in attempt superseded." };
+      // A static-host fallback can return HTML with HTTP 200. Validate the
+      // complete auth response before replacing an existing session.
+      if (!data || typeof data !== "object" || Array.isArray(data) ||
+          typeof data.token !== "string" || !data.token.trim() ||
+          !data.user || typeof data.user !== "object" || Array.isArray(data.user) ||
+          typeof data.user.id !== "string" || !data.user.id.trim()) {
+        return { ok: false, error: "Unable to verify sign-in. Please try again later." };
+      }
       localStorage.setItem("rmc_token", data.token);
       setRefreshError(null);
       setUser(data.user);
@@ -88,6 +102,14 @@ export function AuthProvider({ children }) {
         accepted_terms: acceptedTerms,
       });
       if (attempt !== authAttempt.current) return { ok: false, error: "Sign-in attempt superseded." };
+      // A static-host fallback can return HTML with HTTP 200. Validate the
+      // complete auth response before replacing an existing session.
+      if (!data || typeof data !== "object" || Array.isArray(data) ||
+          typeof data.token !== "string" || !data.token.trim() ||
+          !data.user || typeof data.user !== "object" || Array.isArray(data.user) ||
+          typeof data.user.id !== "string" || !data.user.id.trim()) {
+        return { ok: false, error: "Unable to verify sign-in. Please try again later." };
+      }
       localStorage.setItem("rmc_token", data.token);
       setRefreshError(null);
       setUser(data.user);

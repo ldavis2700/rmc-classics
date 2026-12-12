@@ -128,3 +128,17 @@ test('pending deletion refresh suspends purchases and retains recovery session',
   assert.equal(h.state.user.account_deletion_pending, true);
   assert.deepEqual(h.calls, ['user', 'suspend']);
 });
+
+for (const data of ['<!doctype html><html>RMC</html>', null, {}, [], {user:[]}, {user:{id:' '}}, {user:{id:1}}]) {
+  for (const existing of [null, {id:'current'}]) {
+    test('malformed refresh preserves credentials and existing profile: ' + JSON.stringify([data, existing]), async () => {
+      const h = harness(); h.state.user = existing;
+      const pending = h.refresh(); h.resolve({data}); await pending;
+      assert.equal(h.state.token, 'old-token');
+      assert.equal(h.state.user, existing);
+      assert.equal(h.state.loading, false);
+      assert.match(h.state.refreshError, /Unable to refresh/);
+      assert.deepEqual(h.calls, []);
+    });
+  }
+}

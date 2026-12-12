@@ -91,7 +91,7 @@ test('overlapping scores cannot roll profile back when responses arrive out of o
 });
 
 function overlappingHarness() {
-  const posts = [], gets = [], state = { token: 'original', user: { xp: 0 } };
+  const posts = [], gets = [], state = { token: 'original', user: { id: 'player', xp: 0 } };
   const refreshStart = source.indexOf('  const refresh = useCallback');
   const refreshEnd = source.indexOf('\n  useEffect(', refreshStart);
   const actions = vm.runInNewContext(`${source.slice(refreshStart, refreshEnd)}\n${source.slice(start, end)}\n({submitScore})`, {
@@ -112,34 +112,34 @@ const tick = () => new Promise(resolve => setImmediate(resolve));
 test('overlap reconciles once even when one score request fails', async () => {
   const h = overlappingHarness(), a = h.actions.submitScore(score), b = h.actions.submitScore(score);
   h.posts[0].reject(new Error('offline')); assert.equal((await a).ok, false);
-  h.posts[1].resolve({data:{user:{xp:20},xp_gained:20}}); await tick();
+  h.posts[1].resolve({data:{user:{id:'player',xp:20},xp_gained:20}}); await tick();
   assert.equal(h.gets.length, 1); assert.equal(h.state.user.xp, 0);
-  h.gets[0].resolve({data:{user:{xp:20}}}); assert.equal((await b).ok, true);
+  h.gets[0].resolve({data:{user:{id:'player',xp:20}}}); assert.equal((await b).ok, true);
   assert.equal(h.state.user.xp,20); assert.equal(h.posts.length,2);
 });
 test('old reconciliation cannot replace a subsequent score batch', async () => {
   const h = overlappingHarness(), a = h.actions.submitScore(score), b = h.actions.submitScore(score);
-  h.posts[0].resolve({data:{user:{xp:20}}}); await a;
-  h.posts[1].resolve({data:{user:{xp:40}}}); await tick();
+  h.posts[0].resolve({data:{user:{id:'player',xp:20}}}); await a;
+  h.posts[1].resolve({data:{user:{id:'player',xp:40}}}); await tick();
   const c = h.actions.submitScore(score);
-  h.posts[2].resolve({data:{user:{xp:60}}}); await c;
-  h.gets[0].resolve({data:{user:{xp:40}}}); await b;
+  h.posts[2].resolve({data:{user:{id:'player',xp:60}}}); await c;
+  h.gets[0].resolve({data:{user:{id:'player',xp:40}}}); await b;
   assert.equal(h.state.user.xp,60);
 });
 test('failed reconciliation preserves existing profile and surfaces retry state', async () => {
   const h = overlappingHarness(), a = h.actions.submitScore(score), b = h.actions.submitScore(score);
-  h.posts[0].resolve({data:{user:{xp:20},xp_gained:20}}); await a;
-  h.posts[1].resolve({data:{user:{xp:40},xp_gained:20}}); await tick();
+  h.posts[0].resolve({data:{user:{id:'player',xp:20},xp_gained:20}}); await a;
+  h.posts[1].resolve({data:{user:{id:'player',xp:40},xp_gained:20}}); await tick();
   h.gets[0].reject(new Error('offline'));
   assert.equal((await b).xp_gained,20); assert.equal(h.state.user.xp,0);
   assert.match(h.state.error,/Unable to refresh/); assert.equal(h.posts.length,2);
 });
 test('account change during reconciliation preserves the new account', async () => {
   const h = overlappingHarness(), a = h.actions.submitScore(score), b = h.actions.submitScore(score);
-  h.posts[0].resolve({data:{user:{xp:20}}}); await a;
-  h.posts[1].resolve({data:{user:{xp:40}}}); await tick();
+  h.posts[0].resolve({data:{user:{id:'player',xp:20}}}); await a;
+  h.posts[1].resolve({data:{user:{id:'player',xp:40}}}); await tick();
   h.state.token='new';h.state.user={xp:99};
-  h.gets[0].resolve({data:{user:{xp:40}}});await b;
+  h.gets[0].resolve({data:{user:{id:'player',xp:40}}});await b;
   assert.equal(h.state.user.xp,99);
 });
 
@@ -150,8 +150,8 @@ for (const failure of [new Error('timeout'), {response:{status:500}}]) {
     h.posts[0].reject(failure); await tick();
     assert.equal(h.gets.length, 1);
     const next = h.actions.submitScore(score);
-    h.posts[1].resolve({data:{user:{xp:60},xp_gained:20}}); await next;
-    h.gets[0].resolve({data:{user:{xp:40}}});
+    h.posts[1].resolve({data:{user:{id:'player',xp:60},xp_gained:20}}); await next;
+    h.gets[0].resolve({data:{user:{id:'player',xp:40}}});
     const result = await first;
     assert.equal(result.ok, false); assert.equal(result.uncertain, true);
     assert.equal(h.state.user.xp, 60); assert.equal(h.posts.length, 2);
@@ -161,7 +161,7 @@ for (const failure of [new Error('timeout'), {response:{status:500}}]) {
     h.posts[0].reject(failure); await tick();
     assert.equal(h.gets.length, 1);
     h.state.token = 'new-account'; h.state.user = {xp:99};
-    h.gets[0].resolve({data:{user:{xp:40}}}); await first;
+    h.gets[0].resolve({data:{user:{id:'player',xp:40}}}); await first;
     assert.equal(h.state.user.xp, 99); assert.equal(h.posts.length, 1);
   });
 }
