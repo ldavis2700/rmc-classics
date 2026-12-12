@@ -1,30 +1,58 @@
-import { createContext, useContext, useEffect, useState, useCallback } from "react";
+import { createContext, useContext, useEffect, useState, useCallback, useRef } from "react";
 import api, { formatApiErrorDetail } from "@/lib/api";
 import { signInGameCenter, submitLeaderboardScore } from "@/lib/gameCenter";
-import { configureIAP } from "@/lib/iap";
+import { configureIAP, suspendIAP } from "@/lib/iap";
 
 const AuthContext = createContext(null);
 
 export function AuthProvider({ children }) {
   const [user, setUser] = useState(null);
   const [loading, setLoading] = useState(true);
+  const authAttempt = useRef(0);
+  const scoreBatch = useRef(null);
+  const refreshAttempt = useRef(0);
+  const [refreshError, setRefreshError] = useState(null);
 
-  const refresh = useCallback(async () => {
+  const refresh = useCallback(async (isCurrent = () => true) => {
+    const attempt = ++refreshAttempt.current;
+    const stillCurrent = typeof isCurrent === "function" ? isCurrent : () => true;
     const token = localStorage.getItem("rmc_token");
     if (!token) {
+      setRefreshError(null);
+      suspendIAP();
       setUser(null);
       setLoading(false);
       return;
     }
     try {
       const { data } = await api.get("/auth/me");
+      // Ignore responses belonging to an account that has since signed out or changed.
+      if (attempt !== refreshAttempt.current || localStorage.getItem("rmc_token") !== token || !stillCurrent()) return;
+      if (!data || typeof data !== "object" || Array.isArray(data) ||
+          !data.user || typeof data.user !== "object" || Array.isArray(data.user) ||
+          typeof data.user.id !== "string" || !data.user.id.trim()) {
+        // Malformed server responses do not prove the existing token expired.
+        throw new Error("Invalid account response");
+      }
+      setRefreshError(null);
       setUser(data.user);
-      configureIAP(data.user?.id);
+      if (data.user?.account_deletion_pending) suspendIAP();
+      else await configureIAP(data.user?.id);
     } catch (e) {
-      localStorage.removeItem("rmc_token");
-      setUser(null);
+      if (attempt !== refreshAttempt.current || localStorage.getItem("rmc_token") !== token || !stillCurrent()) return;
+      if (e.response?.status === 401 || e.response?.status === 403) {
+        // Invalid credentials or required terms acceptance need a fresh sign-in.
+        setRefreshError(null);
+        localStorage.removeItem("rmc_token");
+        suspendIAP();
+        setUser(null);
+      } else {
+        // Connectivity/server failures do not establish that credentials expired.
+        setRefreshError("Unable to refresh your account. Check your connection and try again.");
+      }
     } finally {
-      setLoading(false);
+      if (attempt === refreshAttempt.current && stillCurrent() &&
+          (localStorage.getItem("rmc_token") === token || !localStorage.getItem("rmc_token"))) setLoading(false);
     }
   }, []);
 
@@ -34,14 +62,30 @@ export function AuthProvider({ children }) {
   }, [refresh]);
 
   const login = async (email, password, acceptedTerms = false) => {
+    const attempt = ++authAttempt.current;
     try {
       const { data } = await api.post("/auth/login", {
         email,
         password,
         accepted_terms: acceptedTerms,
       });
+      if (attempt !== authAttempt.current) return { ok: false, error: "Sign-in attempt superseded." };
+      // A static-host fallback can return HTML with HTTP 200. Validate the
+      // complete auth response before replacing an existing session.
+      if (!data || typeof data !== "object" || Array.isArray(data) ||
+          typeof data.token !== "string" || !data.token.trim() ||
+          !data.user || typeof data.user !== "object" || Array.isArray(data.user) ||
+          typeof data.user.id !== "string" || !data.user.id.trim()) {
+        return { ok: false, error: "Unable to verify sign-in. Please try again later." };
+      }
       localStorage.setItem("rmc_token", data.token);
+      setRefreshError(null);
       setUser(data.user);
+      // Finish the fail-closed provider setup before reporting auth success so
+      // an immediate paid action cannot race an unconfigured IAP client.
+      if (data.user?.account_deletion_pending) suspendIAP();
+      else await configureIAP(data.user?.id);
+      if (attempt !== authAttempt.current) return { ok: false, error: "Sign-in attempt superseded." };
       return { ok: true };
     } catch (e) {
       return { ok: false, error: formatApiErrorDetail(e.response?.data?.detail) || e.message };
@@ -49,6 +93,7 @@ export function AuthProvider({ children }) {
   };
 
   const register = async (email, password, name, acceptedTerms = false) => {
+    const attempt = ++authAttempt.current;
     try {
       const { data } = await api.post("/auth/register", {
         email,
@@ -56,8 +101,23 @@ export function AuthProvider({ children }) {
         name,
         accepted_terms: acceptedTerms,
       });
+      if (attempt !== authAttempt.current) return { ok: false, error: "Sign-in attempt superseded." };
+      // A static-host fallback can return HTML with HTTP 200. Validate the
+      // complete auth response before replacing an existing session.
+      if (!data || typeof data !== "object" || Array.isArray(data) ||
+          typeof data.token !== "string" || !data.token.trim() ||
+          !data.user || typeof data.user !== "object" || Array.isArray(data.user) ||
+          typeof data.user.id !== "string" || !data.user.id.trim()) {
+        return { ok: false, error: "Unable to verify sign-in. Please try again later." };
+      }
       localStorage.setItem("rmc_token", data.token);
+      setRefreshError(null);
       setUser(data.user);
+      // Finish the fail-closed provider setup before reporting auth success so
+      // an immediate paid action cannot race an unconfigured IAP client.
+      if (data.user?.account_deletion_pending) suspendIAP();
+      else await configureIAP(data.user?.id);
+      if (attempt !== authAttempt.current) return { ok: false, error: "Sign-in attempt superseded." };
       return { ok: true };
     } catch (e) {
       return { ok: false, error: formatApiErrorDetail(e.response?.data?.detail) || e.message };
@@ -65,25 +125,67 @@ export function AuthProvider({ children }) {
   };
 
   const logout = () => {
+    authAttempt.current += 1;
+    setRefreshError(null);
     localStorage.removeItem("rmc_token");
+    suspendIAP();
     setUser(null);
   };
 
   const deleteAccount = async (password) => {
+    const token = localStorage.getItem("rmc_token");
+    if (!token) return { ok: false, error: "Please sign in first." };
     try {
-      await api.delete("/auth/account", { data: { password } });
+      const { data } = await api.delete("/auth/account", { data: { password } });
+      if (localStorage.getItem("rmc_token") !== token) {
+        return { ok: false, error: "Account changed while deletion was processing. Check the original account before retrying." };
+      }
+      // A 2xx transport response can be an HTML hosting fallback or malformed
+      // acknowledgement. Reconcile uncertainty instead of claiming deletion.
+      if (!data || typeof data !== "object" || Array.isArray(data) || data.deleted !== true) {
+        throw new Error("Unconfirmed account deletion");
+      }
+      // Deletion signs out just like logout, including in-flight auth attempts.
+      authAttempt.current += 1;
+      setRefreshError(null);
       localStorage.removeItem("rmc_token");
+      suspendIAP();
       setUser(null);
       return { ok: true };
     } catch (e) {
+      // Reconcile pending/completed deletion without discarding a changed account.
+      if (localStorage.getItem("rmc_token") === token) await refresh();
+      // A lost response or timeout cannot tell us whether deletion committed.
+      if (!e.response) return { ok: false, error: "Unable to confirm account deletion. Reload to check your account before trying again." };
       return { ok: false, error: formatApiErrorDetail(e.response?.data?.detail) || e.message };
     }
   };
 
   const submitScore = async (payload) => {
+    if (user?.account_deletion_pending) return { ok: false, error: "Finish account deletion before playing." };
+    const token = localStorage.getItem("rmc_token");
+    if (!token) return { ok: false, error: "Please sign in first." };
+    if (!scoreBatch.current || scoreBatch.current.token !== token || scoreBatch.current.pending === 0) {
+      scoreBatch.current = { token, pending: 0, overlap: false, reconcile: false };
+    }
+    const batch = scoreBatch.current;
+    batch.pending += 1;
+    if (batch.pending > 1) batch.overlap = true;
     try {
       const { data } = await api.post("/games/submit", payload);
-      setUser(data.user);
+      if (localStorage.getItem("rmc_token") !== token) {
+        return { ok: false, error: "Account changed before the score result arrived." };
+      }
+      if (!data || typeof data !== "object" || Array.isArray(data) ||
+          !data.user || typeof data.user !== "object" || Array.isArray(data.user) ||
+          typeof data.user.id !== "string" || !data.user.id.trim()) {
+        // The write may have completed: reconcile once, never resend it automatically.
+        throw new Error("Unconfirmed score submission");
+      }
+      setRefreshError(null);
+      // Concurrent responses are snapshots with no server revision ordering.
+      // Reconcile the profile once the batch settles instead of guessing by arrival.
+      if (!batch.overlap) setUser(data.user);
       if (payload?.game_id && typeof payload?.score === "number") {
         submitLeaderboardScore(payload.game_id, payload.score);
       }
@@ -96,12 +198,24 @@ export function AuthProvider({ children }) {
         newly_unlocked_badges: data.newly_unlocked_badges || [],
       };
     } catch (e) {
+      // A transport/server failure may arrive after the score write committed.
+      // Refresh totals after the batch settles, but never infer this round's
+      // outcome from totals or automatically resend a possibly accepted score.
+      const status = e.response?.status;
+      const uncertain = !e.response || (status >= 500 && status < 600);
+      if (status === 409 || uncertain) batch.reconcile = true;
+      if (uncertain) return { ok: false, uncertain: true, error: "Unable to confirm whether your score was saved. Check your profile before trying again." };
       return { ok: false, error: formatApiErrorDetail(e.response?.data?.detail) };
+    } finally {
+      batch.pending -= 1;
+      if ((batch.overlap || batch.reconcile) && batch.pending === 0 && localStorage.getItem("rmc_token") === token) {
+        await refresh(() => scoreBatch.current === batch && batch.pending === 0);
+      }
     }
   };
 
   return (
-    <AuthContext.Provider value={{ user, loading, login, register, logout, deleteAccount, refresh, submitScore }}>
+    <AuthContext.Provider value={{ user, loading, refreshError, login, register, logout, deleteAccount, refresh, submitScore }}>
       {children}
     </AuthContext.Provider>
   );
@@ -110,3 +224,4 @@ export function AuthProvider({ children }) {
 export function useAuth() {
   return useContext(AuthContext);
 }
+

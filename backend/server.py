@@ -1,5 +1,6 @@
 from dotenv import load_dotenv
 from pathlib import Path
+from copy import deepcopy
 
 ROOT_DIR = Path(__file__).parent
 load_dotenv(ROOT_DIR / '.env')
@@ -13,6 +14,7 @@ import unicodedata
 import uuid
 from datetime import datetime, timezone, timedelta
 from typing import Optional, List, Dict, Any
+from urllib.parse import quote
 
 import bcrypt
 import jwt as pyjwt
@@ -22,12 +24,24 @@ from starlette.middleware.cors import CORSMiddleware
 from motor.motor_asyncio import AsyncIOMotorClient
 from pydantic import BaseModel, EmailStr, Field, ConfigDict
 
+try:
+    from .block_audit_recovery import retain_block_audit_once
+    from .game_tables import mount_table_routes
+    from .release_identity import backend_source_fingerprint
+except ImportError:
+    from block_audit_recovery import retain_block_audit_once
+    from game_tables import mount_table_routes
+    from release_identity import backend_source_fingerprint
+
+# Capture at process startup; editing files cannot relabel an already running process.
+BACKEND_SOURCE_FINGERPRINT = backend_source_fingerprint()
+
 # ---------- Config ----------
 JWT_ALGORITHM = "HS256"
 ACCESS_TOKEN_MINUTES = 60 * 24 * 7  # 7 days for MVP simplicity
 TERMS_VERSION = "2026-08-20"
 
-GAME_IDS = {"memory", "snakes", "connect4", "checkers", "rps", "crazy8", "chess", "uno", "ludo", "scrabble", "dominoes", "gofish", "oldmaid", "jenga"}
+GAME_IDS = {"memory", "snakes", "connect4", "checkers", "rps", "crazy8", "chess", "uno", "ludo", "scrabble", "dominoes", "spades", "gofish", "oldmaid", "jenga"}
 GAME_META = {
     "memory": {"name": "Memory Match", "score_dir": "asc"},   # lower moves better
     "snakes": {"name": "Snakes & Ladders", "score_dir": "desc"},
@@ -40,6 +54,7 @@ GAME_META = {
     "ludo": {"name": "Ludo", "score_dir": "desc"},
     "scrabble": {"name": "Word Tiles", "score_dir": "desc"},
     "dominoes": {"name": "Dominoes", "score_dir": "desc"},
+    "spades": {"name": "Spades", "score_dir": "desc"},
     "gofish": {"name": "Go Fish", "score_dir": "desc"},
     "oldmaid": {"name": "Old Maid", "score_dir": "desc"},
     "jenga": {"name": "Tumble Tower", "score_dir": "desc"},
@@ -184,6 +199,9 @@ app.add_middleware(
 )
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
+# HTTPX INFO request lines include subscriber IDs in RevenueCat URLs. Keep
+# library diagnostics at WARNING; application lookup failures log only status.
+logging.getLogger("httpx").setLevel(logging.WARNING)
 logger = logging.getLogger("rmc")
 
 security = HTTPBearer(auto_error=False)
@@ -205,13 +223,15 @@ def get_jwt_secret() -> str:
     return os.environ["JWT_SECRET"]
 
 
-def create_access_token(user_id: str, email: str) -> str:
+def create_access_token(user_id: str, email: str, operator_session_id: Optional[str] = None) -> str:
     payload = {
         "sub": user_id,
         "email": email,
         "exp": datetime.now(timezone.utc) + timedelta(minutes=ACCESS_TOKEN_MINUTES),
         "type": "access",
     }
+    if operator_session_id is not None:
+        payload["operator_session_id"] = operator_session_id
     return pyjwt.encode(payload, get_jwt_secret(), algorithm=JWT_ALGORITHM)
 
 
@@ -224,6 +244,7 @@ def public_user(doc: dict) -> dict:
     unlocked_themes = list(set((doc.get("unlocked_themes") or []) + unlocked_themes_for(xp)))
     return {
         "id": doc["id"],
+        "account_deletion_pending": bool(doc.get("account_deletion_pending", False)),
         "email": doc["email"],
         "name": doc.get("name", ""),
         "avatar": doc.get("avatar"),
@@ -267,6 +288,11 @@ async def get_current_user(
         user = await db.users.find_one({"id": payload["sub"]}, {"_id": 0})
         if not user or user.get("disabled"):
             raise HTTPException(status_code=401, detail="User not found")
+        if user.get("role") == "moderation_operator" and (
+            not user.get("operator_session_id")
+            or payload.get("operator_session_id") != user["operator_session_id"]
+        ):
+            raise HTTPException(status_code=401, detail="Operator session expired; sign in again")
         if (
             user.get("role") != "moderation_operator"
             and (
@@ -282,8 +308,17 @@ async def get_current_user(
         raise HTTPException(status_code=401, detail="Invalid token")
 
 
+async def get_active_user(user: dict = Depends(get_current_user)) -> dict:
+    """Require gameplay access while leaving authenticated deletion recovery available."""
+    if user.get("account_deletion_pending"):
+        raise HTTPException(status_code=401, detail="Account is being deleted")
+    return user
+
+
 async def get_moderation_operator(user: dict = Depends(get_current_user)) -> dict:
     """Require an explicitly provisioned moderation operator account."""
+    if user.get("account_deletion_pending"):
+        raise HTTPException(status_code=401, detail="Account is being deleted")
     if user.get("role") != "moderation_operator":
         raise HTTPException(status_code=403, detail="Moderation operator access required")
     return user
@@ -371,6 +406,10 @@ class SubmitScoreIn(BaseModel):
 async def register(body: RegisterIn):
     if not body.accepted_terms:
         raise HTTPException(status_code=400, detail="You must accept the Terms of Use and Privacy Policy")
+    # bcrypt 4.x ignores bytes beyond 72. Reject new ambiguous credentials,
+    # while retaining legacy verification for login and account deletion.
+    if len(body.password.encode("utf-8")) > 72:
+        raise HTTPException(status_code=400, detail="Password is too long. Please choose a shorter password.")
     email = body.email.lower().strip()
     existing = await db.users.find_one({"email": email})
     if existing:
@@ -420,7 +459,18 @@ async def login(body: LoginIn):
         user["terms_accepted_at"] = accepted_at
         user["terms_version"] = TERMS_VERSION
 
-    token = create_access_token(user["id"], user["email"])
+    # Deletion may complete after the initial credential lookup. Do not return
+    # a successful login or cached profile for an account that is now gone.
+    current = await db.users.find_one(
+        {"id": user["id"]}, {"_id": 0, "id": 1, "account_deletion_pending": 1},
+    )
+    if not current:
+        raise HTTPException(status_code=401, detail="Invalid email or password")
+    user["account_deletion_pending"] = bool(current.get("account_deletion_pending", False))
+    token = create_access_token(
+        user["id"], user["email"],
+        user.get("operator_session_id") if user.get("role") == "moderation_operator" else None,
+    )
     return {"user": public_user(user), "token": token}
 
 
@@ -432,7 +482,9 @@ async def me(user: dict = Depends(get_current_user)):
         {"$set": {"last_seen": datetime.now(timezone.utc).isoformat()}},
     )
     updated = await db.users.find_one({"id": user["id"]}, {"_id": 0})
-    return {"user": public_user(updated or user)}
+    if not updated:
+        raise HTTPException(status_code=401, detail="User not found")
+    return {"user": public_user(updated)}
 
 
 @api.post("/auth/logout")
@@ -459,8 +511,13 @@ async def delete_account(body: AccountDeletionIn, user: dict = Depends(get_curre
 
     uid = user["id"]
     deleted_ref = _deleted_account_ref(uid)
-    await db.users.update_many({}, {"$pull": {"friend_ids": uid, "blocked_user_ids": uid}})
+    # Fence score writes before removing dependent records. A failed cleanup can
+    # still be retried through this password-confirmed endpoint.
+    await db.users.update_one({"id": uid}, {"$set": {"account_deletion_pending": True}})
+    await db.users.update_many({}, {"$pull": {"friend_ids": uid, "blocked_user_ids": uid,
+        "block_audit_intents": {"target_ref": deleted_ref}}})
     await db.game_events.delete_many({"user_id": uid})
+    await db.game_tables.delete_many({"participant_ids": uid})
     await db.safety_reports.update_many(
         {"reporter_user_id": uid},
         {"$set": {
@@ -473,6 +530,13 @@ async def delete_account(body: AccountDeletionIn, user: dict = Depends(get_curre
         {"$set": {
             "reported_user_id": deleted_ref,
             "reported_user_deleted": True,
+        }},
+    )
+    await db.safety_reports.update_many(
+        {"resolved_by_user_id": uid},
+        {"$set": {
+            "resolved_by_user_id": deleted_ref,
+            "resolved_by_user_deleted": True,
         }},
     )
     await db.iap_events.update_many(
@@ -493,110 +557,132 @@ async def delete_account(body: AccountDeletionIn, user: dict = Depends(get_curre
 # ---------- Game / Score Endpoints ----------
 @api.post("/games/submit")
 async def submit_score(body: SubmitScoreIn, user: dict = Depends(get_current_user)):
-    gid = body.game_id
-    if gid not in GAME_IDS:
-        raise HTTPException(status_code=400, detail="Unknown game_id")
-    stats = user.get("stats") or empty_stats()
-    gstat = stats.get(gid) or {"plays": 0, "wins": 0, "best_score": None}
-    gstat["plays"] = int(gstat.get("plays", 0)) + 1
-    if body.won:
-        gstat["wins"] = int(gstat.get("wins", 0)) + 1
-    if body.score is not None:
-        direction = GAME_META[gid]["score_dir"]
-        current = gstat.get("best_score")
-        if current is None:
-            gstat["best_score"] = body.score
-        elif direction == "asc" and body.score < current:
-            gstat["best_score"] = body.score
-        elif direction == "desc" and body.score > current:
-            gstat["best_score"] = body.score
-    stats[gid] = gstat
-    total_plays = sum(int(s.get("plays", 0)) for s in stats.values())
-    total_wins = sum(int(s.get("wins", 0)) for s in stats.values())
+    if user.get("account_deletion_pending"):
+        raise HTTPException(status_code=401, detail="Account is being deleted")
+    # Compare the scoring inputs in the same atomic write as the new progress.
+    # A purchase or another score cannot be overwritten by a stale snapshot.
+    # Recompute at most twice; no event is inserted for a rejected attempt.
+    for attempt in range(3):
+        score_guard = {"id": user["id"], "account_deletion_pending": {"$ne": True}}
+        for field in ("stats", "total_wins", "total_plays", "xp", "daily", "streak",
+                      "streak_last_date", "freezes_available", "freezes_last_refill"):
+            score_guard[field] = {"$eq": deepcopy(user[field])} if field in user else {"$exists": False}
+        gid = body.game_id
+        if gid not in GAME_IDS:
+            raise HTTPException(status_code=400, detail="Unknown game_id")
+        stats = user.get("stats") or empty_stats()
+        gstat = stats.get(gid) or {"plays": 0, "wins": 0, "best_score": None}
+        gstat["plays"] = int(gstat.get("plays", 0)) + 1
+        if body.won:
+            gstat["wins"] = int(gstat.get("wins", 0)) + 1
+        if body.score is not None:
+            direction = GAME_META[gid]["score_dir"]
+            current = gstat.get("best_score")
+            if current is None:
+                gstat["best_score"] = body.score
+            elif direction == "asc" and body.score < current:
+                gstat["best_score"] = body.score
+            elif direction == "desc" and body.score > current:
+                gstat["best_score"] = body.score
+        stats[gid] = gstat
+        total_plays = sum(int(s.get("plays", 0)) for s in stats.values())
+        total_wins = sum(int(s.get("wins", 0)) for s in stats.values())
 
-    # XP with streak multiplier
-    streak = int(user.get("streak", 0))
-    mult = streak_multiplier(streak)
-    base_xp = XP_PLAY + (XP_WIN if body.won else 0)
-    xp_gain = int(base_xp * mult)
+        # XP with streak multiplier
+        streak = int(user.get("streak", 0))
+        mult = streak_multiplier(streak)
+        base_xp = XP_PLAY + (XP_WIN if body.won else 0)
+        xp_gain = int(base_xp * mult)
 
-    # Daily challenge progress
-    today = today_str()
-    daily = user.get("daily") or {}
-    if daily.get("date") != today:
-        daily = {"date": today, "progress": 0, "claimed": False}
-    challenge = get_todays_challenge()
-    matches = False
-    if not daily.get("claimed"):
-        if challenge["type"] == "win" and body.won and challenge.get("game_id") == gid:
-            daily["progress"] = int(daily.get("progress", 0)) + 1
-            matches = True
-        elif challenge["type"] == "wins" and body.won:
-            daily["progress"] = int(daily.get("progress", 0)) + 1
-            matches = True
-        elif challenge["type"] == "plays":
-            daily["progress"] = int(daily.get("progress", 0)) + 1
-            matches = True
-    challenge_completed = False
-    new_streak = streak
-    freeze_used = False
-    freezes_available = int(user.get("freezes_available", 1))
-    freezes_last_refill = user.get("freezes_last_refill")
-    today_date = datetime.now(timezone.utc).date()
+        # Daily challenge progress
+        today = today_str()
+        daily = user.get("daily") or {}
+        if daily.get("date") != today:
+            daily = {"date": today, "progress": 0, "claimed": False}
+        challenge = get_todays_challenge()
+        matches = False
+        if not daily.get("claimed"):
+            if challenge["type"] == "win" and body.won and challenge.get("game_id") == gid:
+                daily["progress"] = int(daily.get("progress", 0)) + 1
+                matches = True
+            elif challenge["type"] == "wins" and body.won:
+                daily["progress"] = int(daily.get("progress", 0)) + 1
+                matches = True
+            elif challenge["type"] == "plays":
+                daily["progress"] = int(daily.get("progress", 0)) + 1
+                matches = True
+        challenge_completed = False
+        new_streak = streak
+        freeze_used = False
+        freezes_available = int(user.get("freezes_available", 1))
+        freezes_last_refill = user.get("freezes_last_refill")
+        today_date = datetime.now(timezone.utc).date()
 
-    # Refill: 1 freeze available every 7 days
-    if not freezes_last_refill:
-        freezes_available = 1
-        freezes_last_refill = today
-    else:
-        try:
-            last_refill_date = datetime.strptime(freezes_last_refill, "%Y-%m-%d").date()
-            if (today_date - last_refill_date).days >= 7:
-                freezes_available = 1
-                freezes_last_refill = today
-        except Exception:
-            freezes_available = 1
+        # Refill to a minimum of one every 7 days; never discard unused credits.
+        if not freezes_last_refill:
+            freezes_available = max(freezes_available, 1)
             freezes_last_refill = today
-
-    if matches and not daily.get("claimed") and int(daily.get("progress", 0)) >= int(challenge["goal"]):
-        daily["claimed"] = True
-        last_claim = user.get("streak_last_date")
-        yesterday = (today_date - timedelta(days=1)).strftime("%Y-%m-%d")
-        day_before = (today_date - timedelta(days=2)).strftime("%Y-%m-%d")
-        if last_claim == yesterday:
-            new_streak = streak + 1
-        elif last_claim == today:
-            new_streak = streak
-        elif last_claim == day_before and freezes_available > 0:
-            # Use a streak freeze to preserve
-            new_streak = streak + 1
-            freezes_available -= 1
-            freeze_used = True
         else:
-            new_streak = 1
-        mult_after = streak_multiplier(new_streak)
-        bonus = int(XP_DAILY_BONUS * mult_after)
-        xp_gain += bonus
-        challenge_completed = True
+            try:
+                last_refill_date = datetime.strptime(freezes_last_refill, "%Y-%m-%d").date()
+                if (today_date - last_refill_date).days >= 7:
+                    freezes_available = max(freezes_available, 1)
+                    freezes_last_refill = today
+            except Exception:
+                freezes_available = max(freezes_available, 1)
+                freezes_last_refill = today
 
-    new_xp = int(user.get("xp", 0)) + xp_gain
+        if matches and not daily.get("claimed") and int(daily.get("progress", 0)) >= int(challenge["goal"]):
+            daily["claimed"] = True
+            last_claim = user.get("streak_last_date")
+            yesterday = (today_date - timedelta(days=1)).strftime("%Y-%m-%d")
+            day_before = (today_date - timedelta(days=2)).strftime("%Y-%m-%d")
+            if last_claim == yesterday:
+                new_streak = streak + 1
+            elif last_claim == today:
+                new_streak = streak
+            elif last_claim == day_before and freezes_available > 0:
+                # Use a streak freeze to preserve
+                new_streak = streak + 1
+                freezes_available -= 1
+                freeze_used = True
+            else:
+                new_streak = 1
+            mult_after = streak_multiplier(new_streak)
+            bonus = int(XP_DAILY_BONUS * mult_after)
+            xp_gain += bonus
+            challenge_completed = True
 
-    update_fields = {
-        "stats": stats,
-        "total_wins": total_wins,
-        "total_plays": total_plays,
-        "xp": new_xp,
-        "daily": daily,
-        "freezes_available": freezes_available,
-        "freezes_last_refill": freezes_last_refill,
-    }
-    if challenge_completed:
-        update_fields["streak"] = new_streak
-        update_fields["streak_last_date"] = today
+        new_xp = int(user.get("xp", 0)) + xp_gain
 
-    await db.users.update_one({"id": user["id"]}, {"$set": update_fields})
+        update_fields = {
+            "stats": stats,
+            "total_wins": total_wins,
+            "total_plays": total_plays,
+            "xp": new_xp,
+            "daily": daily,
+            "freezes_available": freezes_available,
+            "freezes_last_refill": freezes_last_refill,
+        }
+        if challenge_completed:
+            update_fields["streak"] = new_streak
+            update_fields["streak_last_date"] = today
+
+        result = await db.users.update_one(
+            score_guard,
+            {"$set": update_fields},
+        )
+        if result.matched_count:
+            break
+        current = await db.users.find_one({"id": user["id"]}, {"_id": 0})
+        if not current or current.get("account_deletion_pending"):
+            raise HTTPException(status_code=401, detail="Account is being deleted")
+        if attempt == 2:
+            raise HTTPException(status_code=409, detail="Game progress changed; please retry")
+        user = current
+    event_id = str(uuid.uuid4())
     await db.game_events.insert_one({
-        "id": str(uuid.uuid4()),
+        "id": event_id,
         "user_id": user["id"],
         "game_id": gid,
         "won": body.won,
@@ -604,6 +690,12 @@ async def submit_score(body: SubmitScoreIn, user: dict = Depends(get_current_use
         "created_at": datetime.now(timezone.utc).isoformat(),
     })
     updated = await db.users.find_one({"id": user["id"]}, {"_id": 0})
+
+    # Deletion may have cleaned events while this insert was in flight. Remove
+    # only this request's event if the account disappeared or cleanup started.
+    if not updated or updated.get("account_deletion_pending"):
+        await db.game_events.delete_one({"id": event_id, "user_id": user["id"]})
+        raise HTTPException(status_code=401, detail="Account is being deleted")
 
     # Compute newly earned badges
     prev_badges = set(user.get("badges") or [])
@@ -644,7 +736,7 @@ async def challenge_today(user: dict = Depends(get_current_user)):
 
 @api.get("/games/leaderboard")
 async def overall_leaderboard(
-    limit: int = 20,
+    limit: int = Query(default=20, ge=1, le=1000),
     user: Optional[dict] = Depends(get_optional_current_user),
 ):
     query = {}
@@ -653,6 +745,7 @@ async def overall_leaderboard(
             "id": {"$nin": list(set(user.get("blocked_user_ids") or []))},
             "blocked_user_ids": {"$ne": user["id"]},
         }
+    query["account_deletion_pending"] = {"$ne": True}
     cursor = db.users.find(query, {"_id": 0, "id": 1, "name": 1, "avatar": 1,
                                 "total_wins": 1, "total_plays": 1}).sort("total_wins", -1).limit(limit)
     rows = await cursor.to_list(limit)
@@ -662,7 +755,7 @@ async def overall_leaderboard(
 @api.get("/games/leaderboard/{game_id}")
 async def game_leaderboard(
     game_id: str,
-    limit: int = 20,
+    limit: int = Query(default=20, ge=1, le=1000),
     user: Optional[dict] = Depends(get_optional_current_user),
 ):
     if game_id not in GAME_IDS:
@@ -675,6 +768,7 @@ async def game_leaderboard(
             "id": {"$nin": list(set(user.get("blocked_user_ids") or []))},
             "blocked_user_ids": {"$ne": user["id"]},
         })
+    query["account_deletion_pending"] = {"$ne": True}
     users = await db.users.find(
         query,
         {"_id": 0, "id": 1, "name": 1, "avatar": 1, f"stats.{game_id}": 1},
@@ -698,7 +792,8 @@ async def game_leaderboard(
         wins = -r["wins"]
         bs = r["best_score"]
         if bs is None:
-            secondary = float("inf") if direction == "asc" else float("-inf")
+            # Missing scores sort last after either numeric direction is normalized.
+            secondary = float("inf")
         else:
             secondary = bs if direction == "asc" else -bs
         return (wins, secondary)
@@ -723,6 +818,28 @@ BATTLE_ROWS = 6
 BATTLE_COLS = 7
 _battle_rooms: Dict[str, Dict[str, Any]] = {}
 _battle_connections: Dict[str, set] = {}  # room_id -> set of WebSocket
+_battle_tokens: Dict[WebSocket, str] = {}
+
+
+async def battle_socket_user(websocket: WebSocket, token: str):
+    """Use the HTTP account/session policy before any battle data or action."""
+    try:
+        user = await get_current_user(
+            websocket, HTTPAuthorizationCredentials(scheme="Bearer", credentials=token)
+        )
+        # Recovery login remains available for password-confirmed deletion retry,
+        # but must not authorize new sockets, moves or further room broadcasts.
+        if user.get("account_deletion_pending"):
+            raise HTTPException(status_code=401, detail="Account is being deleted")
+        return user
+    except HTTPException as exc:
+        await websocket.close(code=4403 if exc.status_code == 403 else 4401)
+    except KeyError:
+        await websocket.close(code=4401)
+    except Exception:
+        # Fail closed on unavailable account state; never log query-string tokens.
+        await websocket.close(code=1011)
+    return None
 
 
 async def broadcast_battle_state(room_id: str):
@@ -736,11 +853,22 @@ async def broadcast_battle_state(room_id: str):
     dead = []
     for ws in list(conns):
         try:
+            token = _battle_tokens.get(ws)
+            if not token or not await battle_socket_user(ws, token):
+                dead.append(ws)
+                continue
+            # Account lookup can yield while blocking/deletion removes the room.
+            # Reusing the ID must not deliver the previous room's state.
+            if _battle_rooms.get(room_id) is not room:
+                dead.append(ws)
+                await ws.close(code=4404)
+                continue
             await ws.send_json(payload)
         except Exception:
             dead.append(ws)
     for ws in dead:
         conns.discard(ws)
+        _battle_tokens.pop(ws, None)
 
 
 def _empty_board():
@@ -802,7 +930,7 @@ class MoveIn(BaseModel):
 
 
 @api.post("/battle/create")
-async def create_battle(user: dict = Depends(get_current_user)):
+async def create_battle(user: dict = Depends(get_active_user)):
     rid = uuid.uuid4().hex[:6].upper()
     room = {
         "id": rid,
@@ -823,7 +951,7 @@ async def create_battle(user: dict = Depends(get_current_user)):
 
 
 @api.post("/battle/{room_id}/join")
-async def join_battle(room_id: str, user: dict = Depends(get_current_user)):
+async def join_battle(room_id: str, user: dict = Depends(get_active_user)):
     room = _battle_rooms.get(room_id.upper())
     if not room:
         raise HTTPException(status_code=404, detail="Battle not found")
@@ -841,7 +969,22 @@ async def join_battle(room_id: str, user: dict = Depends(get_current_user)):
         or user["id"] in set(host.get("blocked_user_ids") or [])
     ):
         raise HTTPException(status_code=403, detail="Battle is not available")
-    # The host lookup yields: another join or room removal may have completed.
+    # Authentication and the host lookup can precede a concurrent deletion.
+    # Read both participants again before claiming a slot, then do not yield
+    # between validating the accounts/room and updating the in-memory room.
+    participants = await db.users.find(
+        {"id": {"$in": [room["host_id"], user["id"]]}},
+        {"_id": 0, "id": 1, "account_deletion_pending": 1, "blocked_user_ids": 1},
+    ).to_list(2)
+    current = {participant["id"]: participant for participant in participants}
+    guest_now, host_now = current.get(user["id"]), current.get(room["host_id"])
+    if not guest_now or guest_now.get("account_deletion_pending"):
+        raise HTTPException(status_code=401, detail="Account is being deleted")
+    if (not host_now or host_now.get("account_deletion_pending")
+            or user["id"] in set(host_now.get("blocked_user_ids") or [])
+            or room["host_id"] in set(guest_now.get("blocked_user_ids") or [])):
+        raise HTTPException(status_code=403, detail="Battle is not available")
+    # The database reads yield: another join or room removal may have completed.
     # Revalidate and claim the slot without another await between these steps.
     if _battle_rooms.get(room["id"]) is not room:
         raise HTTPException(status_code=404, detail="Battle not found")
@@ -859,7 +1002,7 @@ async def join_battle(room_id: str, user: dict = Depends(get_current_user)):
 
 
 @api.get("/battle/{room_id}")
-async def get_battle(room_id: str, user: dict = Depends(get_current_user)):
+async def get_battle(room_id: str, user: dict = Depends(get_active_user)):
     room = _battle_rooms.get(room_id.upper())
     if not room:
         raise HTTPException(status_code=404, detail="Battle not found")
@@ -867,7 +1010,7 @@ async def get_battle(room_id: str, user: dict = Depends(get_current_user)):
 
 
 @api.post("/battle/{room_id}/move")
-async def battle_move(room_id: str, body: MoveIn, user: dict = Depends(get_current_user)):
+async def battle_move(room_id: str, body: MoveIn, user: dict = Depends(get_active_user)):
     room = _battle_rooms.get(room_id.upper())
     if not room:
         raise HTTPException(status_code=404, detail="Battle not found")
@@ -948,12 +1091,10 @@ async def ws_battle(websocket: WebSocket, room_id: str, token: str = Query(None)
     if not token:
         await websocket.close(code=4401)
         return
-    try:
-        payload = pyjwt.decode(token, get_jwt_secret(), algorithms=[JWT_ALGORITHM])
-        user_id = payload["sub"]
-    except Exception:
-        await websocket.close(code=4401)
+    user = await battle_socket_user(websocket, token)
+    if not user:
         return
+    user_id = user["id"]
     rid = room_id.upper()
     room = _battle_rooms.get(rid)
     if not room:
@@ -965,6 +1106,7 @@ async def ws_battle(websocket: WebSocket, room_id: str, token: str = Query(None)
         return
     conns = _battle_connections.setdefault(rid, set())
     conns.add(websocket)
+    _battle_tokens[websocket] = token
     try:
         # send initial state
         await websocket.send_json({"type": "state", "room": _public_room(room)})
@@ -972,8 +1114,20 @@ async def ws_battle(websocket: WebSocket, room_id: str, token: str = Query(None)
             try:
                 data = await websocket.receive_json()
             except ValueError:
+                if not await battle_socket_user(websocket, token):
+                    break
+                if _battle_rooms.get(rid) is not room:
+                    await websocket.close(code=4404)
+                    break
                 await websocket.send_json({"type": "error", "detail": "Invalid message"})
                 continue
+            if not await battle_socket_user(websocket, token):
+                break
+            # Blocking/deletion may remove this room during the awaited account
+            # check. A reused ID must not authorize the stale room object either.
+            if _battle_rooms.get(rid) is not room:
+                await websocket.close(code=4404)
+                break
             if not isinstance(data, dict):
                 await websocket.send_json({"type": "error", "detail": "Invalid message"})
                 continue
@@ -1021,10 +1175,11 @@ async def ws_battle(websocket: WebSocket, room_id: str, token: str = Query(None)
         logger.warning("WS battle error: %s", e)
     finally:
         conns.discard(websocket)
+        _battle_tokens.pop(websocket, None)
 
 
 @api.post("/battle/{room_id}/rematch")
-async def rematch_battle(room_id: str, user: dict = Depends(get_current_user)):
+async def rematch_battle(room_id: str, user: dict = Depends(get_active_user)):
     old = _battle_rooms.get(room_id.upper())
     if not old:
         raise HTTPException(status_code=404, detail="Battle not found")
@@ -1033,7 +1188,10 @@ async def rematch_battle(room_id: str, user: dict = Depends(get_current_user)):
     if user["id"] != old["host_id"] and user["id"] != old.get("guest_id"):
         raise HTTPException(status_code=403, detail="Not a player in this battle")
     if old.get("rematch_id"):
-        return _public_room(_battle_rooms.get(old["rematch_id"], old))
+        rematch = _battle_rooms.get(old["rematch_id"])
+        if rematch is None:
+            raise HTTPException(status_code=410, detail="Rematch is no longer available; create a new battle")
+        return _public_room(rematch)
     # Preserve prior host role for the person who won (or original host if draw)
     new_host_id = old["host_id"]
     new_host_name = old["host_name"]
@@ -1064,8 +1222,9 @@ async def rematch_battle(room_id: str, user: dict = Depends(get_current_user)):
 
 
 # ---------- Weekly leaderboard (from game_events) ----------
-def _week_start_utc() -> datetime:
-    now = datetime.now(timezone.utc)
+def _week_start_utc(now: Optional[datetime] = None) -> datetime:
+    if now is None:
+        now = datetime.now(timezone.utc)
     # Monday as start of week
     d = now - timedelta(days=now.weekday())
     return datetime(d.year, d.month, d.day, tzinfo=timezone.utc)
@@ -1074,11 +1233,13 @@ def _week_start_utc() -> datetime:
 @api.get("/games/leaderboard-week")
 async def weekly_leaderboard(
     game_id: Optional[str] = None,
-    limit: int = 20,
+    limit: int = Query(default=20, ge=1, le=1000),
     user: Optional[dict] = Depends(get_optional_current_user),
 ):
-    start = _week_start_utc().isoformat()
-    q = {"created_at": {"$gte": start}}
+    now = datetime.now(timezone.utc)
+    start = _week_start_utc(now).isoformat()
+    # Bound both ends using one instant, including across Monday rollover.
+    q = {"created_at": {"$gte": start, "$lte": now.isoformat()}}
     if game_id:
         if game_id not in GAME_IDS:
             raise HTTPException(status_code=400, detail="Unknown game_id")
@@ -1102,6 +1263,7 @@ async def weekly_leaderboard(
             "id": {"$in": visible_ids},
             "blocked_user_ids": {"$ne": user["id"]},
         }
+    user_query["account_deletion_pending"] = {"$ne": True}
     users = await db.users.find(user_query, {"_id": 0, "id": 1, "name": 1, "avatar": 1}).to_list(1000)
     name_map = {u["id"]: u for u in users}
     rows = []
@@ -1127,17 +1289,45 @@ class FriendAddIn(BaseModel):
 
 @api.post("/friends/add")
 async def add_friend(body: FriendAddIn, user: dict = Depends(get_current_user)):
+    if user.get("account_deletion_pending"):
+        raise HTTPException(status_code=401, detail="Account is being deleted")
     email = body.email.lower().strip()
     if email == user["email"]:
         raise HTTPException(status_code=400, detail="Cannot add yourself")
     friend = await db.users.find_one({"email": email}, {"_id": 0})
-    if not friend:
+    if not friend or friend.get("account_deletion_pending"):
         raise HTTPException(status_code=404, detail="No player with that email")
-    friend_ids = list(set((user.get("friend_ids") or []) + [friend["id"]]))
-    # Mutual: also add current user to friend's list
-    their_ids = list(set((friend.get("friend_ids") or []) + [user["id"]]))
-    await db.users.update_one({"id": user["id"]}, {"$set": {"friend_ids": friend_ids}})
-    await db.users.update_one({"id": friend["id"]}, {"$set": {"friend_ids": their_ids}})
+    actor = await db.users.find_one({"id": user["id"]},
+        {"account_deletion_pending": 1, "blocked_user_ids": 1})
+    if not actor or actor.get("account_deletion_pending"):
+        raise HTTPException(status_code=401, detail="Account is being deleted")
+    if (friend["id"] in (actor.get("blocked_user_ids") or [])
+            or user["id"] in (friend.get("blocked_user_ids") or [])):
+        raise HTTPException(status_code=404, detail="No player with that email")
+    # Targeted updates cannot restore stale copies of unrelated deleted IDs.
+    await db.users.update_one(
+        {"id": user["id"], "account_deletion_pending": {"$ne": True},
+         "blocked_user_ids": {"$ne": friend["id"]}},
+        {"$addToSet": {"friend_ids": friend["id"]}},
+    )
+    await db.users.update_one(
+        {"id": friend["id"], "account_deletion_pending": {"$ne": True},
+         "blocked_user_ids": {"$ne": user["id"]}},
+        {"$addToSet": {"friend_ids": user["id"]}},
+    )
+    actor_now = await db.users.find_one({"id": user["id"]}, {"account_deletion_pending": 1, "blocked_user_ids": 1})
+    friend_now = await db.users.find_one({"id": friend["id"]}, {"account_deletion_pending": 1, "blocked_user_ids": 1})
+    actor_gone = not actor_now or actor_now.get("account_deletion_pending")
+    friend_gone = not friend_now or friend_now.get("account_deletion_pending")
+    blocked = (friend["id"] in ((actor_now or {}).get("blocked_user_ids") or [])
+               or user["id"] in ((friend_now or {}).get("blocked_user_ids") or []))
+    if actor_gone or friend_gone or blocked:
+        # A deletion or block may have cleaned references before a delayed write.
+        await db.users.update_one({"id": user["id"]}, {"$pull": {"friend_ids": friend["id"]}})
+        await db.users.update_one({"id": friend["id"]}, {"$pull": {"friend_ids": user["id"]}})
+        if blocked and not actor_gone and not friend_gone:
+            raise HTTPException(status_code=404, detail="No player with that email")
+        raise HTTPException(status_code=401 if actor_gone else 404, detail="Player is no longer available")
     return {"ok": True, "friend": {"id": friend["id"], "name": _public_player_name(friend)}}
 
 
@@ -1147,7 +1337,13 @@ async def list_friends(user: dict = Depends(get_current_user)):
     ids = [fid for fid in (user.get("friend_ids") or []) if fid not in blocked_ids]
     if not ids:
         return {"friends": []}
-    friends = await db.users.find({"id": {"$in": ids}}, {"_id": 0, "id": 1, "name": 1, "avatar": 1, "last_seen": 1, "total_wins": 1, "xp": 1}).to_list(1000)
+    # Relationship cleanup can lag a block or permanent-deletion fence.
+    friends = await db.users.find(
+        {"id": {"$in": ids}, "account_deletion_pending": {"$ne": True},
+         "blocked_user_ids": {"$ne": user["id"]}},
+        {"_id": 0, "id": 1, "name": 1, "avatar": 1, "last_seen": 1,
+         "total_wins": 1, "xp": 1},
+    ).to_list(1000)
     now = datetime.now(timezone.utc)
     out = []
     for f in friends:
@@ -1155,7 +1351,7 @@ async def list_friends(user: dict = Depends(get_current_user)):
         try:
             if f.get("last_seen"):
                 ls = datetime.fromisoformat(f["last_seen"])
-                online = (now - ls).total_seconds() < 90
+                online = 0 <= (now - ls).total_seconds() < 90
         except Exception:
             online = False
         out.append({
@@ -1172,12 +1368,8 @@ async def list_friends(user: dict = Depends(get_current_user)):
 
 @api.delete("/friends/{friend_id}")
 async def remove_friend(friend_id: str, user: dict = Depends(get_current_user)):
-    ids = [f for f in (user.get("friend_ids") or []) if f != friend_id]
-    await db.users.update_one({"id": user["id"]}, {"$set": {"friend_ids": ids}})
-    friend = await db.users.find_one({"id": friend_id}, {"_id": 0})
-    if friend:
-        theirs = [f for f in (friend.get("friend_ids") or []) if f != user["id"]]
-        await db.users.update_one({"id": friend_id}, {"$set": {"friend_ids": theirs}})
+    await db.users.update_one({"id": user["id"]}, {"$pull": {"friend_ids": friend_id}})
+    await db.users.update_one({"id": friend_id}, {"$pull": {"friend_ids": user["id"]}})
     return {"ok": True}
 
 
@@ -1209,6 +1401,24 @@ def _normalized_report_context(value: str) -> str:
         raise HTTPException(status_code=400, detail="Invalid report context")
     return context
 
+
+
+async def _retain_safety_report(report: dict):
+    """Retain moderation evidence without reintroducing deleted account IDs."""
+    await db.safety_reports.insert_one(report)
+    # Deletion may have completed its audit sweep while this insert was pending.
+    # If deletion starts after these reads, its sweep sees the persisted report.
+    for field, flag in (
+        ("reporter_user_id", "reporter_user_deleted"),
+        ("reported_user_id", "reported_user_deleted"),
+    ):
+        uid = report[field]
+        current = await db.users.find_one({"id": uid}, {"account_deletion_pending": 1})
+        if not current or current.get("account_deletion_pending"):
+            await db.safety_reports.update_one(
+                {"id": report["id"], field: uid},
+                {"$set": {field: _deleted_account_ref(uid), flag: True}},
+            )
 
 @api.post("/safety/report")
 async def report_user(body: SafetyReportIn, user: dict = Depends(get_current_user)):
@@ -1249,7 +1459,7 @@ async def report_user(body: SafetyReportIn, user: dict = Depends(get_current_use
         "status": "open",
         "created_at": now.isoformat(),
     }
-    await db.safety_reports.insert_one(report)
+    await _retain_safety_report(report)
     logger.warning("SAFETY REPORT %s queued for moderation", report["id"])
     return {"ok": True, "report_id": report["id"], "duplicate": False}
 
@@ -1312,47 +1522,103 @@ async def resolve_safety_report(
         if not existing:
             raise HTTPException(status_code=404, detail="Report not found")
         raise HTTPException(status_code=409, detail="Report is already closed")
+    # A resolution write may resume after the deletion audit sweep.
+    # Preserve its decision while removing the deleted operator's direct ID.
+    current = await db.users.find_one(
+        {"id": operator["id"]}, {"account_deletion_pending": 1},
+    )
+    if not current or current.get("account_deletion_pending"):
+        await db.safety_reports.update_one(
+            {"id": report_id, "resolved_by_user_id": operator["id"]},
+            {"$set": {
+                "resolved_by_user_id": _deleted_account_ref(operator["id"]),
+                "resolved_by_user_deleted": True,
+            }},
+        )
     logger.info("SAFETY REPORT %s closed as %s by operator", report_id, status)
     return {"ok": True, "report_id": report_id, "status": status, "resolved_at": resolved_at}
 
 
 @api.post("/safety/block/{target_user_id}")
 async def block_user(target_user_id: str, user: dict = Depends(get_current_user)):
+    if user.get("account_deletion_pending"):
+        raise HTTPException(status_code=401, detail="Account is being deleted")
     if target_user_id == user["id"]:
         raise HTTPException(status_code=400, detail="You cannot block yourself")
-    target = await db.users.find_one({"id": target_user_id}, {"_id": 0, "id": 1})
-    if not target:
+    target = await db.users.find_one({"id": target_user_id}, {"_id": 0, "id": 1, "account_deletion_pending": 1})
+    if not target or target.get("account_deletion_pending"):
         raise HTTPException(status_code=404, detail="User not found")
-    block_result = await db.users.update_one(
-        {"id": user["id"]},
-        {"$addToSet": {"blocked_user_ids": target_user_id}, "$pull": {"friend_ids": target_user_id}},
+    # Reserve a stable attempt identity before writing its audit. The reservation
+    # contains no raw target ID and is never exposed by public_user(). A retry
+    # reuses it; no block is applied until its moderation record is durable.
+    target_ref = _deleted_account_ref(target_user_id)
+    intent = {"id": str(uuid.uuid4()), "target_ref": target_ref,
+              "created_at": datetime.now(timezone.utc).isoformat()}
+    await db.users.update_one(
+        {"id": user["id"], "account_deletion_pending": {"$ne": True},
+         "blocked_user_ids": {"$ne": target_user_id},
+         "block_audit_intents.target_ref": {"$ne": target_ref}},
+        {"$push": {"block_audit_intents": intent}},
     )
+    actor = await db.users.find_one({"id": user["id"]})
+    if not actor or actor.get("account_deletion_pending"):
+        raise HTTPException(status_code=401, detail="Account is being deleted")
+    already_blocked = target_user_id in (actor.get("blocked_user_ids") or [])
+    report = None
+    if not already_blocked:
+        intent = next((item for item in actor.get("block_audit_intents", [])
+                       if item["target_ref"] == target_ref), None)
+        if not intent:
+            raise HTTPException(status_code=409, detail="Block request was cancelled; try again")
+        report = {"id": intent["id"], "reporter_user_id": user["id"],
+                  "reported_user_id": target_user_id,
+                  "reason": "User requested a block from in-app safety controls",
+                  "context": "block", "status": "open", "created_at": intent["created_at"]}
+        await retain_block_audit_once(db, report, _deleted_account_ref)
+        # Unblock cancels the reservation atomically. A delayed request cannot
+        # reapply it, nor consume a newer unblock/re-block attempt's identity.
+        await db.users.update_one(
+            {"id": user["id"], "account_deletion_pending": {"$ne": True},
+             "block_audit_intents": {"$elemMatch": {"id": intent["id"], "target_ref": target_ref}}},
+            {"$addToSet": {"blocked_user_ids": target_user_id},
+             "$pull": {"friend_ids": target_user_id, "block_audit_intents": {"id": intent["id"]}}},
+        )
+    # A delayed block write must not restore a reference after deletion's sweep.
+    actor_now = await db.users.find_one({"id": user["id"]}, {"account_deletion_pending": 1, "blocked_user_ids": 1})
+    target_now = await db.users.find_one({"id": target_user_id}, {"account_deletion_pending": 1})
+    actor_gone = not actor_now or actor_now.get("account_deletion_pending")
+    target_gone = not target_now or target_now.get("account_deletion_pending")
+    if actor_gone or target_gone:
+        await db.users.update_one({"id": user["id"]},
+            {"$pull": {"blocked_user_ids": target_user_id,
+                       "block_audit_intents": {"target_ref": target_ref}}})
+        if report:
+            await retain_block_audit_once(db, report, _deleted_account_ref)
+        raise HTTPException(status_code=401 if actor_gone else 404,
+            detail="Player is no longer available")
+    if target_user_id not in (actor_now.get("blocked_user_ids") or []):
+        raise HTTPException(status_code=409, detail="Block request was cancelled; try again")
     await db.users.update_one({"id": target_user_id}, {"$pull": {"friend_ids": user["id"]}})
     # Blocking ends any live direct interaction between the two accounts immediately.
+    await db.game_tables.update_many(
+        {"participant_ids": {"$all": [user["id"], target_user_id]}, "active": True},
+        {"$set": {"active": False, "status": "cancelled"}, "$inc": {"version": 1}},
+    )
     for room_id, room in list(_battle_rooms.items()):
         participants = {room.get("host_id"), room.get("guest_id")}
         if user["id"] in participants and target_user_id in participants:
             _battle_rooms.pop(room_id, None)
-    if block_result.modified_count == 0:
+    if already_blocked:
         return {"ok": True, "blocked_user_id": target_user_id, "already_blocked": True}
-
-    report = {
-        "id": str(uuid.uuid4()),
-        "reporter_user_id": user["id"],
-        "reported_user_id": target_user_id,
-        "reason": "User blocked from in-app safety controls",
-        "context": "block",
-        "status": "open",
-        "created_at": datetime.now(timezone.utc).isoformat(),
-    }
-    await db.safety_reports.insert_one(report)
-    logger.warning("SAFETY BLOCK %s: blocker=%s target=%s", report["id"], user["id"], target_user_id)
+    logger.warning("SAFETY BLOCK %s queued for moderation", report["id"])
     return {"ok": True, "blocked_user_id": target_user_id, "report_id": report["id"]}
 
 
 @api.delete("/safety/block/{target_user_id}")
 async def unblock_user(target_user_id: str, user: dict = Depends(get_current_user)):
-    await db.users.update_one({"id": user["id"]}, {"$pull": {"blocked_user_ids": target_user_id}})
+    await db.users.update_one({"id": user["id"]}, {"$pull": {
+        "blocked_user_ids": target_user_id,
+        "block_audit_intents": {"target_ref": _deleted_account_ref(target_user_id)}}})
     return {"ok": True}
 
 
@@ -1384,6 +1650,12 @@ async def root():
     return {"app": "RMC CLASSICS", "status": "ok"}
 
 
+@api.get("/release")
+async def release_identity():
+    return {"app": "RMC CLASSICS", "backend_source_sha256": BACKEND_SOURCE_FINGERPRINT,
+            "scope": "source-fingerprint-only"}
+
+
 # ---------- In-App Purchases (RevenueCat) ----------
 FREEZE_PACK_5_ID = "rmc.freeze.pack5"
 FREEZE_PACK_5_QTY = 5
@@ -1391,20 +1663,44 @@ REVENUECAT_API_BASE = "https://api.revenuecat.com/v1"
 
 
 async def _rc_get_subscriber(app_user_id: str) -> Optional[dict]:
-    """Fetch authoritative subscriber state from RevenueCat. Returns None if not configured."""
+    """Fetch bounded authoritative RevenueCat state, failing closed on provider errors."""
     secret = os.environ.get("REVENUECAT_SECRET_KEY", "").strip()
     if not secret:
         return None
     import httpx
-    async with httpx.AsyncClient(timeout=10) as client_http:
-        r = await client_http.get(
-            f"{REVENUECAT_API_BASE}/subscribers/{app_user_id}",
-            headers={"Authorization": f"Bearer {secret}"},
+    try:
+        async with httpx.AsyncClient(timeout=10) as client_http:
+            response = await client_http.get(
+                f"{REVENUECAT_API_BASE}/subscribers/{quote(app_user_id, safe='')}",
+                headers={"Authorization": f"Bearer {secret}"},
+            )
+    except httpx.HTTPError:
+        logger.warning("RevenueCat subscriber lookup transport failed")
+        return None
+    if response.status_code != 200:
+        logger.warning(
+            "RevenueCat subscriber lookup returned status %s",
+            response.status_code,
         )
-        if r.status_code != 200:
-            logger.warning("RevenueCat /subscribers returned %s: %s", r.status_code, r.text[:200])
-            return None
-        return r.json().get("subscriber")
+        return None
+    if len(response.content) > 2_000_000:
+        logger.warning("RevenueCat subscriber response was too large")
+        return None
+    try:
+        payload = response.json()
+    except (TypeError, ValueError):
+        logger.warning("RevenueCat subscriber response was not valid JSON")
+        return None
+    if not isinstance(payload, dict):
+        logger.warning("RevenueCat subscriber response was not an object")
+        return None
+    subscriber = payload.get("subscriber")
+    if subscriber is None:
+        return None
+    if not isinstance(subscriber, dict):
+        logger.warning("RevenueCat subscriber payload was not an object")
+        return None
+    return subscriber
 
 
 async def _credit_freeze_pack(user_id: str, transaction_ids: List[str]) -> int:
@@ -1414,7 +1710,8 @@ async def _credit_freeze_pack(user_id: str, transaction_ids: List[str]) -> int:
         # The transaction claim and balance increment happen in one document update.
         # Concurrent sync/webhook requests therefore cannot credit the same purchase twice.
         result = await db.users.update_one(
-            {"id": user_id, "processed_iap": {"$ne": transaction_id}},
+            {"id": user_id, "processed_iap": {"$ne": transaction_id},
+             "account_deletion_pending": {"$ne": True}},
             {
                 "$inc": {"freezes_available": FREEZE_PACK_5_QTY},
                 "$addToSet": {"processed_iap": transaction_id},
@@ -1423,12 +1720,40 @@ async def _credit_freeze_pack(user_id: str, transaction_ids: List[str]) -> int:
         credited += int(result.modified_count)
     if credited:
         logger.info(
-            "IAP: credited %d freezes to %s across %d transaction(s)",
+            "IAP: credited %d freezes across %d transaction(s)",
             credited * FREEZE_PACK_5_QTY,
-            user_id,
             credited,
         )
     return credited
+
+
+async def _verified_freeze_transaction_ids(user_id: str) -> List[str]:
+    """Use RevenueCat purchase IDs consistently across sync and webhooks."""
+    subscriber = await _rc_get_subscriber(user_id)
+    if subscriber is None:
+        # A paid purchase must never be reported as fulfilled when server-side
+        # verification is unavailable. The client treats 503 as sync-pending.
+        raise HTTPException(status_code=503, detail="Purchase verification is temporarily unavailable")
+
+    non_subscriptions = subscriber.get("non_subscriptions")
+    if non_subscriptions is None:
+        non_subscriptions = {}
+    if not isinstance(non_subscriptions, dict):
+        raise HTTPException(status_code=503, detail="Purchase verification is temporarily unavailable")
+    non_subs = non_subscriptions.get(FREEZE_PACK_5_ID)
+    if non_subs is None:
+        non_subs = []
+    if not isinstance(non_subs, list):
+        raise HTTPException(status_code=503, detail="Purchase verification is temporarily unavailable")
+    # Validate the complete consumed history before any transaction is claimed.
+    # Malformed provider data is retryable verification failure, not fulfillment.
+    # Keep IDs opaque; never coerce booleans, numbers or containers into IDs.
+    transaction_ids = []
+    for entry in non_subs:
+        if not isinstance(entry, dict) or type(entry.get("id")) is not str or not entry["id"].strip():
+            raise HTTPException(status_code=503, detail="Purchase verification is temporarily unavailable")
+        transaction_ids.append(entry["id"])
+    return transaction_ids
 
 
 class IAPSyncIn(BaseModel):
@@ -1436,7 +1761,7 @@ class IAPSyncIn(BaseModel):
 
 
 @api.post("/iap/sync")
-async def iap_sync(body: IAPSyncIn, user: dict = Depends(get_current_user)):
+async def iap_sync(body: IAPSyncIn, user: dict = Depends(get_active_user)):
     """Client calls this after a successful RevenueCat purchase.
     We fetch authoritative subscriber state from RevenueCat with our secret key
     and idempotently credit any un-processed freeze packs.
@@ -1444,19 +1769,12 @@ async def iap_sync(body: IAPSyncIn, user: dict = Depends(get_current_user)):
     if body.product_id != FREEZE_PACK_5_ID:
         raise HTTPException(status_code=400, detail="Unknown product")
 
-    subscriber = await _rc_get_subscriber(user["id"])
-    if subscriber is None:
-        # A paid purchase must never be reported as fulfilled when server-side
-        # verification is unavailable. The client treats 503 as sync-pending.
-        raise HTTPException(status_code=503, detail="Purchase verification is temporarily unavailable")
-
-    credited = 0
-    non_subs = (subscriber.get("non_subscriptions") or {}).get(FREEZE_PACK_5_ID) or []
-    # Each entry has 'id' (RC transaction id) and 'purchase_date'
-    transaction_ids = [str(entry.get("id")) for entry in non_subs if entry.get("id")]
+    transaction_ids = await _verified_freeze_transaction_ids(user["id"])
     credited = await _credit_freeze_pack(user["id"], transaction_ids)
 
     updated = await db.users.find_one({"id": user["id"]}, {"_id": 0})
+    if not updated or updated.get("account_deletion_pending"):
+        raise HTTPException(status_code=401, detail="Account is being deleted")
     return {
         "credited_packs": credited,
         "freezes_available": int((updated or {}).get("freezes_available", 0)),
@@ -1476,8 +1794,22 @@ async def iap_webhook(request: Request):
     if auth != f"Bearer {expected_token}":
         raise HTTPException(status_code=401, detail="Unauthorized")
 
-    payload = await request.json()
-    event = payload.get("event") or {}
+    try:
+        payload = await request.json()
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid webhook payload")
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="Invalid webhook payload")
+    event = payload.get("event")
+    if event is None:
+        event = {}
+    if not isinstance(event, dict):
+        raise HTTPException(status_code=400, detail="Invalid webhook payload")
+    # Validate fields we consume without rejecting future provider fields/types.
+    # Never coerce arrays, objects or booleans into transaction/account IDs.
+    for field in ("id", "app_user_id", "product_id", "type", "transaction_id"):
+        if event.get(field) is not None and not isinstance(event[field], str):
+            raise HTTPException(status_code=400, detail="Invalid webhook payload")
     event_id = str(event.get("id") or "")
     app_user_id = str(event.get("app_user_id") or "")
     product_id = event.get("product_id")
@@ -1490,8 +1822,20 @@ async def iap_webhook(request: Request):
     # prevents an event-log write from stranding a paid purchase after a failure.
     credited = 0
     if event_type in ("INITIAL_PURCHASE", "NON_RENEWING_PURCHASE") and product_id == FREEZE_PACK_5_ID:
-        transaction_id = str(event.get("transaction_id") or event_id)
-        credited = await _credit_freeze_pack(app_user_id, [transaction_id])
+        # Event delivery identity is not store purchase identity. Falling back
+        # to event_id would let later authoritative sync credit the purchase again.
+        transaction_id = event.get("transaction_id")
+        if not isinstance(transaction_id, str) or not transaction_id.strip():
+            raise HTTPException(status_code=400, detail="Purchase transaction identity is required")
+        # Store transaction IDs and RevenueCat non-subscription IDs are distinct.
+        # Reconcile the same authoritative history as client sync; never claim
+        # the store ID in the shared processed_iap ledger.
+        account = await db.users.find_one({"id": app_user_id}, {"account_deletion_pending": 1})
+        if account and not account.get("account_deletion_pending"):
+            transaction_ids = await _verified_freeze_transaction_ids(app_user_id)
+            if not transaction_ids:
+                raise HTTPException(status_code=503, detail="Purchase verification is temporarily unavailable")
+            credited = await _credit_freeze_pack(app_user_id, transaction_ids)
 
     await db.iap_events.update_one(
         {"event_id": event_id},
@@ -1506,12 +1850,36 @@ async def iap_webhook(request: Request):
         },
         upsert=True,
     )
+    # The deletion sweep may finish while the event upsert is awaiting storage.
+    # Recheck after persistence; a later deletion sweep will see this event.
+    current = await db.users.find_one({"id": app_user_id}, {"account_deletion_pending": 1})
+    if not current or current.get("account_deletion_pending"):
+        await db.iap_events.update_one(
+            {"event_id": event_id, "app_user_id": app_user_id},
+            {"$set": {"app_user_id": _deleted_account_ref(app_user_id), "account_deleted": True}},
+        )
     return {"ok": True, "credited": credited}
 
 
 # ---------- Startup ----------
+def validate_startup_configuration():
+    # Reject unusable authentication before any startup database mutations.
+    if not os.environ.get("JWT_SECRET", "").strip():
+        raise RuntimeError("JWT_SECRET must be configured and nonblank")
+    admin_email = os.environ.get("ADMIN_EMAIL", "").lower().strip()
+    admin_password = os.environ.get("ADMIN_PASSWORD", "")
+    if bool(admin_email) != bool(admin_password):
+        raise RuntimeError("ADMIN_EMAIL and ADMIN_PASSWORD must be configured together")
+    if admin_email and len(admin_password) < 12:
+        raise RuntimeError("ADMIN_PASSWORD must be at least 12 characters")
+    if admin_email and len(admin_password.encode("utf-8")) > 72:
+        raise RuntimeError("ADMIN_PASSWORD must not exceed 72 UTF-8 bytes")
+
+
 @app.on_event("startup")
 async def startup():
+    validate_startup_configuration()
+    await table_service.indexes()
     await db.users.create_index("email", unique=True)
     await db.users.create_index("total_wins")
     await db.game_events.create_index("user_id")
@@ -1523,10 +1891,6 @@ async def startup():
     # Operator provisioning is opt-in and must never fall back to public credentials.
     admin_email = os.environ.get("ADMIN_EMAIL", "").lower().strip()
     admin_password = os.environ.get("ADMIN_PASSWORD", "")
-    if bool(admin_email) != bool(admin_password):
-        raise RuntimeError("ADMIN_EMAIL and ADMIN_PASSWORD must be configured together")
-    if admin_email and len(admin_password) < 12:
-        raise RuntimeError("ADMIN_PASSWORD must be at least 12 characters")
 
     if admin_email:
         existing = await db.users.find_one({"email": admin_email})
@@ -1536,6 +1900,11 @@ async def startup():
             "role": "moderation_operator",
             "disabled": False,
         }
+        # Revoke privileged sessions on credential changes, not ordinary restarts.
+        if not existing or existing.get("disabled") or existing.get("role") != "moderation_operator" or not existing.get("operator_session_id") or not verify_password(
+            admin_password, existing.get("password_hash", "")
+        ):
+            operator_fields["operator_session_id"] = str(uuid.uuid4())
         if not existing:
             await db.users.insert_one({
                 "id": str(uuid.uuid4()),
@@ -1566,4 +1935,5 @@ async def shutdown():
     client.close()
 
 
+table_service = mount_table_routes(api, db, get_current_user, _public_player_name)
 app.include_router(api)

@@ -66,6 +66,28 @@ if (config.enableHealthCheck) {
 }
 
 let webpackConfig = {
+  jest: {
+    configure: (jestConfig) => {
+      // CRA's Jest 27 resolver predates package exports. Resolve the installed
+      // router's explicit default CJS exports (Node may select module-sync ESM).
+      const routerPackagePath = require.resolve("react-router/package.json");
+      const routerExports = require(routerPackagePath).exports;
+      const routerCjs = (subpath) => path.resolve(
+        path.dirname(routerPackagePath), routerExports[subpath].default.default
+      );
+      jestConfig.moduleNameMapper = {
+        ...jestConfig.moduleNameMapper,
+        "^@/(.*)$": "<rootDir>/src/$1",
+        "^react-router$": routerCjs("."),
+        "^react-router/dom$": routerCjs("./dom"),
+      };
+      jestConfig.setupFiles = [
+        ...(jestConfig.setupFiles || []),
+        require.resolve("./scripts/jest-platform.cjs"),
+      ];
+      return jestConfig;
+    },
+  },
   eslint: {
     configure: {
       extends: ["plugin:react-hooks/recommended"],

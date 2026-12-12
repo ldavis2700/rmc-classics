@@ -1,0 +1,2728 @@
+"""Real FastAPI routes with in-process HTTP and isolated in-memory MongoDB."""
+import asyncio
+from copy import deepcopy
+import importlib.util
+from pathlib import Path
+import uuid
+
+import bcrypt
+import dotenv
+import httpx
+import motor.motor_asyncio
+from mongomock_motor import AsyncMongoMockClient
+import pytest
+from unittest.mock import AsyncMock
+from test_battle_websocket_unit import playing_room
+from fastapi.testclient import TestClient
+from starlette.websockets import WebSocketDisconnect
+from types import SimpleNamespace
+
+
+@pytest.fixture
+def server(monkeypatch):
+    root = Path(__file__).parents[1]
+    monkeypatch.syspath_prepend(str(root))
+    # Never read local credentials or connect to an external database.
+    monkeypatch.setattr(dotenv, "load_dotenv", lambda *a, **k: False)
+    mongo = AsyncMongoMockClient()
+    monkeypatch.setattr(motor.motor_asyncio, "AsyncIOMotorClient", lambda *a, **k: mongo)
+    monkeypatch.setenv("MONGO_URL", "mongodb://127.0.0.1:1")
+    monkeypatch.setenv("DB_NAME", "rmc_password_test_" + uuid.uuid4().hex)
+    monkeypatch.setenv("JWT_SECRET", "isolated-password-test-key-not-a-real-secret")
+    monkeypatch.delenv("ADMIN_EMAIL", raising=False)
+    monkeypatch.delenv("ADMIN_PASSWORD", raising=False)
+    spec = importlib.util.spec_from_file_location("rmc_password_http_" + uuid.uuid4().hex, root / "server.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    yield module
+    asyncio.run(mongo.drop_database(module.db.name))
+    mongo.close()
+
+
+def payload(password, email="password-fixture@example.com"):
+    return dict(email=email, password=password, name="Boundary Player", accepted_terms=True)
+
+
+@pytest.mark.parametrize("deleted_role", ["host", "guest"])
+@pytest.mark.parametrize("deletion_state", ["pending", "complete"])
+def test_battle_join_rechecks_deletion_after_host_lookup(server, monkeypatch, deleted_role, deletion_state):
+    async def run():
+        await server.startup()
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app), base_url="http://test") as client:
+            accounts = []
+            for role in ["host", "guest"]:
+                response = await client.post("/api/auth/register", json=payload("join-race-password", role + "@example.com"))
+                assert response.status_code == 200
+                accounts.append(response.json())
+            host, guest = accounts
+            headers = lambda a: {"Authorization": "Bearer " + a["token"]}
+            created = await client.post("/api/battle/create", headers=headers(host))
+            assert created.status_code == 200
+            rid = created.json()["id"]
+            before = deepcopy(server._battle_rooms[rid])
+            original = server.db.users.find_one
+            interrupted = False
+            async def lookup(query, projection=None, *args, **kwargs):
+                nonlocal interrupted
+                result = await original(query, projection, *args, **kwargs)
+                if not interrupted and query == {"id": host["user"]["id"]} and projection and "blocked_user_ids" in projection:
+                    interrupted = True
+                    account = host if deleted_role == "host" else guest
+                    if deletion_state == "pending":
+                        await server.db.users.update_one({"id": account["user"]["id"]}, {"$set": {"account_deletion_pending": True}})
+                    else:
+                        deleted = await client.request("DELETE", "/api/auth/account", headers=headers(account), json={"password": "join-race-password"})
+                        assert deleted.status_code == 200
+                return result
+            original_db = server.db
+            class Users:
+                find_one = staticmethod(lookup)
+                def __getattr__(self, key):
+                    return getattr(original_db.users, key)
+            class Database:
+                users = Users()
+                def __getattr__(self, key):
+                    return getattr(original_db, key)
+            monkeypatch.setattr(server, "db", Database())
+            joined = await client.post("/api/battle/" + rid + "/join", headers=headers(guest))
+            assert interrupted
+            assert joined.status_code in (401, 403, 404)
+            if deleted_role == "host" and deletion_state == "complete":
+                assert rid not in server._battle_rooms
+            else:
+                assert server._battle_rooms[rid] == before
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("state", ["active", "pending_before", "pending_during", "deleted_during"])
+def test_iap_sync_preserves_deletion_boundary(server, monkeypatch, state):
+    async def run():
+        await server.startup()
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app), base_url="http://test") as client:
+            registered = await client.post("/api/auth/register", json=payload("iap-boundary-password"))
+            assert registered.status_code == 200
+            account = registered.json()
+            uid = account["user"]["id"]
+            headers = {"Authorization": "Bearer " + account["token"]}
+            await server.db.users.update_one({"id": uid}, {"$set": {"freezes_available": 2}})
+            initial = await server.db.users.find_one({"id": uid})
+            if state == "pending_before":
+                await server.db.users.update_one({"id": uid}, {"$set": {"account_deletion_pending": True}})
+            async def subscriber(user_id):
+                assert user_id == uid
+                if state == "pending_during":
+                    await server.db.users.update_one({"id": uid}, {"$set": {"account_deletion_pending": True}})
+                elif state == "deleted_during":
+                    response = await client.request("DELETE", "/api/auth/account", headers=headers,
+                        json={"password": "iap-boundary-password"})
+                    assert response.status_code == 200
+                return {"non_subscriptions": {server.FREEZE_PACK_5_ID: [{"id": "synthetic-transaction"}]}}
+            provider = AsyncMock(side_effect=subscriber)
+            monkeypatch.setattr(server, "_rc_get_subscriber", provider)
+            body = {"product_id": server.FREEZE_PACK_5_ID}
+            synced = await client.post("/api/iap/sync", headers=headers, json=body)
+            current = await server.db.users.find_one({"id": uid})
+            if state == "active":
+                assert synced.status_code == 200 and synced.json()["credited"] == 5
+                assert current["freezes_available"] == initial["freezes_available"] + 5
+                retry = await client.post("/api/iap/sync", headers=headers, json=body)
+                assert retry.status_code == 200 and retry.json()["credited"] == 0
+                assert (await server.db.users.find_one({"id": uid}))["freezes_available"] == current["freezes_available"]
+            else:
+                assert synced.status_code == 401
+                if state == "pending_before":
+                    provider.assert_not_awaited()
+                else:
+                    provider.assert_awaited_once_with(uid)
+                if state == "deleted_during":
+                    assert current is None
+                else:
+                    assert current["freezes_available"] == initial["freezes_available"]
+                    assert "synthetic-transaction" not in current.get("processed_iap", [])
+                    assert await server._credit_freeze_pack(uid, ["synthetic-direct-retry"]) == 0
+                    after = await server.db.users.find_one({"id": uid})
+                    assert after == current
+                    deleted = await client.request("DELETE", "/api/auth/account", headers=headers,
+                        json={"password": "iap-boundary-password"})
+                    assert deleted.status_code == 200
+    asyncio.run(run())
+
+
+
+@pytest.mark.parametrize("state", ["active", "pending", "deleted", "deleted_before"])
+def test_iap_audit_write_racing_deletion(server, monkeypatch, state):
+    async def run():
+        await server.startup()
+        monkeypatch.setattr(server, "_rc_get_subscriber", AsyncMock(return_value={
+            "non_subscriptions": {server.FREEZE_PACK_5_ID: [{"id": "synthetic-rc-audit-purchase"}]}}))
+        monkeypatch.setenv("REVENUECAT_WEBHOOK_TOKEN", "synthetic-webhook-token")
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app), base_url="http://test") as client:
+            account = (await client.post("/api/auth/register", json=payload("iap-audit-password"))).json()
+            uid = account["user"]["id"]
+            headers = {"Authorization": "Bearer " + account["token"]}
+            original = server.db
+            unrelated = {"event_id": "unrelated", "app_user_id": "other-synthetic-account"}
+            await original.iap_events.insert_one(deepcopy(unrelated))
+            before = await original.iap_events.find_one({"event_id": "unrelated"})
+            async def delete():
+                result = await client.request("DELETE", "/api/auth/account", headers=headers,
+                    json={"password": "iap-audit-password"})
+                assert result.status_code == 200
+            if state == "deleted_before":
+                await delete()
+            intercepted = False
+            class Events:
+                def __getattr__(self, name):
+                    return getattr(original.iap_events, name)
+                async def update_one(self, query, update, *args, **kwargs):
+                    nonlocal intercepted
+                    if "$setOnInsert" in update and not intercepted:
+                        intercepted = True
+                        if state == "pending":
+                            await original.users.update_one({"id": uid}, {"$set": {"account_deletion_pending": True}})
+                        elif state == "deleted":
+                            await delete()
+                    return await original.iap_events.update_one(query, update, *args, **kwargs)
+            class Database:
+                iap_events = Events()
+                def __getattr__(self, name):
+                    return getattr(original, name)
+            monkeypatch.setattr(server, "db", Database())
+            event = {"id": "synthetic-audit-event", "app_user_id": uid,
+                "type": "NON_RENEWING_PURCHASE", "product_id": server.FREEZE_PACK_5_ID,
+                "transaction_id": "synthetic-audit-transaction"}
+            webhook_headers = {"Authorization": "Bearer synthetic-webhook-token"}
+            response = await client.post("/api/iap/webhook", headers=webhook_headers, json={"event": event})
+            assert response.status_code == 200 and intercepted
+            retained = await original.iap_events.find_one({"event_id": event["id"]})
+            assert retained["app_user_id"] == (uid if state == "active" else server._deleted_account_ref(uid))
+            assert bool(retained.get("account_deleted")) == (state != "active")
+            assert retained["product_id"] == event["product_id"] and retained["type"] == event["type"]
+            retry = await client.post("/api/iap/webhook", headers=webhook_headers, json={"event": event})
+            assert retry.status_code == 200 and retry.json()["credited"] == 0
+            assert await original.iap_events.find_one({"event_id": event["id"]}) == retained
+            assert await original.iap_events.find_one({"event_id": "unrelated"}) == before
+            if state.startswith("deleted"):
+                assert await original.users.find_one({"id": uid}) is None
+            if state == "active":
+                assert (await original.users.find_one({"id": uid}))["freezes_available"] == 5
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("state,fault", [
+    ("active", "after_upsert"), ("active", "account_read"),
+    ("pending", "after_upsert"), ("pending", "account_read"), ("pending", "pseudonym_write"),
+    ("deleted", "after_upsert"), ("deleted", "account_read"), ("deleted", "pseudonym_write"),
+])
+def test_iap_webhook_replay_repairs_interrupted_audit(server, monkeypatch, state, fault):
+    async def run():
+        await server.startup()
+        monkeypatch.setattr(server, "_rc_get_subscriber", AsyncMock(return_value={
+            "non_subscriptions": {server.FREEZE_PACK_5_ID: [{"id": "synthetic-rc-recovery-purchase"}]}}))
+        monkeypatch.setenv("REVENUECAT_WEBHOOK_TOKEN", "synthetic-recovery-token")
+        transport = httpx.ASGITransport(app=server.app, raise_app_exceptions=False)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            registered = await client.post("/api/auth/register", json=payload("iap-recovery-password"))
+            assert registered.status_code == 200
+            account = registered.json()
+            uid = account["user"]["id"]
+            original = server.db
+            if state == "pending":
+                await original.users.update_one({"id": uid}, {"$set": {"account_deletion_pending": True}})
+            elif state == "deleted":
+                deleted = await client.request("DELETE", "/api/auth/account",
+                    headers={"Authorization": "Bearer " + account["token"]},
+                    json={"password": "iap-recovery-password"})
+                assert deleted.status_code == 200
+            await original.iap_events.insert_one({"event_id": "unrelated-recovery", "app_user_id": "other-fixture"})
+            unrelated = await original.iap_events.find_one({"event_id": "unrelated-recovery"})
+            failed = False
+            def fail_once():
+                nonlocal failed
+                if not failed:
+                    failed = True
+                    raise RuntimeError("injected storage failure")
+            class Events:
+                def __getattr__(self, name):
+                    return getattr(original.iap_events, name)
+                async def update_one(self, query, update, *args, **kwargs):
+                    if "$set" in update and fault == "pseudonym_write":
+                        fail_once()
+                    result = await original.iap_events.update_one(query, update, *args, **kwargs)
+                    if "$setOnInsert" in update and fault == "after_upsert":
+                        fail_once()
+                    return result
+            class Users:
+                def __getattr__(self, name):
+                    return getattr(original.users, name)
+                async def find_one(self, *args, **kwargs):
+                    if fault == "account_read" and await original.iap_events.count_documents({"event_id": "recovery-event"}):
+                        fail_once()
+                    return await original.users.find_one(*args, **kwargs)
+            class Database:
+                iap_events = Events()
+                users = Users()
+                def __getattr__(self, name):
+                    return getattr(original, name)
+            monkeypatch.setattr(server, "db", Database())
+            event = {"id": "recovery-event", "app_user_id": uid, "type": "NON_RENEWING_PURCHASE",
+                "product_id": server.FREEZE_PACK_5_ID, "transaction_id": "recovery-transaction"}
+            headers = {"Authorization": "Bearer synthetic-recovery-token"}
+            response = await client.post("/api/iap/webhook", headers=headers, json={"event": event})
+            assert failed and response.status_code == 500
+            interrupted = await original.iap_events.find_one({"event_id": event["id"]})
+            assert interrupted["app_user_id"] == uid
+            user_after_failure = await original.users.find_one({"id": uid})
+            if state == "active":
+                assert user_after_failure["freezes_available"] == 5
+                assert user_after_failure["processed_iap"] == ["synthetic-rc-recovery-purchase"]
+            elif state == "pending":
+                assert user_after_failure.get("freezes_available", 0) == 0
+                assert event["transaction_id"] not in user_after_failure.get("processed_iap", [])
+            else:
+                assert user_after_failure is None
+            for _ in range(2):
+                retry = await client.post("/api/iap/webhook", headers=headers, json={"event": event})
+                assert retry.status_code == 200 and retry.json()["credited"] == 0
+                retained = await original.iap_events.find_one({"event_id": event["id"]})
+                expected = deepcopy(interrupted)
+                if state != "active":
+                    expected.update(app_user_id=server._deleted_account_ref(uid), account_deleted=True)
+                assert retained == expected
+                assert await original.users.find_one({"id": uid}) == user_after_failure
+                assert await original.iap_events.count_documents({"event_id": event["id"]}) == 1
+                assert await original.iap_events.find_one({"event_id": "unrelated-recovery"}) == unrelated
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("raw", ["{", "null", "[]", "true", '"text"',
+    '{"event":[]}', '{"event":false}', '{"event":"text"}',
+    '{"event":{"id":{}}}', '{"event":{"app_user_id":1}}',
+    '{"event":{"type":[]}}', '{"event":{"product_id":{}}}',
+    '{"event":{"transaction_id":true}}'])
+def test_iap_webhook_rejects_malformed_input_without_writes(server, monkeypatch, raw):
+    async def run():
+        await server.startup()
+        monkeypatch.setenv("REVENUECAT_WEBHOOK_TOKEN", "synthetic-input-token")
+        before = await database_snapshot(server.db)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app, raise_app_exceptions=False), base_url="http://test") as client:
+            response = await client.post("/api/iap/webhook", content=raw,
+                headers={"Authorization": "Bearer synthetic-input-token", "Content-Type": "application/json"})
+            assert response.status_code == 400
+            assert response.json() == {"detail": "Invalid webhook payload"}
+            assert await database_snapshot(server.db) == before
+            unauthorized = await client.post("/api/iap/webhook", content=raw,
+                headers={"Authorization": "Bearer wrong-token", "Content-Type": "application/json"})
+            assert unauthorized.status_code == 401
+            assert await database_snapshot(server.db) == before
+    asyncio.run(run())
+
+@pytest.mark.parametrize("event", [None, {}, {"id": "missing-user"},
+    {"id": "future-event", "app_user_id": "synthetic-unregistered", "type": "FUTURE_TYPE",
+     "product_id": "future-product", "extra": {"nested": True}}])
+def test_iap_webhook_keeps_optional_and_future_event_compatibility(server, monkeypatch, event):
+    async def run():
+        await server.startup()
+        monkeypatch.setenv("REVENUECAT_WEBHOOK_TOKEN", "synthetic-input-token")
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app), base_url="http://test") as client:
+            response = await client.post("/api/iap/webhook", json={"event": event, "future_field": True},
+                headers={"Authorization": "Bearer synthetic-input-token"})
+            assert response.status_code == 200
+            if event and event.get("app_user_id"):
+                assert response.json()["credited"] == 0
+                assert await server.db.iap_events.count_documents({"event_id": event["id"]}) == 1
+            else:
+                assert response.json()["skipped"] == "no id"
+                assert await server.db.iap_events.count_documents({}) == 0
+            assert await server.db.users.count_documents({}) == 0
+    asyncio.run(run())
+
+def asgi_battle_player(server, client):
+    response = client.post("/api/auth/register", json=payload("asgi-fixture-password"))
+    assert response.status_code == 200
+    user = response.json()["user"]
+    room = playing_room()
+    room["host_id"] = user["id"]
+    server._battle_rooms["ABC123"] = room
+    return user, response.json()["token"], room
+
+
+@pytest.mark.parametrize("operation", ["create", "join", "read", "move", "rematch"])
+@pytest.mark.parametrize("pending", [False, True])
+def test_battle_http_pending_account_cannot_resume_play(server, operation, pending):
+    with TestClient(server.app) as client:
+        user, token, room = asgi_battle_player(server, client)
+        if operation == "rematch":
+            room.update(status="ended", winner="host")
+        if pending:
+            async def mark_pending():
+                await server.db.users.update_one({"id": user["id"]}, {"$set": {"account_deletion_pending": True}})
+            client.portal.call(mark_pending)
+        before = deepcopy(server._battle_rooms)
+        headers = {"Authorization": "Bearer " + token}
+        if operation == "read":
+            response = client.get("/api/battle/ABC123", headers=headers)
+        else:
+            path = "/api/battle/create" if operation == "create" else "/api/battle/ABC123/" + operation
+            response = client.post(path, headers=headers, json={"col": 2} if operation == "move" else {})
+        assert response.status_code == (401 if pending else 200)
+        if pending:
+            assert response.json() == {"detail": "Account is being deleted"}
+            assert server._battle_rooms == before
+            # A rejected gameplay request must not prevent explicit deletion recovery.
+            assert client.get("/api/auth/me", headers=headers).json()["user"]["account_deletion_pending"] is True
+            deleted = client.request("DELETE", "/api/auth/account", headers=headers,
+                json={"password": "asgi-fixture-password"})
+            assert deleted.status_code == 200
+            assert client.get("/api/auth/me", headers=headers).status_code == 401
+
+
+@pytest.mark.parametrize("case,code", [
+    ("missing", 4401), ("malformed", 4401), ("expired", 4401),
+    ("wrong_type", 4401), ("missing_sub", 4401), ("unknown_user", 4401),
+    ("database_failure", 1011), ("outsider", 4403), ("missing_room", 4404),
+    ("pending_deletion", 4401),
+])
+def test_battle_asgi_rejects_invalid_connections(server, monkeypatch, case, code):
+    with TestClient(server.app) as client:
+        user, token, room = asgi_battle_player(server, client)
+        before = deepcopy(room)
+        room_id = "ABC123"
+        claims = server.pyjwt.decode(token, server.get_jwt_secret(), algorithms=[server.JWT_ALGORITHM])
+        if case == "malformed":
+            token = "not-a-jwt"
+        elif case in {"expired", "wrong_type", "missing_sub", "unknown_user"}:
+            if case == "expired":
+                claims["exp"] = 1
+            elif case == "wrong_type":
+                claims["type"] = "refresh"
+            elif case == "missing_sub":
+                claims.pop("sub")
+            else:
+                claims["sub"] = "nonexistent-fixture"
+            token = server.pyjwt.encode(claims, server.get_jwt_secret(), algorithm=server.JWT_ALGORITHM)
+        elif case == "pending_deletion":
+            async def mark_pending():
+                await server.db.users.update_one({"id": user["id"]}, {"$set": {"account_deletion_pending": True}})
+            client.portal.call(mark_pending)
+        elif case == "database_failure":
+            failed_lookup = AsyncMock(side_effect=RuntimeError("synthetic outage"))
+            monkeypatch.setattr(server, "db", SimpleNamespace(
+                name=server.db.name, users=SimpleNamespace(find_one=failed_lookup)))
+        elif case == "outsider":
+            room["host_id"] = "other-player"
+            before = deepcopy(room)
+        elif case == "missing_room":
+            room_id = "ABSENT"
+        url = "/api/ws/battle/" + room_id
+        if case != "missing":
+            url += "?token=" + token
+        with pytest.raises(WebSocketDisconnect) as caught:
+            with client.websocket_connect(url) as socket:
+                socket.receive_json()
+        assert caught.value.code == code
+        if case == "database_failure":
+            failed_lookup.assert_awaited_once()
+        assert room == before
+        assert not server._battle_connections.get("ABC123")
+        assert not server._battle_tokens
+
+
+@pytest.mark.parametrize("event", ["move", "broadcast"])
+@pytest.mark.parametrize("state", ["deleted", "disabled", "terms", "rotated", "pending"])
+def test_battle_asgi_connected_session_revocation(server, state, event):
+    with TestClient(server.app) as client:
+        user, token, room = asgi_battle_player(server, client)
+        async def set_fields(fields):
+            await server.db.users.update_one({"id": user["id"]}, {"$set": fields})
+        if state == "rotated":
+            client.portal.call(set_fields, {"role": "moderation_operator", "operator_session_id": "before"})
+            token = server.create_access_token(user["id"], user["email"], "before")
+        before = deepcopy(room)
+        with client.websocket_connect("/api/ws/battle/ABC123?token=" + token) as socket:
+            assert socket.receive_json()["type"] == "state"
+            async def revoke():
+                if state == "deleted":
+                    await server.db.users.delete_one({"id": user["id"]})
+                else:
+                    field, value = {"pending": ("account_deletion_pending", True), "disabled": ("disabled", True), "terms": ("terms_version", "old"),
+                                    "rotated": ("operator_session_id", "after")}[state]
+                    await set_fields({field: value})
+            client.portal.call(revoke)
+            if event == "move":
+                socket.send_json({"type": "move", "col": 2})
+            else:
+                client.portal.call(server.broadcast_battle_state, "ABC123")
+            with pytest.raises(WebSocketDisconnect) as caught:
+                socket.receive_json()
+            assert caught.value.code == (4403 if state == "terms" else 4401)
+        assert room == before
+    assert not server._battle_connections.get("ABC123")
+    assert not server._battle_tokens
+
+
+def test_battle_asgi_valid_player_recovers_and_moves_once(server):
+    with TestClient(server.app) as client:
+        user, token, room = asgi_battle_player(server, client)
+        with client.websocket_connect("/api/ws/battle/ABC123?token=" + token) as socket:
+            assert socket.receive_json()["type"] == "state"
+            socket.send_text("invalid JSON")
+            assert socket.receive_json() == {"type": "error", "detail": "Invalid message"}
+            socket.send_json({"type": "ping"})
+            assert socket.receive_json() == {"type": "pong"}
+            socket.send_json({"type": "move", "col": 2})
+            assert socket.receive_json()["type"] == "state"
+            assert room["moves"] == 1 and room["board"][5][2] == 1
+    assert not server._battle_connections.get("ABC123")
+    assert not server._battle_tokens
+
+
+@pytest.mark.parametrize("state", ["deleted", "disabled", "terms", "rotated", "pending"])
+@pytest.mark.parametrize("winning_move", [False, True])
+def test_battle_two_peers_isolate_revocation_and_apply_result_once(server, state, winning_move):
+    with TestClient(server.app) as client:
+        host, host_token, room = asgi_battle_player(server, client)
+        guest_response = client.post("/api/auth/register", json=payload(
+            "guest-fixture-password", "guest-fixture@example.com"))
+        assert guest_response.status_code == 200
+        guest = guest_response.json()["user"]
+        guest_token = guest_response.json()["token"]
+        room["guest_id"] = guest["id"]
+        async def guest_fields(fields):
+            await server.db.users.update_one({"id": guest["id"]}, {"$set": fields})
+        if state == "rotated":
+            client.portal.call(guest_fields, {"role": "moderation_operator", "operator_session_id": "before"})
+            guest_token = server.create_access_token(guest["id"], guest["email"], "before")
+        if winning_move:
+            room["board"][5] = [1, 1, 1, 0, 2, 2, 2]
+            room["moves"] = 6
+        before_board = deepcopy(room["board"])
+        with client.websocket_connect("/api/ws/battle/ABC123?token=" + host_token) as healthy:
+            assert healthy.receive_json()["type"] == "state"
+            with client.websocket_connect("/api/ws/battle/ABC123?token=" + guest_token) as revoked:
+                assert revoked.receive_json()["type"] == "state"
+                assert len(server._battle_connections["ABC123"]) == 2
+                async def revoke_guest():
+                    if state == "deleted":
+                        await server.db.users.delete_one({"id": guest["id"]})
+                    else:
+                        field, value = {"pending": ("account_deletion_pending", True), "disabled": ("disabled", True), "terms": ("terms_version", "old"),
+                                        "rotated": ("operator_session_id", "after")}[state]
+                        await guest_fields({field: value})
+                client.portal.call(revoke_guest)
+                healthy.send_json({"type": "move", "col": 3})
+                state_message = healthy.receive_json()
+                assert state_message["type"] == "state"
+                with pytest.raises(WebSocketDisconnect) as caught:
+                    revoked.receive_json()
+                assert caught.value.code == (4403 if state == "terms" else 4401)
+                assert len(server._battle_connections["ABC123"]) == 1
+                assert len(server._battle_tokens) == 1
+                expected_board = deepcopy(before_board)
+                expected_board[5][3] = 1
+                assert room["board"] == expected_board
+                assert room["moves"] == (7 if winning_move else 1)
+                assert room["status"] == ("ended" if winning_move else "playing")
+                async def account_snapshot():
+                    return deepcopy(await server.db.users.find_one({"id": host["id"]}))
+                account = client.portal.call(account_snapshot)
+                assert account["stats"]["connect4"]["plays"] == int(winning_move)
+                assert account["stats"]["connect4"]["wins"] == int(winning_move)
+                assert account["total_plays"] == int(winning_move)
+                assert account["total_wins"] == int(winning_move)
+                # The healthy connection remains usable, but cannot replay a move
+                # after victory or while waiting for the other player's turn.
+                healthy.send_json({"type": "ping"})
+                assert healthy.receive_json() == {"type": "pong"}
+                healthy.send_json({"type": "move", "col": 3})
+                assert healthy.receive_json() == {"type": "error", "detail": (
+                    "Battle not active" if winning_move else "Not your turn")}
+                assert room["board"] == expected_board
+                assert room["moves"] == (7 if winning_move else 1)
+                assert client.portal.call(account_snapshot) == account
+    assert not server._battle_connections.get("ABC123")
+    assert not server._battle_tokens
+
+
+@pytest.mark.parametrize("state", ["deleted", "disabled", "terms", "rotated", "pending"])
+@pytest.mark.parametrize("phase", ["connect", "message", "broadcast", "malformed"])
+def test_battle_revoked_accounts_receive_no_further_state_or_moves(server, state, phase):
+    async def run():
+        await seed_startup_accounts(server, False)
+        uid = "startup-player"
+        session = "synthetic-session" if state == "rotated" else None
+        if session:
+            await server.db.users.update_one({"id": uid}, {"$set": {
+                "role": "moderation_operator", "operator_session_id": session}})
+        token = server.create_access_token(uid, "startup-player@example.com", session)
+        room = playing_room()
+        room["host_id"] = uid
+        server._battle_rooms["ABC123"] = room
+        before = deepcopy(room)
+
+        async def revoke():
+            if state == "deleted":
+                await server.db.users.delete_one({"id": uid})
+            else:
+                field, value = {"pending": ("account_deletion_pending", True), "disabled": ("disabled", True), "terms": ("terms_version", "old"),
+                                "rotated": ("operator_session_id", "replacement-session")}[state]
+                await server.db.users.update_one({"id": uid}, {"$set": {field: value}})
+
+        class Socket:
+            def __init__(self):
+                self.accept = AsyncMock()
+                self.close = AsyncMock()
+                self.sent = []
+                self.received = False
+
+            async def send_json(self, message):
+                self.sent.append(deepcopy(message))
+
+            async def receive_json(self):
+                if self.received:
+                    raise server.WebSocketDisconnect()
+                self.received = True
+                await revoke()
+                if phase == "malformed":
+                    raise ValueError("synthetic invalid JSON")
+                if phase == "broadcast":
+                    await server.broadcast_battle_state("ABC123")
+                    raise server.WebSocketDisconnect()
+                return {"type": "move", "col": 2}
+
+        socket = Socket()
+        if phase == "connect":
+            await revoke()
+        await server.ws_battle(socket, "ABC123", token)
+        socket.close.assert_awaited_once_with(code=4403 if state == "terms" else 4401)
+        assert len(socket.sent) == (0 if phase == "connect" else 1)
+        assert room == before
+        assert not server._battle_connections.get("ABC123")
+        assert socket not in server._battle_tokens
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("game,capacity", [("dominoes", 2), ("spades", 4)])
+@pytest.mark.parametrize("phase", ["waiting", "playing", "ended"])
+def test_account_deletion_removes_affected_tables_and_preserves_other_players(server, game, capacity, phase):
+    async def run():
+        await server.startup()
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app), base_url="http://test") as client:
+            accounts = []
+            for i in range(capacity + 1):
+                registered = await client.post("/api/auth/register", json=payload(
+                    "table-deletion-fixture", f"table-delete-{i}@example.com"))
+                assert registered.status_code == 200
+                accounts.append((registered.json()["user"], {
+                    "Authorization": "Bearer " + registered.json()["token"]}))
+            owner, owner_headers = accounts[0]
+            peer, peer_headers = accounts[1]
+            unrelated, unrelated_headers = accounts[-1]
+            created = await client.post("/api/tables/match", headers=owner_headers,
+                                        json={"game": game, "visibility": "private"})
+            assert created.status_code == 200
+            code = created.json()["id"]
+            if phase != "waiting":
+                for _, headers in accounts[1:capacity]:
+                    joined = await client.post(f"/api/tables/{code}/join", headers=headers)
+                    assert joined.status_code == 200
+                assert joined.json()["status"] == "playing"
+            if phase == "ended":
+                assert (await client.post(f"/api/tables/{code}/leave", headers=owner_headers)).status_code == 200
+            other = await client.post("/api/tables/match", headers=unrelated_headers,
+                                      json={"game": game, "visibility": "private"})
+            assert other.status_code == 200
+            other_code = other.json()["id"]
+            assert other_code != code
+            before = await database_snapshot(server.db)
+            # A failed password check must leave every record and index unchanged.
+            denied = await client.request("DELETE", "/api/auth/account", headers=owner_headers,
+                                          json={"password": "incorrect-fixture"})
+            assert denied.status_code == 401
+            assert await database_snapshot(server.db) == before
+            survivors = {u["id"]: deepcopy(await server.db.users.find_one({"id": u["id"]}))
+                         for u, _ in accounts[1:]}
+            other_before = deepcopy(await server.db.game_tables.find_one({"_id": other_code}))
+            deleted = await client.request("DELETE", "/api/auth/account", headers=owner_headers,
+                                           json={"password": "table-deletion-fixture"})
+            assert deleted.status_code == 200 and deleted.json()["deleted"] is True
+            assert await server.db.users.find_one({"id": owner["id"]}) is None
+            assert await server.db.game_tables.find_one({"_id": code}) is None
+            assert await server.db.game_tables.count_documents({"participant_ids": owner["id"]}) == 0
+            assert await server.db.game_tables.count_documents({"members.id": owner["id"]}) == 0
+            for uid, account in survivors.items():
+                assert await server.db.users.find_one({"id": uid}) == account
+            assert await server.db.game_tables.find_one({"_id": other_code}) == other_before
+            # Old bearer access is revoked; peers get no cached table or hand.
+            assert (await client.get("/api/auth/me", headers=owner_headers)).status_code == 401
+            assert (await client.get(f"/api/tables/{code}", headers=owner_headers)).status_code == 401
+            for method, path in [("GET", f"/api/tables/{code}"), ("POST", f"/api/tables/{code}/join")]:
+                missing = await client.request(method, path, headers=peer_headers)
+                assert missing.status_code == 404
+                assert set(missing.json()) == {"detail"}
+            assert (await client.get("/api/tables/current", headers=peer_headers)).json()["room"] is None
+            assert (await client.get(f"/api/tables/{other_code}", headers=unrelated_headers)).status_code == 200
+            assert (await client.get("/api/auth/me", headers=peer_headers)).status_code == 200
+    asyncio.run(run())
+
+
+
+@pytest.mark.parametrize("password", ["a" * 73, "é" * 37, "🔐" * 19, "a" * 71 + "é"])
+def test_registration_rejects_long_password_without_account_or_token(server, password):
+    async def run():
+        await server.startup()
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app), base_url="http://test") as client:
+            response = await client.post("/api/auth/register", json=payload(password))
+            assert response.status_code == 400
+            assert response.json() == {"detail": "Password is too long. Please choose a shorter password."}
+            assert not response.cookies
+            assert await server.db.users.count_documents({}) == 0
+            login = await client.post("/api/auth/login", json=payload(password))
+            assert login.status_code == 401
+            assert "token" not in login.json()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("password", ["a" * 72, "é" * 36, "🔐" * 18, "a" * 70 + "é"])
+def test_boundary_register_login_delete_and_revoke_token(server, password):
+    async def run():
+        await server.startup()
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app), base_url="http://test") as client:
+            registered = await client.post("/api/auth/register", json=payload(password))
+            assert registered.status_code == 200
+            assert "password_hash" not in registered.json()["user"]
+            saved = await server.db.users.find_one({"email": payload(password)["email"]})
+            assert bcrypt.checkpw(password.encode(), saved["password_hash"].encode())
+            assert "password" not in saved
+            bad = await client.post("/api/auth/login", json=payload("wrong-password"))
+            assert bad.status_code == 401 and "token" not in bad.json()
+            logged = await client.post("/api/auth/login", json=payload(password))
+            assert logged.status_code == 200
+            headers = {"Authorization": "Bearer " + logged.json()["token"]}
+            assert (await client.get("/api/auth/me", headers=headers)).status_code == 200
+            denied = await client.request("DELETE", "/api/auth/account", headers=headers, json={"password": "wrong-password"})
+            assert denied.status_code == 401
+            assert await server.db.users.count_documents({}) == 1
+            deleted = await client.request("DELETE", "/api/auth/account", headers=headers, json={"password": password})
+            assert deleted.status_code == 200 and deleted.json()["deleted"] is True
+            assert await server.db.users.count_documents({}) == 0
+            assert (await client.get("/api/auth/me", headers=headers)).status_code == 401
+            assert (await client.post("/api/auth/login", json=payload(password))).status_code == 401
+    asyncio.run(run())
+
+
+def test_legacy_long_password_can_login_and_delete_without_rehash(server):
+    async def run():
+        await server.startup()
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app), base_url="http://test") as client:
+            registered = await client.post("/api/auth/register", json=payload("initial-fixture"))
+            assert registered.status_code == 200
+            password = "é" * 50
+            legacy_hash = bcrypt.hashpw(password.encode(), bcrypt.gensalt()).decode()
+            await server.db.users.update_one({"email": payload(password)["email"]}, {"$set": {"password_hash": legacy_hash}})
+            before = deepcopy(await server.db.users.find_one({"email": payload(password)["email"]}))
+            logged = await client.post("/api/auth/login", json=payload(password))
+            assert logged.status_code == 200
+            assert await server.db.users.find_one({"email": payload(password)["email"]}) == before
+            headers = {"Authorization": "Bearer " + logged.json()["token"]}
+            deleted = await client.request("DELETE", "/api/auth/account", headers=headers, json={"password": password})
+            assert deleted.status_code == 200
+            assert await server.db.users.count_documents({}) == 0
+            assert (await client.get("/api/auth/me", headers=headers)).status_code == 401
+    asyncio.run(run())
+
+
+async def seed_startup_accounts(server, existing_operator):
+    """Synthetic established player and optionally a configured operator."""
+    player = {
+        "id": "startup-player", "email": "startup-player@example.com",
+        "name": "Established Player", "password_hash": server.hash_password("player-fixture-password"),
+        "xp": 123, "total_wins": 7, "stats": {"chess": {"wins": 7}},
+        "terms_accepted_at": "2026-01-01T00:00:00+00:00", "terms_version": server.TERMS_VERSION,
+    }
+    await server.db.users.insert_one(player)
+    if existing_operator:
+        await server.db.users.insert_one({
+            **player, "_id": "operator-record", "id": "startup-operator",
+            "email": "startup-operator@example.com", "role": "moderation_operator",
+            "password_hash": server.hash_password("old-operator-fixture"), "disabled": True,
+        })
+    await server.db.game_events.insert_one({"id": "preserved-event", "user_id": player["id"], "score": 7})
+
+
+async def database_snapshot(db):
+    return {
+        name: {
+            "documents": deepcopy(await db[name].find({}).sort("_id", 1).to_list(length=None)),
+            "indexes": deepcopy(await db[name].index_information()),
+        }
+        for name in sorted(await db.list_collection_names())
+    }
+
+
+def test_operator_rotation_revokes_old_sessions_but_restart_preserves_them(server, monkeypatch):
+    async def run():
+        email = "rotation-fixture@example.com"
+        monkeypatch.setenv("ADMIN_EMAIL", email)
+        monkeypatch.setenv("ADMIN_PASSWORD", "old-synthetic-password")
+        await server.startup()
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app), base_url="http://test") as client:
+            async def sign_in(password):
+                response = await client.post("/api/auth/login", json=payload(password, email))
+                assert response.status_code == 200
+                return {"Authorization": "Bearer " + response.json()["token"]}
+
+            old_headers = await sign_in("old-synthetic-password")
+            operator = await server.db.users.find_one({"email": email})
+            legacy_token = server.create_access_token(operator["id"], email)
+            legacy_headers = {"Authorization": "Bearer " + legacy_token}
+            assert (await client.get("/api/safety/moderation/reports", headers=legacy_headers)).status_code == 401
+            await server.startup()
+            assert (await client.get("/api/safety/moderation/reports", headers=old_headers)).status_code == 200
+            assert (await server.db.users.find_one({"email": email}))["operator_session_id"] == operator["operator_session_id"]
+            monkeypatch.setenv("ADMIN_PASSWORD", "new-synthetic-password")
+            await server.startup()
+            assert (await client.post("/api/auth/login", json=payload("old-synthetic-password", email))).status_code == 401
+            assert (await client.get("/api/safety/moderation/reports", headers=old_headers)).status_code == 401
+            assert (await client.get("/api/auth/me", headers=old_headers)).status_code == 401
+            new_headers = await sign_in("new-synthetic-password")
+            assert (await client.get("/api/safety/moderation/reports", headers=new_headers)).status_code == 200
+            # Returning to a previous password must not revive its earlier token.
+            monkeypatch.setenv("ADMIN_PASSWORD", "old-synthetic-password")
+            await server.startup()
+            assert (await client.get("/api/safety/moderation/reports", headers=old_headers)).status_code == 401
+            assert (await client.get("/api/safety/moderation/reports", headers=new_headers)).status_code == 401
+            restored_headers = await sign_in("old-synthetic-password")
+            assert (await client.get("/api/safety/moderation/reports", headers=restored_headers)).status_code == 200
+            await server.db.users.update_one({"email": email}, {"$set": {"disabled": True}})
+            await server.startup()
+            assert (await client.get("/api/safety/moderation/reports", headers=restored_headers)).status_code == 401
+            reenabled_headers = await sign_in("old-synthetic-password")
+            assert (await client.get("/api/safety/moderation/reports", headers=reenabled_headers)).status_code == 200
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("existing_operator", [False, True])
+@pytest.mark.parametrize("password", ["a" * 73, "é" * 37, "🔐" * 19, "a" * 71 + "é"])
+def test_invalid_operator_startup_preserves_database(server, monkeypatch, existing_operator, password):
+    async def run():
+        await seed_startup_accounts(server, existing_operator)
+        before = await database_snapshot(server.db)
+        monkeypatch.setenv("ADMIN_EMAIL", "startup-operator@example.com")
+        monkeypatch.setenv("ADMIN_PASSWORD", password)
+        with pytest.raises(RuntimeError, match="^ADMIN_PASSWORD must not exceed 72 UTF-8 bytes$"):
+            await server.startup()
+        # Includes hashes, account metadata, event records, indexes and collection names.
+        assert await database_snapshot(server.db) == before
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("existing_operator", [False, True])
+@pytest.mark.parametrize("password", ["a" * 72, "é" * 36, "🔐" * 18, " " + "a" * 70 + " "])
+def test_boundary_operator_startup_provisions_usable_credentials(server, monkeypatch, existing_operator, password):
+    async def run():
+        await seed_startup_accounts(server, existing_operator)
+        player_before = deepcopy(await server.db.users.find_one({"id": "startup-player"}))
+        event_before = deepcopy(await server.db.game_events.find_one({"id": "preserved-event"}))
+        monkeypatch.setenv("ADMIN_EMAIL", "startup-operator@example.com")
+        monkeypatch.setenv("ADMIN_PASSWORD", password)
+        await server.startup()
+        operator = await server.db.users.find_one({"email": "startup-operator@example.com"})
+        assert operator["role"] == "moderation_operator" and operator["disabled"] is False
+        assert bcrypt.checkpw(password.encode(), operator["password_hash"].encode())
+        if existing_operator:
+            assert operator["id"] == "startup-operator" and operator["xp"] == 123
+        else:
+            assert operator["provisioned_by_config"] is True
+        assert await server.db.users.count_documents({}) == 2
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app), base_url="http://test") as client:
+            old = await client.post("/api/auth/login", json=payload("old-operator-fixture", operator["email"]))
+            assert old.status_code == 401 and "token" not in old.json()
+            logged = await client.post("/api/auth/login", json=payload(password, operator["email"]))
+            assert logged.status_code == 200 and "password_hash" not in logged.json()["user"]
+            headers = {"Authorization": "Bearer " + logged.json()["token"]}
+            assert (await client.get("/api/safety/moderation/reports", headers=headers)).status_code == 200
+            player_login = await client.post("/api/auth/login", json=payload("player-fixture-password", player_before["email"]))
+            assert player_login.status_code == 200
+            player_headers = {"Authorization": "Bearer " + player_login.json()["token"]}
+            assert (await client.get("/api/safety/moderation/reports", headers=player_headers)).status_code == 403
+        assert await server.db.users.find_one({"id": "startup-player"}) == player_before
+        assert await server.db.game_events.find_one({"id": "preserved-event"}) == event_before
+    asyncio.run(run())
+
+
+
+def test_account_deletion_cleans_relationships_and_pseudonymizes_audit_records(server):
+    """Synthetic persisted references survive only in pseudonymous audit form."""
+    async def run():
+        await server.startup()
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app), base_url="http://test") as client:
+            accounts = []
+            for i in range(3):
+                response = await client.post("/api/auth/register", json=payload(
+                    "reference-deletion-fixture", f"reference-delete-{i}@example.com"))
+                assert response.status_code == 200
+                accounts.append(response.json())
+            uid, peer, other = [a["user"]["id"] for a in accounts]
+            headers = {"Authorization": "Bearer " + accounts[0]["token"]}
+            # Include both directions and unrelated edges to detect blanket cleanup.
+            await server.db.users.update_one({"id": peer}, {"$set": {
+                "friend_ids": [uid, other], "blocked_user_ids": [uid, other]}})
+            await server.db.users.update_one({"id": other}, {"$set": {
+                "friend_ids": [peer], "blocked_user_ids": [peer]}})
+            events = [
+                {"_id": "owned-event", "user_id": uid, "game": "dominoes"},
+                {"_id": "peer-event", "user_id": peer, "game": "spades"},
+            ]
+            reports = [
+                {"_id": "as-reporter", "reporter_user_id": uid, "reported_user_id": peer},
+                {"_id": "as-reported", "reporter_user_id": peer, "reported_user_id": uid},
+                {"_id": "both-roles", "reporter_user_id": uid, "reported_user_id": uid},
+                {"_id": "unrelated-report", "reporter_user_id": peer, "reported_user_id": other},
+            ]
+            for report in reports:
+                report.update(reason="synthetic-test", status="open", created_at="fixture-time")
+            purchases = [
+                {"_id": "owned-purchase", "event_id": "synthetic-owned", "app_user_id": uid},
+                {"_id": "peer-purchase", "event_id": "synthetic-peer", "app_user_id": peer},
+            ]
+            for purchase in purchases:
+                purchase.update(product_id="rmc.freeze.pack5", environment="SANDBOX")
+            await server.db.game_events.insert_many(deepcopy(events))
+            await server.db.safety_reports.insert_many(deepcopy(reports))
+            await server.db.iap_events.insert_many(deepcopy(purchases))
+            before = await database_snapshot(server.db)
+            denied = await client.request("DELETE", "/api/auth/account", headers=headers,
+                                          json={"password": "wrong-reference-fixture"})
+            assert denied.status_code == 401
+            assert await database_snapshot(server.db) == before
+            peer_before = await server.db.users.find_one({"id": peer})
+            other_before = await server.db.users.find_one({"id": other})
+            deleted = await client.request("DELETE", "/api/auth/account", headers=headers,
+                                           json={"password": "reference-deletion-fixture"})
+            assert deleted.status_code == 200 and deleted.json()["deleted"] is True
+            assert await server.db.users.find_one({"id": uid}) is None
+            peer_before.update(friend_ids=[other], blocked_user_ids=[other])
+            assert await server.db.users.find_one({"id": peer}) == peer_before
+            assert await server.db.users.find_one({"id": other}) == other_before
+            assert await server.db.game_events.find({}).to_list(None) == [events[1]]
+            retained = {r["_id"]: r for r in await server.db.safety_reports.find({}).to_list(None)}
+            assert set(retained) == {r["_id"] for r in reports}
+            ref = retained["as-reporter"]["reporter_user_id"]
+            assert ref.startswith("deleted:") and len(ref) == len("deleted:") + 64
+            assert uid not in ref and ref not in (peer, other)
+            # All original evidence fields remain intact; only affected identity fields change.
+            for original in reports:
+                expected = deepcopy(original)
+                for role in ("reporter", "reported"):
+                    if expected[role + "_user_id"] == uid:
+                        expected[role + "_user_id"] = ref
+                        expected[role + "_user_deleted"] = True
+                assert retained[original["_id"]] == expected
+            retained_iap = {r["_id"]: r for r in await server.db.iap_events.find({}).to_list(None)}
+            assert set(retained_iap) == {r["_id"] for r in purchases}
+            expected_purchase = dict(purchases[0], app_user_id=ref, account_deleted=True)
+            assert retained_iap["owned-purchase"] == expected_purchase
+            assert retained_iap["peer-purchase"] == purchases[1]
+            after = await database_snapshot(server.db)
+            assert (await client.get("/api/auth/me", headers=headers)).status_code == 401
+            assert (await client.request("DELETE", "/api/auth/account", headers=headers,
+                    json={"password": "reference-deletion-fixture"})).status_code == 401
+            assert await database_snapshot(server.db) == after
+            for account in accounts[1:]:
+                assert (await client.get("/api/auth/me", headers={
+                    "Authorization": "Bearer " + account["token"]})).status_code == 200
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("pause_at", ["score_update", "event_insert", "account_remove"])
+def test_deletion_racing_score_never_leaves_personal_event(server, monkeypatch, pause_at):
+    async def run():
+        await server.startup()
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(
+                app=server.app, raise_app_exceptions=False), base_url="http://test") as client:
+            response = await client.post("/api/auth/register", json=payload("race-delete-fixture"))
+            assert response.status_code == 200
+            uid = response.json()["user"]["id"]
+            headers = {"Authorization": "Bearer " + response.json()["token"]}
+            entered, resume = asyncio.Event(), asyncio.Event()
+            original = server.db
+
+            class Collection:
+                def __init__(self, collection, name):
+                    self.collection, self.name = collection, name
+                def __getattr__(self, name):
+                    return getattr(self.collection, name)
+                async def update_one(self, query, update, *args, **kwargs):
+                    if pause_at == "score_update" and "stats" in update.get("$set", {}):
+                        entered.set()
+                        await asyncio.wait_for(resume.wait(), 5)
+                    return await self.collection.update_one(query, update, *args, **kwargs)
+                async def insert_one(self, doc, *args, **kwargs):
+                    if pause_at == "event_insert":
+                        entered.set()
+                        await asyncio.wait_for(resume.wait(), 5)
+                    return await self.collection.insert_one(doc, *args, **kwargs)
+                async def delete_one(self, query, *args, **kwargs):
+                    if pause_at == "account_remove":
+                        entered.set()
+                        await asyncio.wait_for(resume.wait(), 5)
+                    return await self.collection.delete_one(query, *args, **kwargs)
+
+            class Database:
+                def __getattr__(self, name):
+                    if name in ("users", "game_events"):
+                        return Collection(getattr(original, name), name)
+                    return getattr(original, name)
+            monkeypatch.setattr(server, "db", Database())
+            async def score():
+                return await client.post("/api/games/submit", headers=headers,
+                    json={"game_id": "chess", "won": False, "score": 1})
+            async def delete():
+                return await client.request("DELETE", "/api/auth/account", headers=headers,
+                    json={"password": "race-delete-fixture"})
+            task = asyncio.create_task(delete() if pause_at == "account_remove" else score())
+            try:
+                await asyncio.wait_for(entered.wait(), 5)
+                other = await (score() if pause_at == "account_remove" else delete())
+            finally:
+                resume.set()
+            first = await asyncio.wait_for(task, 5)
+            deletion, submission = (first, other) if pause_at == "account_remove" else (other, first)
+            assert deletion.status_code == 200
+            assert await original.users.find_one({"id": uid}) is None
+            assert await original.game_events.count_documents({"user_id": uid}) == 0
+            assert submission.status_code == 401
+    asyncio.run(run())
+
+
+def test_deletion_cleanup_can_retry_after_failure_and_blocks_scores(server, monkeypatch):
+    async def run():
+        await server.startup()
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(
+                app=server.app, raise_app_exceptions=False), base_url="http://test") as client:
+            registered = await client.post("/api/auth/register", json=payload("retry-delete-fixture"))
+            assert registered.status_code == 200
+            uid = registered.json()["user"]["id"]
+            headers = {"Authorization": "Bearer " + registered.json()["token"]}
+            score = await client.post("/api/games/submit", headers=headers,
+                json={"game_id": "chess", "won": False, "score": 1})
+            assert score.status_code == 200
+            assert await server.db.game_events.count_documents({"user_id": uid}) == 1
+            original = server.db
+            class Events:
+                def __getattr__(self, name):
+                    return getattr(original.game_events, name)
+                async def delete_many(self, *args, **kwargs):
+                    raise RuntimeError("synthetic deletion cleanup interruption")
+            class Database:
+                game_events = Events()
+                def __getattr__(self, name):
+                    return getattr(original, name)
+            monkeypatch.setattr(server, "db", Database())
+            failed = await client.request("DELETE", "/api/auth/account", headers=headers,
+                json={"password": "retry-delete-fixture"})
+            assert failed.status_code == 500
+            monkeypatch.setattr(server, "db", original)
+            assert (await original.users.find_one({"id": uid}))["account_deletion_pending"] is True
+            blocked = await client.post("/api/games/submit", headers=headers,
+                json={"game_id": "chess", "won": True, "score": 2})
+            assert blocked.status_code == 401
+            assert await original.game_events.count_documents({"user_id": uid}) == 1
+            retried = await client.request("DELETE", "/api/auth/account", headers=headers,
+                json={"password": "retry-delete-fixture"})
+            assert retried.status_code == 200
+            assert await original.users.find_one({"id": uid}) is None
+            assert await original.game_events.count_documents({"user_id": uid}) == 0
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("game", ["dominoes", "spades"])
+@pytest.mark.parametrize("operation", ["create", "join"])
+def test_table_write_racing_deletion_leaves_no_player_reference(server, monkeypatch, game, operation):
+    async def run():
+        await server.startup()
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(
+                app=server.app, raise_app_exceptions=False), base_url="http://test") as client:
+            accounts = []
+            for i in range(3):
+                r = await client.post("/api/auth/register", json=payload(
+                    "table-race-fixture", f"table-race-{i}@example.com"))
+                assert r.status_code == 200
+                accounts.append(r.json())
+            uid = accounts[0]["user"]["id"]
+            headers = [{"Authorization": "Bearer " + a["token"]} for a in accounts]
+            host_room = await client.post("/api/tables/match", headers=headers[1],
+                json={"game": game, "visibility": "private"})
+            assert host_room.status_code == 200
+            code = host_room.json()["id"]
+            unrelated = await client.post("/api/tables/match", headers=headers[2],
+                json={"game": game, "visibility": "private"})
+            assert unrelated.status_code == 200
+            other_code = unrelated.json()["id"]
+            other_before = await server.db.game_tables.find_one({"_id": other_code})
+            entered, resume = asyncio.Event(), asyncio.Event()
+            rooms = server.table_service.rooms
+            written = {}
+            class Rooms:
+                def __getattr__(self, name):
+                    return getattr(rooms, name)
+                async def insert_one(self, doc, *args, **kwargs):
+                    if operation == "create":
+                        written.update(doc)
+                        entered.set()
+                        await asyncio.wait_for(resume.wait(), 5)
+                    return await rooms.insert_one(doc, *args, **kwargs)
+                async def replace_one(self, query, doc, *args, **kwargs):
+                    if operation == "join":
+                        written.update(doc)
+                        entered.set()
+                        await asyncio.wait_for(resume.wait(), 5)
+                    return await rooms.replace_one(query, doc, *args, **kwargs)
+            monkeypatch.setattr(server.table_service, "rooms", Rooms())
+            async def write():
+                if operation == "create":
+                    return await client.post("/api/tables/match", headers=headers[0],
+                        json={"game": game, "visibility": "private"})
+                return await client.post(f"/api/tables/{code}/join", headers=headers[0])
+            task = asyncio.create_task(write())
+            try:
+                await asyncio.wait_for(entered.wait(), 5)
+                deleted = await client.request("DELETE", "/api/auth/account", headers=headers[0],
+                    json={"password": "table-race-fixture"})
+                assert deleted.status_code == 200
+            finally:
+                resume.set()
+            response = await asyncio.wait_for(task, 5)
+            assert await server.db.users.find_one({"id": uid}) is None
+            assert await rooms.count_documents({"participant_ids": uid}) == 0
+            assert await rooms.count_documents({"members.id": uid}) == 0
+            assert response.status_code in (401, 404, 409, 410)
+            assert "members" not in response.json() and "state" not in response.json()
+            absent = await client.get(f"/api/tables/{written['_id']}", headers=headers[1])
+            assert absent.status_code == 404
+            assert await rooms.find_one({"_id": other_code}) == other_before
+            assert (await client.get(f"/api/tables/{other_code}", headers=headers[2])).status_code == 200
+            if operation == "create":
+                assert (await client.get(f"/api/tables/{code}", headers=headers[1])).status_code == 200
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("game", ["dominoes", "spades"])
+@pytest.mark.parametrize("operation", ["create", "join"])
+def test_pending_deletion_cannot_create_or_join_table(server, game, operation):
+    async def run():
+        await server.startup()
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app), base_url="http://test") as client:
+            accounts = []
+            for i in range(2):
+                r = await client.post("/api/auth/register", json=payload(
+                    "pending-table-fixture", f"pending-table-{i}@example.com"))
+                assert r.status_code == 200
+                accounts.append(r.json())
+            headers = [{"Authorization": "Bearer " + a["token"]} for a in accounts]
+            created = await client.post("/api/tables/match", headers=headers[1],
+                json={"game": game, "visibility": "private"})
+            assert created.status_code == 200
+            await server.db.users.update_one({"id": accounts[0]["user"]["id"]},
+                {"$set": {"account_deletion_pending": True}})
+            before = await database_snapshot(server.db)
+            if operation == "create":
+                response = await client.post("/api/tables/match", headers=headers[0],
+                    json={"game": game, "visibility": "private"})
+            else:
+                response = await client.post(f"/api/tables/{created.json()['id']}/join", headers=headers[0])
+            assert response.status_code == 401
+            assert await database_snapshot(server.db) == before
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("operation,deleted_role,pause_write", [
+    ("add", "actor", 1), ("add", "actor", 2),
+    ("add", "target", 1), ("add", "target", 2),
+    ("add", "third", 1), ("add", "third", 2),
+    ("remove", "third", 1), ("remove", "third", 2),
+])
+def test_friend_writes_racing_deletion_do_not_restore_references(
+        server, monkeypatch, operation, deleted_role, pause_write):
+    async def run():
+        await server.startup()
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(
+                app=server.app, raise_app_exceptions=False), base_url="http://test") as client:
+            accounts = []
+            for i in range(4):
+                r = await client.post("/api/auth/register", json=payload(
+                    "friend-race-fixture", f"friend-race-{i}@example.com"))
+                assert r.status_code == 200
+                accounts.append(r.json())
+            ids = [a["user"]["id"] for a in accounts]
+            headers = [{"Authorization": "Bearer " + a["token"]} for a in accounts]
+            actor, target, third, other = ids
+            for index in (0, 1):
+                friends = [third, other]
+                if operation == "remove":
+                    friends.append(ids[1 - index])
+                await server.db.users.update_one({"id": ids[index]}, {"$set": {"friend_ids": friends}})
+            other_before = await server.db.users.find_one({"id": other})
+            entered, resume = asyncio.Event(), asyncio.Event()
+            original = server.db
+            writes = 0
+            class Users:
+                def __getattr__(self, name):
+                    return getattr(original.users, name)
+                async def update_one(self, query, update, *args, **kwargs):
+                    nonlocal writes
+                    if any("friend_ids" in update.get(key, {}) for key in ("$set", "$addToSet", "$pull")):
+                        writes += 1
+                        if writes == pause_write:
+                            entered.set()
+                            await asyncio.wait_for(resume.wait(), 5)
+                    return await original.users.update_one(query, update, *args, **kwargs)
+            class Database:
+                users = Users()
+                def __getattr__(self, name):
+                    return getattr(original, name)
+            monkeypatch.setattr(server, "db", Database())
+            async def change():
+                if operation == "add":
+                    return await client.post("/api/friends/add", headers=headers[0],
+                        json={"email": "friend-race-1@example.com"})
+                return await client.delete(f"/api/friends/{target}", headers=headers[0])
+            task = asyncio.create_task(change())
+            deleted_index = {"actor": 0, "target": 1, "third": 2}[deleted_role]
+            deleted_id = ids[deleted_index]
+            try:
+                await asyncio.wait_for(entered.wait(), 5)
+                removed = await client.request("DELETE", "/api/auth/account", headers=headers[deleted_index],
+                    json={"password": "friend-race-fixture"})
+                assert removed.status_code == 200
+            finally:
+                resume.set()
+            response = await asyncio.wait_for(task, 5)
+            assert await original.users.find_one({"id": deleted_id}) is None
+            assert await original.users.count_documents({"friend_ids": deleted_id}) == 0
+            assert await original.users.find_one({"id": other}) == other_before
+            for uid in (actor, target):
+                if uid != deleted_id:
+                    survivor = await original.users.find_one({"id": uid})
+                    assert other in survivor["friend_ids"]
+                    if deleted_role != "third":
+                        assert third in survivor["friend_ids"]
+            if deleted_role == "third":
+                assert response.status_code == 200
+                for uid, counterpart in ((actor, target), (target, actor)):
+                    survivor = await original.users.find_one({"id": uid})
+                    assert (counterpart in survivor["friend_ids"]) == (operation == "add")
+            else:
+                assert response.status_code in (401, 404)
+                assert "friend" not in response.json()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("pending_index", [0, 1])
+def test_friend_add_rejects_pending_deletion_without_writes(server, pending_index):
+    async def run():
+        await server.startup()
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app), base_url="http://test") as client:
+            accounts = []
+            for i in range(2):
+                r = await client.post("/api/auth/register", json=payload(
+                    "friend-pending-fixture", f"friend-pending-{i}@example.com"))
+                assert r.status_code == 200
+                accounts.append(r.json())
+            await server.db.users.update_one({"id": accounts[pending_index]["user"]["id"]},
+                {"$set": {"account_deletion_pending": True}})
+            before = await database_snapshot(server.db)
+            response = await client.post("/api/friends/add",
+                headers={"Authorization": "Bearer " + accounts[0]["token"]},
+                json={"email": "friend-pending-1@example.com"})
+            assert response.status_code == (401 if pending_index == 0 else 404)
+            assert await database_snapshot(server.db) == before
+    asyncio.run(run())
+
+@pytest.mark.parametrize("operation", ["report", "block"])
+@pytest.mark.parametrize("deleted_index", [0, 1])
+@pytest.mark.parametrize("deletion_state", ["completed", "pending", "none"])
+def test_safety_audit_insert_racing_deletion_preserves_pseudonymous_evidence(
+        server, monkeypatch, operation, deleted_index, deletion_state):
+    async def run():
+        await server.startup()
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app),
+                base_url="http://test") as client:
+            accounts = []
+            for i in range(3):
+                response = await client.post("/api/auth/register", json=payload(
+                    "safety-race-fixture", f"safety-race-{i}@example.com"))
+                assert response.status_code == 200
+                accounts.append(response.json())
+            ids = [a["user"]["id"] for a in accounts]
+            headers = [{"Authorization": "Bearer " + a["token"]} for a in accounts]
+            original = server.db
+            unrelated = {"id": "unrelated-audit", "reporter_user_id": ids[2],
+                "reported_user_id": ids[2], "reason": "retained fixture", "status": "resolved"}
+            await original.safety_reports.insert_one(deepcopy(unrelated))
+            before_unrelated = await original.safety_reports.find_one({"id": unrelated["id"]})
+            entered, resume = asyncio.Event(), asyncio.Event()
+            inserted = {}
+            class Reports:
+                def __getattr__(self, name):
+                    return getattr(original.safety_reports, name)
+                async def insert_one(self, document, *args, **kwargs):
+                    inserted.update(deepcopy(document))
+                    entered.set()
+                    await asyncio.wait_for(resume.wait(), 5)
+                    return await original.safety_reports.insert_one(document, *args, **kwargs)
+                async def update_one(self, query, update, *args, **kwargs):
+                    if '$setOnInsert' in update:
+                        inserted.update(deepcopy(update['$setOnInsert']))
+                        entered.set()
+                        await asyncio.wait_for(resume.wait(), 5)
+                    return await original.safety_reports.update_one(query, update, *args, **kwargs)
+            class Database:
+                safety_reports = Reports()
+                def __getattr__(self, name):
+                    return getattr(original, name)
+            monkeypatch.setattr(server, "db", Database())
+            if operation == "report":
+                request = client.post("/api/safety/report", headers=headers[0],
+                    json={"reported_user_id": ids[1], "reason": "Synthetic safety report", "context": "friends"})
+            else:
+                request = client.post(f"/api/safety/block/{ids[1]}", headers=headers[0])
+            task = asyncio.create_task(request)
+            try:
+                await asyncio.wait_for(entered.wait(), 5)
+                if deletion_state == "completed":
+                    deleted = await client.request("DELETE", "/api/auth/account",
+                        headers=headers[deleted_index], json={"password": "safety-race-fixture"})
+                    assert deleted.status_code == 200
+                elif deletion_state == "pending":
+                    await original.users.update_one({"id": ids[deleted_index]},
+                        {"$set": {"account_deletion_pending": True}})
+            finally:
+                resume.set()
+            response = await asyncio.wait_for(task, 5)
+            expected_status = (401 if deleted_index == 0 else 404) if operation == 'block' and deletion_state != 'none' else 200
+            assert response.status_code == expected_status
+            retained = await original.safety_reports.find_one({"id": inserted["id"]})
+            field = ["reporter_user_id", "reported_user_id"][deleted_index]
+            flag = ["reporter_user_deleted", "reported_user_deleted"][deleted_index]
+            expected = deepcopy(inserted)
+            if deletion_state != "none":
+                expected.update({field: server._deleted_account_ref(ids[deleted_index]), flag: True})
+            retained.pop("_id")
+            assert retained == expected
+            if deletion_state != "none":
+                assert await original.safety_reports.count_documents({"$or": [
+                    {"reporter_user_id": ids[deleted_index]}, {"reported_user_id": ids[deleted_index]}]}) == 0
+            assert await original.safety_reports.find_one({"id": unrelated["id"]}) == before_unrelated
+            assert (await original.users.find_one({"id": ids[deleted_index]}) is None) == (deletion_state == "completed")
+    asyncio.run(run())
+
+@pytest.mark.parametrize("deleted_index", [0, 1])
+@pytest.mark.parametrize("deletion_state", ["completed", "pending", "none"])
+def test_block_write_racing_deletion_cannot_restore_reference(
+        server, monkeypatch, deleted_index, deletion_state):
+    async def run():
+        await server.startup()
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app),
+                base_url="http://test") as client:
+            accounts = []
+            for i in range(3):
+                r = await client.post("/api/auth/register", json=payload(
+                    "block-race-fixture", f"block-race-{i}@example.com"))
+                assert r.status_code == 200
+                accounts.append(r.json())
+            ids = [a["user"]["id"] for a in accounts]
+            headers = [{"Authorization": "Bearer " + a["token"]} for a in accounts]
+            original = server.db
+            await original.users.update_one({"id": ids[0]},
+                {"$set": {"blocked_user_ids": [ids[2]]}})
+            third_before = await original.users.find_one({"id": ids[2]})
+            entered, resume = asyncio.Event(), asyncio.Event()
+            class Users:
+                def __getattr__(self, name):
+                    return getattr(original.users, name)
+                async def update_one(self, query, update, *args, **kwargs):
+                    if "blocked_user_ids" in update.get("$addToSet", {}):
+                        entered.set()
+                        await asyncio.wait_for(resume.wait(), 5)
+                    return await original.users.update_one(query, update, *args, **kwargs)
+            class Database:
+                users = Users()
+                def __getattr__(self, name):
+                    return getattr(original, name)
+            monkeypatch.setattr(server, "db", Database())
+            task = asyncio.create_task(client.post(f"/api/safety/block/{ids[1]}", headers=headers[0]))
+            try:
+                await asyncio.wait_for(entered.wait(), 5)
+                if deletion_state == "completed":
+                    deleted = await client.request("DELETE", "/api/auth/account",
+                        headers=headers[deleted_index], json={"password": "block-race-fixture"})
+                    assert deleted.status_code == 200
+                elif deletion_state == "pending":
+                    await original.users.update_one({"id": ids[deleted_index]},
+                        {"$set": {"account_deletion_pending": True}})
+            finally:
+                resume.set()
+            response = await asyncio.wait_for(task, 5)
+            assert await original.users.find_one({"id": ids[2]}) == third_before
+            actor = await original.users.find_one({"id": ids[0]})
+            if actor:
+                assert ids[2] in actor["blocked_user_ids"]
+            if deletion_state != "none":
+                assert response.status_code == (401 if deleted_index == 0 else 404)
+                assert "blocked_user_id" not in response.json()
+                assert not actor or ids[1] not in actor["blocked_user_ids"]
+                # The audit records a request, retained before the block applies.
+                audit = await original.safety_reports.find_one({'context': 'block'})
+                assert audit is not None
+                field = ['reporter_user_id', 'reported_user_id'][deleted_index]
+                assert audit[field] == server._deleted_account_ref(ids[deleted_index])
+                assert 'requested a block' in audit['reason']
+                assert not actor or actor.get('block_audit_intents', []) == []
+            else:
+                assert response.status_code == 200
+                assert ids[1] in actor["blocked_user_ids"]
+                retry = await client.post(f"/api/safety/block/{ids[1]}", headers=headers[0])
+                assert retry.status_code == 200 and retry.json()["already_blocked"]
+                assert await original.safety_reports.count_documents({}) == 1
+    asyncio.run(run())
+
+@pytest.mark.parametrize("timing", ["before", "during", "pending", "none"])
+def test_moderator_deletion_pseudonymizes_resolution(server, monkeypatch, timing):
+    async def run():
+        await server.startup()
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app), base_url="http://test") as client:
+            account = (await client.post("/api/auth/register", json=payload("resolver-fixture"))).json()
+            uid = account["user"]["id"]
+            original = server.db
+            await original.users.update_one({"id": uid}, {"$set": {
+                "role": "moderation_operator", "operator_session_id": "synthetic-resolver"}})
+            headers = {"Authorization": "Bearer " + server.create_access_token(
+                uid, "password-fixture@example.com", "synthetic-resolver")}
+            report = {"id": "resolution-fixture", "status": "open",
+                "reporter_user_id": "other-reporter", "reported_user_id": "other-target",
+                "reason": "Synthetic report"}
+            await original.safety_reports.insert_one(deepcopy(report))
+            unrelated = dict(report, id="unrelated-resolution", resolved_by_user_id="other-operator")
+            await original.safety_reports.insert_one(deepcopy(unrelated))
+            before_unrelated = await original.safety_reports.find_one({"id": unrelated["id"]})
+            entered, resume = asyncio.Event(), asyncio.Event()
+            class Reports:
+                def __getattr__(self, name):
+                    return getattr(original.safety_reports, name)
+                async def update_one(self, query, update, *args, **kwargs):
+                    if timing in {"during", "pending"} and update.get("$set", {}).get("resolved_by_user_id") == uid:
+                        entered.set()
+                        await asyncio.wait_for(resume.wait(), 5)
+                    return await original.safety_reports.update_one(query, update, *args, **kwargs)
+            class Database:
+                safety_reports = Reports()
+                def __getattr__(self, name):
+                    return getattr(original, name)
+            monkeypatch.setattr(server, "db", Database())
+            async def delete():
+                response = await client.request("DELETE", "/api/auth/account", headers=headers,
+                    json={"password": "resolver-fixture"})
+                assert response.status_code == 200
+            request = client.patch("/api/safety/moderation/reports/resolution-fixture",
+                headers=headers, json={"status": "resolved", "note": "Synthetic resolution"})
+            if timing in {"during", "pending"}:
+                task = asyncio.create_task(request)
+                try:
+                    await asyncio.wait_for(entered.wait(), 5)
+                    if timing == "pending":
+                        await original.users.update_one({"id": uid},
+                            {"$set": {"account_deletion_pending": True}})
+                    else:
+                        await delete()
+                finally:
+                    resume.set()
+                response = await asyncio.wait_for(task, 5)
+            else:
+                response = await request
+                if timing == "before":
+                    await delete()
+            assert response.status_code == 200
+            retained = await original.safety_reports.find_one({"id": report["id"]})
+            expected_id = uid if timing == "none" else server._deleted_account_ref(uid)
+            assert retained["resolved_by_user_id"] == expected_id
+            assert retained.get("resolved_by_user_deleted", False) == (timing != "none")
+            assert retained["status"] == "resolved"
+            assert retained["resolution_note"] == "Synthetic resolution"
+            assert retained["resolved_at"] == response.json()["resolved_at"]
+            for field in ("reporter_user_id", "reported_user_id", "reason"):
+                assert retained[field] == report[field]
+            assert await original.safety_reports.find_one({"id": unrelated["id"]}) == before_unrelated
+    asyncio.run(run())
+
+@pytest.mark.parametrize("operation", ["list", "resolve"])
+@pytest.mark.parametrize("pending", [True, False])
+def test_pending_deletion_operator_cannot_access_moderation(server, operation, pending):
+    async def run():
+        await server.startup()
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app), base_url="http://test") as client:
+            registered = await client.post("/api/auth/register", json=payload("pending-operator-fixture"))
+            assert registered.status_code == 200
+            uid = registered.json()["user"]["id"]
+            await server.db.users.update_one({"id": uid}, {"$set": {
+                "role": "moderation_operator", "operator_session_id": "pending-operator-session",
+                "account_deletion_pending": pending}})
+            headers = {"Authorization": "Bearer " + server.create_access_token(
+                uid, "password-fixture@example.com", "pending-operator-session")}
+            report = {"id": "pending-operator-report", "status": "open",
+                "reporter_user_id": "other-reporter", "reported_user_id": "other-target",
+                "reason": "Private synthetic evidence"}
+            await server.db.safety_reports.insert_one(deepcopy(report))
+            before = await server.db.safety_reports.find_one({"id": report["id"]})
+            if operation == "list":
+                response = await client.get("/api/safety/moderation/reports", headers=headers)
+            else:
+                response = await client.patch("/api/safety/moderation/reports/" + report["id"],
+                    headers=headers, json={"status": "resolved", "note": "Synthetic decision"})
+            assert response.status_code == (401 if pending else 200)
+            if pending:
+                assert "reports" not in response.json()
+                assert "Private synthetic evidence" not in response.text
+                assert await server.db.safety_reports.find_one({"id": report["id"]}) == before
+                # This narrower authorization fence must not prevent password-confirmed cleanup retries.
+                deleted = await client.request("DELETE", "/api/auth/account", headers=headers,
+                    json={"password": "pending-operator-fixture"})
+                assert deleted.status_code == 200
+                assert await server.db.users.find_one({"id": uid}) is None
+                assert await server.db.safety_reports.find_one({"id": report["id"]}) == before
+            elif operation == "list":
+                assert response.json()["reports"][0]["id"] == report["id"]
+            else:
+                assert (await server.db.safety_reports.find_one({"id": report["id"]}))["status"] == "resolved"
+    asyncio.run(run())
+
+@pytest.mark.parametrize("write_completed", [False, True])
+def test_moderator_deletion_cleanup_retries_after_audit_failure(server, monkeypatch, write_completed):
+    async def run():
+        await server.startup()
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(
+                app=server.app, raise_app_exceptions=False), base_url="http://test") as client:
+            registered = await client.post("/api/auth/register", json=payload("audit-retry-fixture"))
+            assert registered.status_code == 200
+            uid = registered.json()["user"]["id"]
+            original = server.db
+            await original.users.update_one({"id": uid}, {"$set": {
+                "role": "moderation_operator", "operator_session_id": "audit-retry-session"}})
+            headers = {"Authorization": "Bearer " + server.create_access_token(
+                uid, "password-fixture@example.com", "audit-retry-session")}
+            audit = {"id": "retry-audit", "status": "resolved",
+                "reporter_user_id": "other-reporter", "reported_user_id": "other-target",
+                "resolved_by_user_id": uid, "resolution_note": "Retained synthetic decision",
+                "resolved_at": "2026-01-01T00:00:00Z"}
+            await original.safety_reports.insert_one(deepcopy(audit))
+            unrelated = dict(audit, id="other-audit", resolved_by_user_id="other-operator")
+            await original.safety_reports.insert_one(deepcopy(unrelated))
+            unrelated_before = await original.safety_reports.find_one({"id": unrelated["id"]})
+            class Reports:
+                def __getattr__(self, name):
+                    return getattr(original.safety_reports, name)
+                async def update_many(self, query, update, *args, **kwargs):
+                    if query == {"resolved_by_user_id": uid}:
+                        if write_completed:
+                            await original.safety_reports.update_many(query, update, *args, **kwargs)
+                        raise RuntimeError("synthetic audit cleanup interruption")
+                    return await original.safety_reports.update_many(query, update, *args, **kwargs)
+            class Database:
+                safety_reports = Reports()
+                def __getattr__(self, name):
+                    return getattr(original, name)
+            monkeypatch.setattr(server, "db", Database())
+            failed = await client.request("DELETE", "/api/auth/account", headers=headers,
+                json={"password": "audit-retry-fixture"})
+            assert failed.status_code == 500
+            monkeypatch.setattr(server, "db", original)
+            assert (await original.users.find_one({"id": uid}))["account_deletion_pending"] is True
+            expected = deepcopy(audit)
+            if write_completed:
+                expected.update(resolved_by_user_id=server._deleted_account_ref(uid),
+                    resolved_by_user_deleted=True)
+            actual = await original.safety_reports.find_one({"id": audit["id"]}, {"_id": 0})
+            assert actual == expected
+            assert (await client.get("/api/safety/moderation/reports", headers=headers)).status_code == 401
+            rejected = await client.request("DELETE", "/api/auth/account", headers=headers,
+                json={"password": "wrong-fixture"})
+            assert rejected.status_code == 401
+            assert await original.safety_reports.find_one({"id": audit["id"]}, {"_id": 0}) == expected
+            retried = await client.request("DELETE", "/api/auth/account", headers=headers,
+                json={"password": "audit-retry-fixture"})
+            assert retried.status_code == 200
+            assert await original.users.find_one({"id": uid}) is None
+            expected.update(resolved_by_user_id=server._deleted_account_ref(uid),
+                resolved_by_user_deleted=True)
+            assert await original.safety_reports.find_one({"id": audit["id"]}, {"_id": 0}) == expected
+            assert await original.safety_reports.count_documents({"id": audit["id"]}) == 1
+            assert await original.safety_reports.find_one({"id": unrelated["id"]}) == unrelated_before
+            assert (await client.get("/api/safety/moderation/reports", headers=headers)).status_code == 401
+    asyncio.run(run())
+
+@pytest.mark.parametrize("delete_during_heartbeat", [True, False])
+def test_session_profile_does_not_return_deleted_account(server, monkeypatch, delete_during_heartbeat):
+    async def run():
+        await server.startup()
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app), base_url="http://test") as client:
+            registered = await client.post("/api/auth/register", json=payload("heartbeat-race-fixture"))
+            assert registered.status_code == 200
+            account = registered.json()
+            uid = account["user"]["id"]
+            headers = {"Authorization": "Bearer " + account["token"]}
+            original = server.db
+            entered, resume = asyncio.Event(), asyncio.Event()
+            class Users:
+                def __getattr__(self, name):
+                    return getattr(original.users, name)
+                async def update_one(self, query, update, *args, **kwargs):
+                    if "last_seen" in update.get("$set", {}):
+                        entered.set()
+                        await asyncio.wait_for(resume.wait(), 5)
+                    return await original.users.update_one(query, update, *args, **kwargs)
+            class Database:
+                users = Users()
+                def __getattr__(self, name):
+                    return getattr(original, name)
+            monkeypatch.setattr(server, "db", Database())
+            task = asyncio.create_task(client.get("/api/auth/me", headers=headers))
+            try:
+                await asyncio.wait_for(entered.wait(), 5)
+                if delete_during_heartbeat:
+                    deleted = await client.request("DELETE", "/api/auth/account", headers=headers,
+                        json={"password": "heartbeat-race-fixture"})
+                    assert deleted.status_code == 200
+            finally:
+                resume.set()
+            response = await asyncio.wait_for(task, 5)
+            assert response.status_code == (401 if delete_during_heartbeat else 200)
+            if delete_during_heartbeat:
+                assert "user" not in response.json()
+                assert account["user"]["email"] not in response.text
+                assert await original.users.find_one({"id": uid}) is None
+            else:
+                assert response.json()["user"]["id"] == uid
+                assert (await original.users.find_one({"id": uid})).get("last_seen")
+    asyncio.run(run())
+
+@pytest.mark.parametrize("deletion_state", ["completed", "pending", "none"])
+def test_login_rechecks_account_after_initial_lookup(server, monkeypatch, deletion_state):
+    async def run():
+        await server.startup()
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app), base_url="http://test") as client:
+            registered = await client.post("/api/auth/register", json=payload("login-race-fixture"))
+            assert registered.status_code == 200
+            uid = registered.json()["user"]["id"]
+            headers = {"Authorization": "Bearer " + registered.json()["token"]}
+            original = server.db
+            entered, resume = asyncio.Event(), asyncio.Event()
+            class Users:
+                def __getattr__(self, name):
+                    return getattr(original.users, name)
+                async def find_one(self, query, *args, **kwargs):
+                    result = await original.users.find_one(query, *args, **kwargs)
+                    if query == {"email": "password-fixture@example.com"} and not entered.is_set():
+                        entered.set()
+                        await asyncio.wait_for(resume.wait(), 5)
+                    return result
+            class Database:
+                users = Users()
+                def __getattr__(self, name):
+                    return getattr(original, name)
+            monkeypatch.setattr(server, "db", Database())
+            task = asyncio.create_task(client.post("/api/auth/login", json=payload("login-race-fixture")))
+            try:
+                await asyncio.wait_for(entered.wait(), 5)
+                if deletion_state == "completed":
+                    deleted = await client.request("DELETE", "/api/auth/account", headers=headers,
+                        json={"password": "login-race-fixture"})
+                    assert deleted.status_code == 200
+                elif deletion_state == "pending":
+                    await original.users.update_one({"id": uid}, {"$set": {"account_deletion_pending": True}})
+            finally:
+                resume.set()
+            response = await asyncio.wait_for(task, 5)
+            assert response.status_code == (401 if deletion_state == "completed" else 200)
+            if deletion_state == "completed":
+                assert "token" not in response.json() and "user" not in response.json()
+                assert await original.users.find_one({"id": uid}) is None
+            else:
+                assert response.json()["user"]["id"] == uid
+                assert response.json()["user"].get("account_deletion_pending") is (deletion_state == "pending")
+                if deletion_state == "pending":
+                    recovery_headers = {"Authorization": "Bearer " + response.json()["token"]}
+                    deleted = await client.request("DELETE", "/api/auth/account", headers=recovery_headers,
+                        json={"password": "login-race-fixture"})
+                    assert deleted.status_code == 200
+                    assert await original.users.find_one({"id": uid}) is None
+    asyncio.run(run())
+
+@pytest.mark.parametrize("pending", [True, False])
+def test_deletion_recovery_state_survives_login_and_refresh(server, pending):
+    async def run():
+        await server.startup()
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app), base_url="http://test") as client:
+            registered = await client.post("/api/auth/register", json=payload("recovery-contract-fixture"))
+            assert registered.status_code == 200
+            assert registered.json()["user"].get("account_deletion_pending") is False
+            uid = registered.json()["user"]["id"]
+            if pending:
+                await server.db.users.update_one({"id": uid}, {"$set": {"account_deletion_pending": True}})
+            logged = await client.post("/api/auth/login", json=payload("recovery-contract-fixture"))
+            assert logged.status_code == 200
+            assert logged.json()["user"].get("account_deletion_pending") is pending
+            headers = {"Authorization": "Bearer " + logged.json()["token"]}
+            refreshed = await client.get("/api/auth/me", headers=headers)
+            assert refreshed.status_code == 200
+            assert refreshed.json()["user"].get("account_deletion_pending") is pending
+            assert "password_hash" not in refreshed.json()["user"]
+            if pending:
+                deleted = await client.request("DELETE", "/api/auth/account", headers=headers,
+                    json={"password": "recovery-contract-fixture"})
+                assert deleted.status_code == 200
+                assert (await client.get("/api/auth/me", headers=headers)).status_code == 401
+    asyncio.run(run())
+
+@pytest.mark.parametrize('history', [
+    False, [], 'invalid',
+    {'rmc.freeze.pack5': False}, {'rmc.freeze.pack5': {}},
+    {'rmc.freeze.pack5': 'invalid'},
+    *[{'rmc.freeze.pack5': [{'id': 'valid-before-invalid'}, item]} for item in
+      [None, [], 'invalid', {}, {'id': None}, {'id': True}, {'id': 7},
+       {'id': ['invalid']}, {'id': {'nested': 'invalid'}}, {'id': ''}, {'id': '  '}]],
+])
+def test_iap_sync_rejects_malformed_history_before_any_credit(server, monkeypatch, history):
+    async def run():
+        await server.startup()
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app, raise_app_exceptions=False), base_url='http://test') as client:
+            account = (await client.post('/api/auth/register', json=payload('history-validation-password'))).json()
+            uid = account['user']['id']
+            headers = {'Authorization': 'Bearer ' + account['token']}
+            before = await database_snapshot(server.db)
+            provider = AsyncMock(return_value={'non_subscriptions': history})
+            monkeypatch.setattr(server, '_rc_get_subscriber', provider)
+            body = {'product_id': server.FREEZE_PACK_5_ID}
+            response = await client.post('/api/iap/sync', headers=headers, json=body)
+            assert response.status_code == 503
+            assert response.json() == {'detail': 'Purchase verification is temporarily unavailable'}
+            assert await database_snapshot(server.db) == before
+            # A repaired response must still be able to claim the first valid ID.
+            provider.return_value = {'non_subscriptions': {server.FREEZE_PACK_5_ID: [
+                {'id': 'valid-before-invalid', 'future_field': {'safe': True}},
+                {'id': 'valid-before-invalid'}]}}
+            retry = await client.post('/api/iap/sync', headers=headers, json=body)
+            assert retry.status_code == 200 and retry.json()['credited'] == 5
+            replay = await client.post('/api/iap/sync', headers=headers, json=body)
+            assert replay.status_code == 200 and replay.json()['credited'] == 0
+            user = await server.db.users.find_one({'id': uid})
+            assert user['processed_iap'] == ['valid-before-invalid']
+            assert user['freezes_available'] == 5
+    asyncio.run(run())
+
+@pytest.mark.parametrize('subscriber', [{}, {'non_subscriptions': None}, {'non_subscriptions': {}},
+    {'non_subscriptions': {'rmc.freeze.pack5': None}}, {'non_subscriptions': {'rmc.freeze.pack5': []}},
+    {'non_subscriptions': {'unrelated-product': 'unconsumed-provider-data'}}])
+def test_iap_sync_accepts_empty_purchase_history(server, monkeypatch, subscriber):
+    async def run():
+        await server.startup()
+        monkeypatch.setattr(server, '_rc_get_subscriber', AsyncMock(return_value=subscriber))
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app), base_url='http://test') as client:
+            account = (await client.post('/api/auth/register', json=payload('empty-history-password'))).json()
+            before = await database_snapshot(server.db)
+            response = await client.post('/api/iap/sync', json={'product_id': server.FREEZE_PACK_5_ID},
+                headers={'Authorization': 'Bearer ' + account['token']})
+            assert response.status_code == 200 and response.json()['credited'] == 0
+            assert await database_snapshot(server.db) == before
+    asyncio.run(run())
+
+@pytest.mark.parametrize('route', ['sync', 'webhook'])
+def test_iap_credit_logs_exclude_account_and_transaction_identifiers(server, monkeypatch, caplog, route):
+    import logging
+    async def run():
+        await server.startup()
+        caplog.set_level(logging.INFO)
+        monkeypatch.setenv('REVENUECAT_WEBHOOK_TOKEN', 'synthetic-private-webhook-token')
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app), base_url='http://test') as client:
+            account = (await client.post('/api/auth/register', json=payload('private-log-password'))).json()
+            uid = account['user']['id']
+            transaction_id = 'synthetic-private-transaction'
+            monkeypatch.setattr(server, '_rc_get_subscriber', AsyncMock(return_value={
+                'non_subscriptions': {server.FREEZE_PACK_5_ID: [{'id': transaction_id}]}}))
+            if route == 'sync':
+                args = {'headers': {'Authorization': 'Bearer ' + account['token']},
+                        'json': {'product_id': server.FREEZE_PACK_5_ID}}
+            else:
+                args = {'headers': {'Authorization': 'Bearer synthetic-private-webhook-token'},
+                        'json': {'event': {'id': 'synthetic-private-event', 'app_user_id': uid,
+                            'product_id': server.FREEZE_PACK_5_ID, 'transaction_id': transaction_id,
+                            'type': 'NON_RENEWING_PURCHASE'}}}
+            caplog.clear()
+            response = await client.post('/api/iap/' + route, **args)
+            assert response.status_code == 200
+            assert (await server.db.users.find_one({'id': uid}))['freezes_available'] == 5
+            assert 'IAP: credited 5 freezes across 1 transaction(s)' in caplog.text
+            for sensitive in (uid, transaction_id, account['token'], 'synthetic-private-webhook-token', 'synthetic-private-event'):
+                assert sensitive not in caplog.text
+            caplog.clear()
+            replay = await client.post('/api/iap/' + route, **args)
+            assert replay.status_code == 200
+            assert 'IAP: credited' not in caplog.text
+    asyncio.run(run())
+
+@pytest.mark.parametrize('result', ['success', 'status', 'json', 'transport'])
+def test_revenuecat_lookup_logs_exclude_private_url_and_payload(server, monkeypatch, caplog, result):
+    import logging
+    from urllib.parse import quote
+    private_id = 'synthetic-private-user+email@example.test'
+    private_secret = 'synthetic-private-provider-key'
+    private_payload = 'synthetic-private-provider-payload'
+    monkeypatch.setenv('REVENUECAT_SECRET_KEY', private_secret)
+    caplog.set_level(logging.INFO)
+    real_client = httpx.AsyncClient
+    def handler(request):
+        assert request.headers['Authorization'] == 'Bearer ' + private_secret
+        if result == 'transport':
+            raise httpx.ConnectError(private_payload + str(request.url), request=request)
+        if result == 'status':
+            return httpx.Response(503, text=private_payload)
+        if result == 'json':
+            return httpx.Response(200, text=private_payload)
+        return httpx.Response(200, json={'subscriber': {'non_subscriptions': {}}})
+    monkeypatch.setattr(httpx, 'AsyncClient', lambda **kwargs: real_client(transport=httpx.MockTransport(handler), **kwargs))
+    caplog.clear()
+    response = asyncio.run(server._rc_get_subscriber(private_id))
+    assert response == ({'non_subscriptions': {}} if result == 'success' else None)
+    for sensitive in (private_id, quote(private_id, safe=''), private_secret, private_payload, '/subscribers/'):
+        assert sensitive not in caplog.text
+    expected = {'status': 'RevenueCat subscriber lookup returned status 503',
+                'json': 'RevenueCat subscriber response was not valid JSON',
+                'transport': 'RevenueCat subscriber lookup transport failed'}
+    if result in expected:
+        assert expected[result] in caplog.text
+
+@pytest.mark.parametrize('refill_date', [None, '2020-01-01', 'invalid-date', 'recent'])
+@pytest.mark.parametrize('balance', [0, 5])
+def test_game_refill_preserves_unused_freeze_credits(server, monkeypatch, refill_date, balance):
+    async def run():
+        await server.startup()
+        today = server.today_str()
+        stored_date = today if refill_date == 'recent' else refill_date
+        monkeypatch.setattr(server, 'get_todays_challenge', lambda: {'type': 'plays', 'goal': 999})
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app), base_url='http://test') as client:
+            account = (await client.post('/api/auth/register', json=payload('freeze-retention-password'))).json()
+            uid = account['user']['id']
+            await server.db.users.update_one({'id': uid}, {'$set': {
+                'freezes_available': balance, 'freezes_last_refill': stored_date,
+                'processed_iap': ['synthetic-already-credited-purchase']}})
+            args = {'headers': {'Authorization': 'Bearer ' + account['token']},
+                    'json': {'game_id': sorted(server.GAME_IDS)[0], 'won': False, 'score': 1}}
+            expected = balance if refill_date == 'recent' else max(balance, 1)
+            for _ in range(2):
+                response = await client.post('/api/games/submit', **args)
+                assert response.status_code == 200
+                assert response.json()['user']['freezes_available'] == expected
+                assert response.json()['freeze_used'] is False
+                current = await server.db.users.find_one({'id': uid})
+                assert current['freezes_available'] == expected
+                assert current['freezes_last_refill'] == today
+                assert current['processed_iap'] == ['synthetic-already-credited-purchase']
+    asyncio.run(run())
+
+@pytest.mark.parametrize('refill_date', [None, '2020-01-01', 'invalid-date', 'recent'])
+def test_game_refill_consumes_only_one_credit_for_streak_protection(server, monkeypatch, refill_date):
+    async def run():
+        await server.startup()
+        today = server.today_str()
+        day_before = (server.datetime.now(server.timezone.utc).date() - server.timedelta(days=2)).isoformat()
+        monkeypatch.setattr(server, 'get_todays_challenge', lambda: {'type': 'plays', 'goal': 1})
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app), base_url='http://test') as client:
+            account = (await client.post('/api/auth/register', json=payload('freeze-consumption-password'))).json()
+            uid = account['user']['id']
+            await server.db.users.update_one({'id': uid}, {'$set': {
+                'freezes_available': 5, 'freezes_last_refill': today if refill_date == 'recent' else refill_date,
+                'streak': 3, 'streak_last_date': day_before}})
+            args = {'headers': {'Authorization': 'Bearer ' + account['token']},
+                    'json': {'game_id': sorted(server.GAME_IDS)[0], 'won': False, 'score': 1}}
+            response = await client.post('/api/games/submit', **args)
+            assert response.status_code == 200
+            assert response.json()['freeze_used'] is True
+            assert response.json()['user']['streak'] == 4
+            assert response.json()['user']['freezes_available'] == 4
+            repeat = await client.post('/api/games/submit', **args)
+            assert repeat.status_code == 200
+            assert repeat.json()['freeze_used'] is False
+            assert repeat.json()['user']['freezes_available'] == 4
+    asyncio.run(run())
+
+@pytest.mark.parametrize('consume', [False, True])
+@pytest.mark.parametrize('refill_due', [False, True])
+def test_score_racing_purchase_preserves_credit(server, monkeypatch, consume, refill_due):
+    async def run():
+        await server.startup()
+        monkeypatch.setattr(server, 'get_todays_challenge', lambda: {'type': 'plays', 'goal': 1 if consume else 999})
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app), base_url='http://test') as client:
+            account = (await client.post('/api/auth/register', json=payload('score-purchase-race'))).json()
+            uid = account['user']['id']
+            day_before = (server.datetime.now(server.timezone.utc).date() - server.timedelta(days=2)).isoformat()
+            await server.db.users.update_one({'id': uid}, {'$set': {'freezes_available': 2,
+                'freezes_last_refill': '2020-01-01' if refill_due else server.today_str(),
+                'streak': 3, 'streak_last_date': day_before}})
+            original = server.db.users.update_one
+            injected = False
+            async def interleave(query, update, *args, **kwargs):
+                nonlocal injected
+                if 'stats' in update.get('$set', {}) and not injected:
+                    injected = True
+                    assert await server._credit_freeze_pack(uid, ['synthetic-racing-purchase']) == 1
+                return await original(query, update, *args, **kwargs)
+            install_score_update_hook(server, monkeypatch, interleave)
+            response = await client.post('/api/games/submit', headers={'Authorization': 'Bearer ' + account['token']},
+                json={'game_id': 'chess', 'won': False, 'score': 1})
+            assert response.status_code == 200
+            current = await server.db.users.find_one({'id': uid})
+            assert current['freezes_available'] == 7 - int(consume)
+            assert current['total_plays'] == 1
+            assert current['processed_iap'] == ['synthetic-racing-purchase']
+            assert await server.db.game_events.count_documents({'user_id': uid}) == 1
+            assert await server._credit_freeze_pack(uid, ['synthetic-racing-purchase']) == 0
+    asyncio.run(run())
+
+
+def test_score_racing_score_claims_daily_reward_and_freeze_once(server, monkeypatch):
+    async def run():
+        await server.startup()
+        monkeypatch.setattr(server, 'get_todays_challenge', lambda: {'type': 'plays', 'goal': 1})
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app), base_url='http://test') as client:
+            account = (await client.post('/api/auth/register', json=payload('score-score-race'))).json()
+            uid = account['user']['id']
+            await server.db.users.update_one({'id': uid}, {'$set': {'freezes_available': 2,
+                'freezes_last_refill': server.today_str(), 'streak': 3,
+                'streak_last_date': (server.datetime.now(server.timezone.utc).date() - server.timedelta(days=2)).isoformat()}})
+            original = server.db.users.update_one
+            other = None
+            injected = False
+            args = {'headers': {'Authorization': 'Bearer ' + account['token']},
+                    'json': {'game_id': 'chess', 'won': False, 'score': 1}}
+            async def interleave(query, update, *a, **kw):
+                nonlocal injected, other
+                if 'stats' in update.get('$set', {}) and not injected:
+                    injected = True
+                    other = await client.post('/api/games/submit', **args)
+                return await original(query, update, *a, **kw)
+            install_score_update_hook(server, monkeypatch, interleave)
+            first = await client.post('/api/games/submit', **args)
+            assert first.status_code == other.status_code == 200
+            current = await server.db.users.find_one({'id': uid})
+            assert current['total_plays'] == 2
+            assert current['freezes_available'] == 1 and current['streak'] == 4
+            assert sum(r.json()['challenge_completed'] for r in (first, other)) == 1
+            assert sum(r.json()['freeze_used'] for r in (first, other)) == 1
+            assert current['xp'] == sum(r.json()['xp_gained'] for r in (first, other))
+            assert await server.db.game_events.count_documents({'user_id': uid}) == 2
+    asyncio.run(run())
+
+
+def test_score_conflict_retry_is_bounded_without_score_side_effects(server, monkeypatch):
+    async def run():
+        await server.startup()
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app), base_url='http://test') as client:
+            account = (await client.post('/api/auth/register', json=payload('score-contention-test'))).json()
+            uid = account['user']['id']
+            await server.db.users.update_one({'id': uid}, {'$set': {'freezes_available': 0}})
+            before = await server.db.users.find_one({'id': uid})
+            original = server.db.users.update_one
+            attempts = 0
+            async def interleave(query, update, *a, **kw):
+                nonlocal attempts
+                if 'stats' in update.get('$set', {}):
+                    attempts += 1
+                    assert attempts <= 3
+                    await server._credit_freeze_pack(uid, ['synthetic-contention-' + str(attempts)])
+                return await original(query, update, *a, **kw)
+            install_score_update_hook(server, monkeypatch, interleave)
+            response = await client.post('/api/games/submit', headers={'Authorization': 'Bearer ' + account['token']},
+                json={'game_id': 'chess', 'won': False, 'score': 1})
+            assert response.status_code == 409 and attempts == 3
+            current = await server.db.users.find_one({'id': uid})
+            assert current['freezes_available'] == 15
+            for field in ('stats', 'daily', 'xp', 'total_plays', 'streak'):
+                assert current.get(field) == before.get(field)
+            assert await server.db.game_events.count_documents({'user_id': uid}) == 0
+    asyncio.run(run())
+
+
+def install_score_update_hook(server, monkeypatch, interleave):
+    original = server.db
+    users = original.users
+    class Users:
+        update_one = staticmethod(interleave)
+        def __getattr__(self, name):
+            return getattr(users, name)
+    class Database:
+        def __getattr__(self, name):
+            return Users() if name == 'users' else getattr(original, name)
+    monkeypatch.setattr(server, 'db', Database())
+
+
+@pytest.mark.parametrize("signed_in", [False, True])
+@pytest.mark.parametrize("endpoint", [
+    "/api/games/leaderboard",
+    "/api/games/leaderboard/chess",
+    "/api/games/leaderboard-week",
+])
+def test_leaderboards_hide_pending_deletion_preserve_blocking(server, signed_in, endpoint):
+    async def run():
+        viewer = {"id": "viewer", "blocked_user_ids": ["blocked-by-viewer"]}
+        async def optional_viewer():
+            return viewer if signed_in else None
+        server.app.dependency_overrides[server.get_optional_current_user] = optional_viewer
+        ids = ["active", "pending", "blocked-by-viewer", "blocks-viewer"]
+        for uid in ids:
+            doc = {"id": uid, "name": uid, "total_wins": 1, "total_plays": 1,
+                   "stats": {"chess": {"plays": 1, "wins": 1, "best_score": 10}}}
+            if uid == "pending":
+                doc["account_deletion_pending"] = True
+            if uid == "blocks-viewer":
+                doc["blocked_user_ids"] = ["viewer"]
+            # Active legacy accounts intentionally have no deletion marker.
+            await server.db.users.insert_one(doc)
+            await server.db.game_events.insert_one({
+                "user_id": uid, "game_id": "chess", "won": True,
+                "created_at": server.datetime.now(server.timezone.utc).isoformat(),
+            })
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app),
+                                     base_url="http://test") as client:
+            response = await client.get(endpoint)
+        assert response.status_code == 200, response.text
+        rows = response.json()["rows"]
+        visible = {row.get("user_id", row.get("id")) for row in rows}
+        expected = {"active"} if signed_in else {"active", "blocked-by-viewer", "blocks-viewer"}
+        assert visible == expected
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("endpoint", [
+    "/api/games/leaderboard", "/api/games/leaderboard/chess", "/api/games/leaderboard-week",
+])
+@pytest.mark.parametrize("limit", ["-1", "0", "1001", "999999999999999999999999999999"])
+def test_leaderboards_reject_invalid_limits_before_database(server, monkeypatch, endpoint, limit):
+    class NoDatabase:
+        name = server.db.name
+        def __getattr__(self, key):
+            raise AssertionError("Invalid limit must not query the database")
+    monkeypatch.setattr(server, "db", NoDatabase())
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app),
+                                     base_url="http://test") as client:
+            response = await client.get(endpoint, params={"limit": limit})
+        assert response.status_code == 422
+        assert any(e["loc"] == ["query", "limit"] for e in response.json()["detail"])
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("endpoint", [
+    "/api/games/leaderboard", "/api/games/leaderboard/chess", "/api/games/leaderboard-week",
+])
+@pytest.mark.parametrize("limit", [None, "1", "20", "1000"])
+def test_leaderboards_accept_bounded_limits(server, endpoint, limit):
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app),
+                                     base_url="http://test") as client:
+            response = await client.get(endpoint, params={} if limit is None else {"limit": limit})
+        assert response.status_code == 200
+        assert response.json()["rows"] == []
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('game_id', [
+    'memory','snakes','connect4','checkers','rps','crazy8','chess','uno',
+    'ludo','scrabble','dominoes','spades','gofish','oldmaid','jenga',
+])
+@pytest.mark.parametrize('signed_in', [False, True])
+def test_game_leaderboard_missing_scores_rank_last_within_equal_wins(server, game_id, signed_in):
+    async def run():
+        async def optional_viewer():
+            return {'id':'viewer','blocked_user_ids':[]} if signed_in else None
+        server.app.dependency_overrides[server.get_optional_current_user] = optional_viewer
+        fixtures = [
+            ('no-score',2,None), ('score-ten',2,10), ('score-one',2,1),
+            ('score-zero',2,0), ('more-wins',3,None), ('fewer-wins',1,10000),
+        ]
+        for uid,wins,score in fixtures:
+            await server.db.users.insert_one({'id':uid,'name':uid,
+                'stats':{game_id:{'plays':5,'wins':wins,'best_score':score}}})
+        await server.db.users.insert_one({'id':'missing-field','name':'missing-field',
+            'stats':{game_id:{'plays':5,'wins':2}}})
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app),
+                                     base_url='http://test') as client:
+            full = await client.get('/api/games/leaderboard/' + game_id)
+            limited = await client.get('/api/games/leaderboard/' + game_id, params={'limit':2})
+        assert full.status_code == limited.status_code == 200
+        rows = full.json()['rows']
+        expected_scores = (['score-zero','score-one','score-ten'] if game_id == 'memory'
+                           else ['score-ten','score-one','score-zero'])
+        assert [row['user_id'] for row in rows[:4]] == ['more-wins'] + expected_scores
+        assert {row['user_id'] for row in rows[4:6]} == {'no-score','missing-field'}
+        assert all(row['best_score'] is None for row in rows[4:6])
+        assert rows[-1]['user_id'] == 'fewer-wins'
+        assert limited.json()['rows'] == rows[:2]
+        assert next(row for row in rows if row['user_id'] == 'score-zero')['best_score'] == 0
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('instant', ['2026-12-11T15:00:00+00:00', '2026-12-14T00:00:00+00:00'])
+@pytest.mark.parametrize('game_filter', [None, 'chess'])
+@pytest.mark.parametrize('signed_in', [False, True])
+def test_weekly_leaderboard_uses_one_clock_and_excludes_future_results(server, monkeypatch, instant, game_filter, signed_in):
+    real_datetime = server.datetime
+    now = real_datetime.fromisoformat(instant)
+    day = now - server.timedelta(days=now.weekday())
+    start = real_datetime(day.year,day.month,day.day,tzinfo=server.timezone.utc)
+    clock_calls = []
+    class RequestClock(real_datetime):
+        @classmethod
+        def now(cls, tz=None):
+            clock_calls.append(tz)
+            # A second clock read can cross a boundary; the request must use one instant.
+            return now if len(clock_calls) == 1 else now + server.timedelta(days=7)
+    monkeypatch.setattr(server, 'datetime', RequestClock)
+    async def run():
+        async def optional_viewer():
+            return {'id':'viewer','blocked_user_ids':[]} if signed_in else None
+        server.app.dependency_overrides[server.get_optional_current_user] = optional_viewer
+        for uid in ['current','old-only','future-only']:
+            await server.db.users.insert_one({'id':uid,'name':uid})
+        fixtures = [
+            ('current','chess',start,True), ('current','chess',now,False),
+            ('current','memory',now,True),
+            ('old-only','chess',start-server.timedelta(microseconds=1),True),
+            ('future-only','chess',now+server.timedelta(microseconds=1),True),
+            ('future-only','chess',start+server.timedelta(days=7),True),
+        ]
+        for uid,game,stamp,won in fixtures:
+            await server.db.game_events.insert_one({'user_id':uid,'game_id':game,
+                'created_at':stamp.isoformat(),'won':won})
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app),base_url='http://test') as client:
+            response = await client.get('/api/games/leaderboard-week',params={} if game_filter is None else {'game_id':game_filter})
+        assert response.status_code == 200
+        result = response.json()
+        assert result['window'] == 'week' and result['since'] == start.isoformat()
+        assert [r['user_id'] for r in result['rows']] == ['current']
+        assert (result['rows'][0]['plays'],result['rows'][0]['wins']) == ((3,2) if game_filter is None else (2,1))
+        assert clock_calls == [server.timezone.utc]
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('viewer_blocks', [False, True])
+@pytest.mark.parametrize('active_deletion_marker', [None, False])
+def test_friends_hide_pending_deletion_and_reverse_blocks_with_stale_relationships(server, viewer_blocks, active_deletion_marker):
+    async def run():
+        ids = ['active','pending','blocks-viewer','viewer-blocked','already-deleted']
+        viewer = {'id':'viewer','friend_ids':ids,
+                  'blocked_user_ids':['viewer-blocked'] if viewer_blocks else []}
+        async def authenticated_viewer():
+            return viewer
+        server.app.dependency_overrides[server.get_current_user] = authenticated_viewer
+        for uid in ids[:-1]:
+            doc = {'id':uid,'name':uid,'xp':42,'total_wins':3,
+                   'last_seen':server.datetime.now(server.timezone.utc).isoformat(),
+                   'email':'private-fixture@example.com','password_hash':'synthetic-private-value'}
+            if active_deletion_marker is not None:
+                doc['account_deletion_pending'] = active_deletion_marker
+            if uid == 'pending':
+                doc['account_deletion_pending'] = True
+            if uid == 'blocks-viewer':
+                doc['blocked_user_ids'] = ['viewer']
+            await server.db.users.insert_one(doc)
+        before = await server.db.users.find({}).to_list(10)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app),base_url='http://test') as client:
+            response = await client.get('/api/friends')
+        assert response.status_code == 200
+        friends = response.json()['friends']
+        assert {f['id'] for f in friends} == ({'active'} if viewer_blocks else {'active','viewer-blocked'})
+        for friend in friends:
+            assert set(friend) == {'id','name','avatar','total_wins','xp','online'}
+            assert friend['xp'] == 42 and friend['total_wins'] == 3 and friend['online'] is True
+        # Reads must not alter friendship, block or deletion state.
+        assert await server.db.users.find({}).to_list(10) == before
+        assert viewer['friend_ids'] == ids
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('last_seen,expected', [
+    ('2026-12-12T01:00:00+00:00', True),
+    ('2026-12-12T00:58:30.000001+00:00', True),
+    ('2026-12-12T00:58:30+00:00', False),
+    ('2026-12-12T00:58:29.999999+00:00', False),
+    ('2026-12-12T01:00:00.000001+00:00', False),
+    ('2027-01-01T00:00:00+00:00', False),
+    ('2026-12-11T17:00:00-08:00', True),
+    ('2026-12-12T01:00:00', False),
+    ('not-a-timestamp', False),
+    (None, False),
+])
+def test_friend_presence_requires_recent_nonfuture_timestamp(server, monkeypatch, last_seen, expected):
+    from datetime import datetime, timezone
+    instant = datetime(2026, 12, 12, 1, tzinfo=timezone.utc)
+    class FixedClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return instant
+    monkeypatch.setattr(server, 'datetime', FixedClock)
+    async def run():
+        async def authenticated_viewer():
+            return {'id': 'viewer', 'friend_ids': ['friend']}
+        server.app.dependency_overrides[server.get_current_user] = authenticated_viewer
+        await server.db.users.insert_one({'id': 'friend', 'name': 'Friend',
+            'last_seen': last_seen, 'xp': 42, 'total_wins': 3})
+        before = await server.db.users.find_one({'id': 'friend'})
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app), base_url='http://test') as client:
+            response = await client.get('/api/friends')
+        assert response.status_code == 200
+        assert response.json()['friends'] == [{'id': 'friend', 'name': 'Friend',
+            'avatar': None, 'xp': 42, 'total_wins': 3, 'online': expected}]
+        assert await server.db.users.find_one({'id': 'friend'}) == before
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('blocker', ['actor', 'target', None])
+@pytest.mark.parametrize('pause_write', [0, 1, 2])
+def test_friend_add_respects_blocks_before_and_during_writes(server, monkeypatch, blocker, pause_write):
+    async def run():
+        original = server.db
+        docs = {uid: {'id': uid, 'email': uid + '@example.com', 'name': uid,
+                     'friend_ids': ['unrelated'], 'blocked_user_ids': []}
+                for uid in ['actor', 'target', 'unrelated']}
+        for doc in docs.values():
+            await original.users.insert_one(deepcopy(doc))
+        async def authenticated(request: server.Request):
+            # Deliberately stale authentication snapshots cannot override a later block.
+            return deepcopy(docs[request.headers.get('x-fixture-user', 'actor')])
+        server.app.dependency_overrides[server.get_current_user] = authenticated
+        unrelated_before = await original.users.find_one({'id': 'unrelated'})
+        entered, resume = asyncio.Event(), asyncio.Event()
+        writes = 0
+        class Users:
+            def __getattr__(self, name):
+                return getattr(original.users, name)
+            async def update_one(self, query, update, *args, **kwargs):
+                nonlocal writes
+                if 'friend_ids' in update.get('$addToSet', {}):
+                    writes += 1
+                    if writes == pause_write:
+                        entered.set()
+                        await asyncio.wait_for(resume.wait(), 5)
+                return await original.users.update_one(query, update, *args, **kwargs)
+        class Database:
+            users = Users()
+            def __getattr__(self, name):
+                return getattr(original, name)
+        monkeypatch.setattr(server, 'db', Database())
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app), base_url='http://test') as client:
+            async def block():
+                if blocker:
+                    other = 'target' if blocker == 'actor' else 'actor'
+                    r = await client.post('/api/safety/block/' + other, headers={'x-fixture-user': blocker})
+                    assert r.status_code == 200
+            if pause_write == 0:
+                await block()
+            before = await original.users.find({}).to_list(10)
+            task = asyncio.create_task(client.post('/api/friends/add', json={'email': 'target@example.com'}))
+            if pause_write:
+                try:
+                    await asyncio.wait_for(entered.wait(), 5)
+                    await block()
+                finally:
+                    resume.set()
+            response = await asyncio.wait_for(task, 5)
+            assert response.status_code == (404 if blocker else 200)
+            if blocker:
+                assert response.json() == {'detail': 'No player with that email'}
+                if not pause_write:
+                    assert writes == 0
+                    assert await original.users.find({}).to_list(10) == before
+            for uid, other in [('actor', 'target'), ('target', 'actor')]:
+                current = await original.users.find_one({'id': uid})
+                assert ('unrelated' in current['friend_ids'])
+                assert (other in current['friend_ids']) == (blocker is None)
+                assert current['blocked_user_ids'] == ([other] if uid == blocker else [])
+            assert await original.users.find_one({'id': 'unrelated'}) == unrelated_before
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('fail_write', [1, 2])
+@pytest.mark.parametrize('after_commit', [False, True])
+@pytest.mark.parametrize('blocker', [None, 0, 1])
+def test_authenticated_friend_retry_after_uncertain_write(server, monkeypatch, fail_write, after_commit, blocker):
+    from pymongo.errors import AutoReconnect
+    async def run():
+        await server.startup()
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(
+                app=server.app, raise_app_exceptions=False), base_url='http://test') as client:
+            accounts = []
+            for i in range(3):
+                r = await client.post('/api/auth/register', json=payload(
+                    'friend-retry-fixture', f'friend-retry-{i}@example.com'))
+                assert r.status_code == 200
+                accounts.append(r.json())
+            ids = [a['user']['id'] for a in accounts]
+            headers = [{'Authorization': 'Bearer ' + a['token']} for a in accounts]
+            original = server.db
+            for uid in ids[:2]:
+                await original.users.update_one({'id': uid}, {'$set': {'friend_ids': [ids[2]]}})
+            unrelated = await original.users.find_one({'id': ids[2]})
+            writes = 0
+            class Users:
+                def __getattr__(self, name):
+                    return getattr(original.users, name)
+                async def update_one(self, query, update, *args, **kwargs):
+                    nonlocal writes
+                    if 'friend_ids' in update.get('$addToSet', {}):
+                        writes += 1
+                        if writes == fail_write:
+                            if after_commit:
+                                await original.users.update_one(query, update, *args, **kwargs)
+                            raise AutoReconnect('synthetic interrupted friendship write')
+                    return await original.users.update_one(query, update, *args, **kwargs)
+            class Database:
+                users = Users()
+                def __getattr__(self, name):
+                    return getattr(original, name)
+            monkeypatch.setattr(server, 'db', Database())
+            first = await client.post('/api/friends/add', headers=headers[0],
+                json={'email': 'friend-retry-1@example.com'})
+            assert first.status_code == 500
+            if blocker is not None:
+                blocked = await client.post('/api/safety/block/' + ids[1 - blocker], headers=headers[blocker])
+                assert blocked.status_code == 200
+            for _ in range(2):
+                retry = await client.post('/api/friends/add', headers=headers[0],
+                    json={'email': 'friend-retry-1@example.com'})
+                assert retry.status_code == (200 if blocker is None else 404)
+                if blocker is not None:
+                    assert retry.json() == {'detail': 'No player with that email'}
+            for i in (0, 1):
+                user = await original.users.find_one({'id': ids[i]})
+                assert user['friend_ids'].count(ids[2]) == 1
+                assert user['friend_ids'].count(ids[1 - i]) == (1 if blocker is None else 0)
+                assert user.get('blocked_user_ids', []) == ([ids[1 - i]] if i == blocker else [])
+            assert await original.users.find_one({'id': ids[2]}) == unrelated
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('failure', [None, 'before', 'after'])
+@pytest.mark.parametrize('deleted_role', [None, 'reporter_user_id', 'reported_user_id'])
+def test_staged_block_audit_materialization_recovers_without_duplicates(server, monkeypatch, failure, deleted_role):
+    from block_audit_recovery import retain_block_audit_once
+    from pymongo.errors import AutoReconnect
+    async def run():
+        original = server.db
+        for uid in ['actor', 'target']:
+            await original.users.insert_one({'id': uid})
+        report = {'id': str(uuid.uuid4()), 'reporter_user_id': 'actor',
+            'reported_user_id': 'target', 'context': 'block', 'status': 'open',
+            'reason': 'Synthetic block', 'created_at': '2026-12-12T00:00:00+00:00'}
+        calls = 0
+        class Reports:
+            def __getattr__(self, name): return getattr(original.safety_reports, name)
+            async def update_one(self, query, update, *args, **kwargs):
+                nonlocal calls
+                if '$setOnInsert' in update:
+                    calls += 1
+                    if calls == 1 and failure:
+                        if failure == 'after':
+                            await original.safety_reports.update_one(query, update, *args, **kwargs)
+                        raise AutoReconnect('synthetic audit acknowledgment failure')
+                return await original.safety_reports.update_one(query, update, *args, **kwargs)
+        class Database:
+            safety_reports = Reports()
+            def __getattr__(self, name): return getattr(original, name)
+        db = Database()
+        if failure:
+            with pytest.raises(AutoReconnect):
+                await retain_block_audit_once(db, report, server._deleted_account_ref)
+        if deleted_role:
+            await original.users.delete_one({'id': report[deleted_role]})
+        results = await asyncio.gather(*[retain_block_audit_once(db, deepcopy(report), server._deleted_account_ref) for _ in range(16)])
+        assert results == [report['id']] * 16
+        assert await original.safety_reports.count_documents({}) == 1
+        stored = await original.safety_reports.find_one({'id': report['id']})
+        assert stored['created_at'] == report['created_at']
+        if deleted_role:
+            assert stored[deleted_role] == server._deleted_account_ref(report[deleted_role])
+        await original.safety_reports.update_one({'id': report['id']}, {'$set': {'status': 'resolved', 'resolution_note': 'Keep decision'}})
+        before = await original.safety_reports.find_one({'id': report['id']})
+        await retain_block_audit_once(db, report, server._deleted_account_ref)
+        assert await original.safety_reports.find_one({'id': report['id']}) == before
+        # A different block event retains separate history.
+        other = dict(report, id=str(uuid.uuid4()))
+        await retain_block_audit_once(db, other, server._deleted_account_ref)
+        assert await original.safety_reports.count_documents({}) == 2
+        assert report['reporter_user_id'] == 'actor' and report['reported_user_id'] == 'target'
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('change', [
+    {'id': None}, {'id': 42}, {'id': 'not-a-uuid'},
+    {'reporter_user_id': None}, {'reported_user_id': []},
+    {'reporter_user_id': ''}, {'status': 'resolved'},
+    {'context': 'profile'}, {'created_at': 'invalid'},
+    {'created_at': '2026-12-12T00:00:00'},
+    {'reason': None}, {'_id': 'override'}, {'resolution_note': 'injected'},
+])
+def test_staged_block_audit_rejects_invalid_payload_before_write(server, change):
+    from block_audit_recovery import retain_block_audit_once
+    async def run():
+        report = {'id': str(uuid.uuid4()), 'reporter_user_id': 'actor',
+            'reported_user_id': 'target', 'context': 'block', 'status': 'open',
+            'reason': 'Synthetic block', 'created_at': '2026-12-12T00:00:00+00:00'}
+        report.update(change)
+        with pytest.raises(ValueError):
+            await retain_block_audit_once(server.db, report, server._deleted_account_ref)
+        assert await server.db.safety_reports.count_documents({}) == 0
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('field', ['reporter_user_id', 'reported_user_id'])
+def test_staged_block_audit_rejects_identity_conflict_without_changes(server, field):
+    from block_audit_recovery import retain_block_audit_once
+    async def run():
+        for uid in ['actor', 'target', 'other']:
+            await server.db.users.insert_one({'id': uid})
+        report = {'id': str(uuid.uuid4()), 'reporter_user_id': 'actor',
+            'reported_user_id': 'target', 'context': 'block', 'status': 'open',
+            'reason': 'Synthetic block', 'created_at': '2026-12-12T00:00:00+00:00'}
+        await retain_block_audit_once(server.db, report, server._deleted_account_ref)
+        before = await server.db.safety_reports.find({}).to_list(10)
+        with pytest.raises(ValueError):
+            await retain_block_audit_once(server.db, dict(report, **{field: 'other'}), server._deleted_account_ref)
+        assert await server.db.safety_reports.find({}).to_list(10) == before
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('field', ['reporter_user_id', 'reported_user_id'])
+@pytest.mark.parametrize('phase', ['before_upsert', 'after_upsert'])
+def test_staged_block_audit_deletion_during_materialization(server, monkeypatch, field, phase):
+    from block_audit_recovery import retain_block_audit_once
+    async def run():
+        original = server.db
+        for uid in ['actor', 'target']:
+            await original.users.insert_one({'id': uid})
+        report = {'id': str(uuid.uuid4()), 'reporter_user_id': 'actor',
+            'reported_user_id': 'target', 'context': 'block', 'status': 'open',
+            'reason': 'Synthetic block', 'created_at': '2026-12-12T00:00:00+00:00'}
+        entered, resume = asyncio.Event(), asyncio.Event()
+        class Reports:
+            def __getattr__(self, name): return getattr(original.safety_reports, name)
+            async def update_one(self, query, update, *args, **kwargs):
+                if '$setOnInsert' in update:
+                    if phase == 'after_upsert':
+                        result = await original.safety_reports.update_one(query, update, *args, **kwargs)
+                    entered.set()
+                    await asyncio.wait_for(resume.wait(), 5)
+                    if phase == 'after_upsert': return result
+                return await original.safety_reports.update_one(query, update, *args, **kwargs)
+        class Database:
+            safety_reports = Reports()
+            def __getattr__(self, name): return getattr(original, name)
+        task = asyncio.create_task(retain_block_audit_once(Database(), report, server._deleted_account_ref))
+        try:
+            await asyncio.wait_for(entered.wait(), 5)
+            uid = report[field]
+            # Reproduce the deletion fence, audit sweep and account removal order.
+            await original.users.update_one({'id': uid}, {'$set': {'account_deletion_pending': True}})
+            flag = 'reporter_user_deleted' if field == 'reporter_user_id' else 'reported_user_deleted'
+            await original.safety_reports.update_many({field: uid}, {'$set': {field: server._deleted_account_ref(uid), flag: True}})
+            await original.users.delete_one({'id': uid})
+        finally:
+            resume.set()
+        assert await asyncio.wait_for(task, 5) == report['id']
+        stored = await original.safety_reports.find_one({'id': report['id']})
+        assert stored[field] == server._deleted_account_ref(uid) and stored[flag] is True
+        assert await original.safety_reports.count_documents({field: uid}) == 0
+        await retain_block_audit_once(original, report, server._deleted_account_ref)
+        assert await original.safety_reports.find_one({'id': report['id']}) == stored
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('phase', ['reserve', 'audit', 'apply'])
+@pytest.mark.parametrize('after_write', [False, True])
+def test_block_retry_recovers_uncertain_writes(server, monkeypatch, phase, after_write):
+    from pymongo.errors import AutoReconnect
+    async def run():
+        await server.startup()
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app, raise_app_exceptions=False), base_url='http://test') as client:
+            accounts = [(await client.post('/api/auth/register', json=payload('audit-retry', f'audit-retry-{i}@example.com'))).json() for i in range(2)]
+            actor, target = [a['user']['id'] for a in accounts]
+            headers = {'Authorization': 'Bearer ' + accounts[0]['token']}
+            original = server.db
+            failed = False
+            class Collection:
+                def __init__(self, name): self.name = name
+                def __getattr__(self, name): return getattr(original[self.name], name)
+                async def update_one(self, query, update, *args, **kwargs):
+                    nonlocal failed
+                    hit = ((phase == 'reserve' and 'block_audit_intents' in update.get('$push', {})) or
+                           (phase == 'apply' and 'blocked_user_ids' in update.get('$addToSet', {})) or
+                           (phase == 'audit' and self.name == 'safety_reports' and '$setOnInsert' in update))
+                    if hit and not failed:
+                        failed = True
+                        if after_write: await original[self.name].update_one(query, update, *args, **kwargs)
+                        raise AutoReconnect('synthetic uncertain write')
+                    return await original[self.name].update_one(query, update, *args, **kwargs)
+            class Database:
+                users = Collection('users')
+                safety_reports = Collection('safety_reports')
+                def __getattr__(self, name): return getattr(original, name)
+            monkeypatch.setattr(server, 'db', Database())
+            response = await client.post('/api/safety/block/' + target, headers=headers)
+            assert response.status_code == 500 and failed
+            saved = await original.safety_reports.find_one({'context': 'block'})
+            if phase != 'apply' or not after_write:
+                assert target not in (await original.users.find_one({'id': actor})).get('blocked_user_ids', [])
+            if saved:
+                await original.safety_reports.update_one({'id': saved['id']}, {'$set': {'status': 'resolved', 'resolution_note': 'keep decision'}})
+            retries = await asyncio.gather(*[client.post('/api/safety/block/' + target, headers=headers) for _ in range(12)])
+            assert all(r.status_code == 200 for r in retries)
+            assert await original.safety_reports.count_documents({'context': 'block'}) == 1
+            retained = await original.safety_reports.find_one({'context': 'block'})
+            if saved:
+                assert retained['id'] == saved['id'] and retained['created_at'] == saved['created_at']
+                assert retained['status'] == 'resolved' and retained['resolution_note'] == 'keep decision'
+            user = await original.users.find_one({'id': actor})
+            assert user['blocked_user_ids'].count(target) == 1
+            assert user.get('block_audit_intents', []) == []
+            assert 'block_audit_intents' not in server.public_user(user)
+            assert (await client.delete('/api/safety/block/' + target, headers=headers)).status_code == 200
+            assert (await client.post('/api/safety/block/' + target, headers=headers)).status_code == 200
+            assert await original.safety_reports.count_documents({'context': 'block'}) == 2
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('reblock', [False, True])
+def test_unblock_cancels_inflight_audited_attempt(server, monkeypatch, reblock):
+    async def run():
+        await server.startup()
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app), base_url='http://test') as client:
+            accounts = [(await client.post('/api/auth/register', json=payload('cancel-audit', f'cancel-audit-{i}@example.com'))).json() for i in range(2)]
+            actor, target = [a['user']['id'] for a in accounts]
+            headers = {'Authorization': 'Bearer ' + accounts[0]['token']}
+            original = server.db
+            entered, resume = asyncio.Event(), asyncio.Event()
+            paused = False
+            class Reports:
+                def __getattr__(self, name): return getattr(original.safety_reports, name)
+                async def update_one(self, query, update, *args, **kwargs):
+                    nonlocal paused
+                    if '$setOnInsert' in update and not paused:
+                        paused = True
+                        entered.set()
+                        await asyncio.wait_for(resume.wait(), 5)
+                    return await original.safety_reports.update_one(query, update, *args, **kwargs)
+            class Database:
+                safety_reports = Reports()
+                def __getattr__(self, name): return getattr(original, name)
+            monkeypatch.setattr(server, 'db', Database())
+            task = asyncio.create_task(client.post('/api/safety/block/' + target, headers=headers))
+            try:
+                await asyncio.wait_for(entered.wait(), 5)
+                intent = (await original.users.find_one({'id': actor}))['block_audit_intents'][0]
+                assert target not in str(intent) and actor not in str(intent)
+                assert (await client.delete('/api/safety/block/' + target, headers=headers)).status_code == 200
+                if reblock:
+                    new = await client.post('/api/safety/block/' + target, headers=headers)
+                    assert new.status_code == 200 and new.json()['report_id'] != intent['id']
+            finally:
+                resume.set()
+            response = await asyncio.wait_for(task, 5)
+            # A newer successful block may be observed, but the old attempt never
+            # consumes or overwrites the new attempt's audit identity.
+            assert response.status_code == (200 if reblock else 409)
+            user = await original.users.find_one({'id': actor})
+            assert (target in user.get('blocked_user_ids', [])) == reblock
+            assert user.get('block_audit_intents', []) == []
+            assert await original.safety_reports.count_documents({'context': 'block'}) == (2 if reblock else 1)
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('after_insert', [False, True])
+def test_block_retry_retains_moderation_audit(server, monkeypatch, after_insert):
+    from pymongo.errors import AutoReconnect
+    async def run():
+        await server.startup()
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app, raise_app_exceptions=False), base_url='http://test') as client:
+            accounts=[]
+            for i in range(2):
+                r=await client.post('/api/auth/register',json=payload('audit-recovery-fixture',f'audit-recovery-{i}@example.com'))
+                assert r.status_code==200
+                accounts.append(r.json())
+            actor,target=[a['user']['id'] for a in accounts]
+            headers={'Authorization':'Bearer '+accounts[0]['token']}
+            original=server.db
+            calls=0
+            class Reports:
+                def __getattr__(self,name): return getattr(original.safety_reports,name)
+                async def insert_one(self,doc,*args,**kwargs):
+                    nonlocal calls
+                    calls+=1
+                    if calls==1:
+                        if after_insert: await original.safety_reports.insert_one(doc,*args,**kwargs)
+                        raise AutoReconnect('synthetic audit acknowledgement failure')
+                    return await original.safety_reports.insert_one(doc,*args,**kwargs)
+                async def update_one(self, query, update, *args, **kwargs):
+                    nonlocal calls
+                    if '$setOnInsert' in update:
+                        calls += 1
+                        if calls == 1:
+                            if after_insert: await original.safety_reports.update_one(query, update, *args, **kwargs)
+                            raise AutoReconnect('synthetic audit acknowledgement failure')
+                    return await original.safety_reports.update_one(query, update, *args, **kwargs)
+            class Database:
+                safety_reports=Reports()
+                def __getattr__(self,name): return getattr(original,name)
+            monkeypatch.setattr(server,'db',Database())
+            first=await client.post('/api/safety/block/'+target,headers=headers)
+            assert first.status_code==500
+            retry=await client.post('/api/safety/block/'+target,headers=headers)
+            assert retry.status_code==200
+            assert target in (await original.users.find_one({'id':actor}))['blocked_user_ids']
+            assert await original.safety_reports.count_documents({'reporter_user_id':actor,'reported_user_id':target,'context':'block'})==1
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('event_type', ['INITIAL_PURCHASE', 'NON_RENEWING_PURCHASE'])
+@pytest.mark.parametrize('transaction', ['missing', None, '', '   '])
+def test_iap_purchase_requires_transaction_identity(server, monkeypatch, event_type, transaction):
+    async def run():
+        await server.startup()
+        monkeypatch.setenv('REVENUECAT_WEBHOOK_TOKEN', 'synthetic-identity-token')
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app), base_url='http://test') as client:
+            account = (await client.post('/api/auth/register', json=payload('iap-identity-fixture'))).json()
+            uid = account['user']['id']
+            event = {'id': 'synthetic-purchase-event', 'app_user_id': uid,
+                     'product_id': server.FREEZE_PACK_5_ID, 'type': event_type}
+            if transaction != 'missing': event['transaction_id'] = transaction
+            before = await database_snapshot(server.db)
+            headers = {'Authorization': 'Bearer synthetic-identity-token'}
+            response = await client.post('/api/iap/webhook', headers=headers, json={'event': event})
+            assert response.status_code == 400
+            assert response.json() == {'detail': 'Purchase transaction identity is required'}
+            assert await database_snapshot(server.db) == before
+            # Authoritative sync can recover the purchase while webhook data is
+            # incomplete. A corrected webhook, even with another event ID, must
+            # recognize that same transaction rather than issue another pack.
+            tx = 'synthetic-store-transaction'
+            monkeypatch.setattr(server, '_rc_get_subscriber', AsyncMock(return_value={
+                'non_subscriptions': {server.FREEZE_PACK_5_ID: [{'id': tx}]}}))
+            synced = await client.post('/api/iap/sync', headers={'Authorization': 'Bearer ' + account['token']},
+                                       json={'product_id': server.FREEZE_PACK_5_ID})
+            assert synced.status_code == 200 and synced.json()['credited'] == 5
+            event['transaction_id'] = 'synthetic-distinct-store-id'
+            for eid in ['synthetic-purchase-event', 'synthetic-alternate-event', 'synthetic-purchase-event']:
+                event['id'] = eid
+                replay = await client.post('/api/iap/webhook', headers=headers, json={'event': event})
+                assert replay.status_code == 200 and replay.json()['credited'] == 0
+            user = await server.db.users.find_one({'id': uid})
+            assert user['freezes_available'] == 5 and user['processed_iap'] == [tx]
+            assert await server.db.iap_events.count_documents({}) == 2
+            event.update(id='synthetic-second-purchase', transaction_id='synthetic-second-transaction')
+            monkeypatch.setattr(server, '_rc_get_subscriber', AsyncMock(return_value={
+                'non_subscriptions': {server.FREEZE_PACK_5_ID: [{'id': tx}, {'id': 'synthetic-second-rc-id'}]}}))
+            second = await client.post('/api/iap/webhook', headers=headers, json={'event': event})
+            assert second.status_code == 200 and second.json()['credited'] == 1
+            assert (await server.db.users.find_one({'id': uid}))['freezes_available'] == 10
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('order', [('sync', 'webhook'), ('webhook', 'sync'), 'concurrent'])
+def test_iap_distinct_provider_and_store_identity(server, monkeypatch, order):
+    async def run():
+        await server.startup()
+        monkeypatch.setenv('REVENUECAT_WEBHOOK_TOKEN', 'synthetic-diagnostic-token')
+        monkeypatch.setattr(server, '_rc_get_subscriber', AsyncMock(return_value={
+            'non_subscriptions': {server.FREEZE_PACK_5_ID: [{
+                'id': 'synthetic-revenuecat-purchase', 'store': 'app_store',
+                'is_sandbox': True, 'purchase_date': '2026-12-12T00:00:00Z'}]}}))
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app), base_url='http://test') as client:
+            account = (await client.post('/api/auth/register', json=payload('synthetic-diagnostic-password'))).json()
+            uid = account['user']['id']
+            async def deliver(action):
+                if action == 'sync':
+                    result = await client.post('/api/iap/sync', json={'product_id': server.FREEZE_PACK_5_ID},
+                        headers={'Authorization': 'Bearer ' + account['token']})
+                else:
+                    result = await client.post('/api/iap/webhook', json={'event': {
+                        'id': 'synthetic-delivery-event', 'app_user_id': uid,
+                        'product_id': server.FREEZE_PACK_5_ID, 'type': 'NON_RENEWING_PURCHASE',
+                        'transaction_id': 'synthetic-store-purchase', 'environment': 'SANDBOX', 'store': 'APP_STORE'}},
+                        headers={'Authorization': 'Bearer synthetic-diagnostic-token'})
+                assert result.status_code == 200
+            if order == 'concurrent':
+                await asyncio.gather(*(deliver(action) for action in ['sync', 'webhook'] * 8))
+            else:
+                for action in order:
+                    await deliver(action)
+            user = await server.db.users.find_one({'id': uid})
+            assert user['freezes_available'] == 5
+            assert user['processed_iap'] == ['synthetic-revenuecat-purchase']
+            assert await server.db.iap_events.count_documents({}) == 1
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('provider_state', [None, {}, {'non_subscriptions': []},
+    {'non_subscriptions': {'rmc.freeze.pack5': [{'id': 'valid-first'}, {'id': None}]}}])
+def test_iap_webhook_provider_failure_is_retryable_without_writes(server, monkeypatch, provider_state):
+    async def run():
+        await server.startup()
+        monkeypatch.setenv('REVENUECAT_WEBHOOK_TOKEN', 'synthetic-provider-token')
+        provider = AsyncMock(return_value=provider_state)
+        monkeypatch.setattr(server, '_rc_get_subscriber', provider)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app), base_url='http://test') as client:
+            account = (await client.post('/api/auth/register', json=payload('synthetic-provider-password'))).json()
+            uid = account['user']['id']
+            event = {'id': 'provider-delivery', 'app_user_id': uid, 'type': 'NON_RENEWING_PURCHASE',
+                     'product_id': server.FREEZE_PACK_5_ID, 'transaction_id': 'provider-store-id'}
+            headers = {'Authorization': 'Bearer synthetic-provider-token'}
+            before = await database_snapshot(server.db)
+            response = await client.post('/api/iap/webhook', json={'event': event}, headers=headers)
+            assert response.status_code == 503
+            assert await database_snapshot(server.db) == before
+            provider.return_value = {'non_subscriptions': {server.FREEZE_PACK_5_ID: [{'id': 'provider-rc-id'}]}}
+            retry = await client.post('/api/iap/webhook', json={'event': event}, headers=headers)
+            assert retry.status_code == 200 and retry.json()['credited'] == 1
+            replay = await client.post('/api/iap/webhook', json={'event': event}, headers=headers)
+            assert replay.status_code == 200 and replay.json()['credited'] == 0
+            user = await server.db.users.find_one({'id': uid})
+            assert user['freezes_available'] == 5 and user['processed_iap'] == ['provider-rc-id']
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('state', ['pending', 'deleted'])
+def test_iap_webhook_provider_wait_preserves_deletion_boundary(server, monkeypatch, state):
+    async def run():
+        await server.startup()
+        monkeypatch.setenv('REVENUECAT_WEBHOOK_TOKEN', 'synthetic-provider-token')
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app), base_url='http://test') as client:
+            account = (await client.post('/api/auth/register', json=payload('synthetic-provider-password'))).json()
+            uid = account['user']['id']
+            async def provider(user_id):
+                assert user_id == uid
+                if state == 'pending':
+                    await server.db.users.update_one({'id': uid}, {'$set': {'account_deletion_pending': True}})
+                else:
+                    response = await client.request('DELETE', '/api/auth/account', json={'password': 'synthetic-provider-password'},
+                        headers={'Authorization': 'Bearer ' + account['token']})
+                    assert response.status_code == 200
+                return {'non_subscriptions': {server.FREEZE_PACK_5_ID: [{'id': 'provider-rc-id'}]}}
+            monkeypatch.setattr(server, '_rc_get_subscriber', provider)
+            response = await client.post('/api/iap/webhook', json={'event': {
+                'id': 'provider-deletion-event', 'app_user_id': uid, 'type': 'NON_RENEWING_PURCHASE',
+                'product_id': server.FREEZE_PACK_5_ID, 'transaction_id': 'provider-store-id'}},
+                headers={'Authorization': 'Bearer synthetic-provider-token'})
+            assert response.status_code == 200 and response.json()['credited'] == 0
+            user = await server.db.users.find_one({'id': uid})
+            assert user is None if state == 'deleted' else user.get('freezes_available', 0) == 0
+            event = await server.db.iap_events.find_one({'event_id': 'provider-deletion-event'})
+            assert event['account_deleted'] and event['app_user_id'] == server._deleted_account_ref(uid)
+    asyncio.run(run())
