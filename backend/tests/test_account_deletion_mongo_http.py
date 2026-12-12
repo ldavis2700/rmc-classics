@@ -14,6 +14,9 @@ import pytest
 
 from test_password_boundary_http import (
     test_iap_purchase_requires_transaction_identity,
+    test_iap_distinct_provider_and_store_identity,
+    test_iap_webhook_provider_failure_is_retryable_without_writes,
+    test_iap_webhook_provider_wait_preserves_deletion_boundary,
     test_block_retry_retains_moderation_audit,
     test_block_retry_recovers_uncertain_writes,
     test_unblock_cancels_inflight_audited_attempt,

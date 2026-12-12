@@ -22,14 +22,14 @@ def test_probe(server, monkeypatch, route, environment):
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app),base_url='http://test') as client:
             account=(await client.post('/api/auth/register',json=payload('environment-probe-password'))).json()
             uid=account['user']['id']
+            entry={'id':'probe-revenuecat-id'}
+            if environment!='ABSENT': entry['is_sandbox']=environment=='SANDBOX'
+            monkeypatch.setattr(server,'_rc_get_subscriber',AsyncMock(return_value={'non_subscriptions':{server.FREEZE_PACK_5_ID:[entry]}}))
             if route=='webhook':
                 event={'id':'probe-event','app_user_id':uid,'type':'NON_RENEWING_PURCHASE','product_id':server.FREEZE_PACK_5_ID,'transaction_id':'probe-transaction'}
                 if environment!='ABSENT': event['environment']=environment
                 args={'headers':{'Authorization':'Bearer synthetic-environment-probe'},'json':{'event':event}}
             else:
-                entry={'id':'probe-transaction'}
-                if environment!='ABSENT': entry['is_sandbox']=environment=='SANDBOX'
-                monkeypatch.setattr(server,'_rc_get_subscriber',AsyncMock(return_value={'non_subscriptions':{server.FREEZE_PACK_5_ID:[entry]}}))
                 args={'headers':{'Authorization':'Bearer '+account['token']},'json':{'product_id':server.FREEZE_PACK_5_ID}}
             first=await client.post('/api/iap/'+route,**args)
             user=await server.db.users.find_one({'id':uid})

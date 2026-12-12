@@ -153,6 +153,8 @@ def test_iap_sync_preserves_deletion_boundary(server, monkeypatch, state):
 def test_iap_audit_write_racing_deletion(server, monkeypatch, state):
     async def run():
         await server.startup()
+        monkeypatch.setattr(server, "_rc_get_subscriber", AsyncMock(return_value={
+            "non_subscriptions": {server.FREEZE_PACK_5_ID: [{"id": "synthetic-rc-audit-purchase"}]}}))
         monkeypatch.setenv("REVENUECAT_WEBHOOK_TOKEN", "synthetic-webhook-token")
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app), base_url="http://test") as client:
             account = (await client.post("/api/auth/register", json=payload("iap-audit-password"))).json()
@@ -215,6 +217,8 @@ def test_iap_audit_write_racing_deletion(server, monkeypatch, state):
 def test_iap_webhook_replay_repairs_interrupted_audit(server, monkeypatch, state, fault):
     async def run():
         await server.startup()
+        monkeypatch.setattr(server, "_rc_get_subscriber", AsyncMock(return_value={
+            "non_subscriptions": {server.FREEZE_PACK_5_ID: [{"id": "synthetic-rc-recovery-purchase"}]}}))
         monkeypatch.setenv("REVENUECAT_WEBHOOK_TOKEN", "synthetic-recovery-token")
         transport = httpx.ASGITransport(app=server.app, raise_app_exceptions=False)
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
@@ -252,7 +256,7 @@ def test_iap_webhook_replay_repairs_interrupted_audit(server, monkeypatch, state
                 def __getattr__(self, name):
                     return getattr(original.users, name)
                 async def find_one(self, *args, **kwargs):
-                    if fault == "account_read":
+                    if fault == "account_read" and await original.iap_events.count_documents({"event_id": "recovery-event"}):
                         fail_once()
                     return await original.users.find_one(*args, **kwargs)
             class Database:
@@ -271,7 +275,7 @@ def test_iap_webhook_replay_repairs_interrupted_audit(server, monkeypatch, state
             user_after_failure = await original.users.find_one({"id": uid})
             if state == "active":
                 assert user_after_failure["freezes_available"] == 5
-                assert user_after_failure["processed_iap"] == [event["transaction_id"]]
+                assert user_after_failure["processed_iap"] == ["synthetic-rc-recovery-purchase"]
             elif state == "pending":
                 assert user_after_failure.get("freezes_available", 0) == 0
                 assert event["transaction_id"] not in user_after_failure.get("processed_iap", [])
@@ -1743,9 +1747,9 @@ def test_iap_credit_logs_exclude_account_and_transaction_identifiers(server, mon
             account = (await client.post('/api/auth/register', json=payload('private-log-password'))).json()
             uid = account['user']['id']
             transaction_id = 'synthetic-private-transaction'
+            monkeypatch.setattr(server, '_rc_get_subscriber', AsyncMock(return_value={
+                'non_subscriptions': {server.FREEZE_PACK_5_ID: [{'id': transaction_id}]}}))
             if route == 'sync':
-                monkeypatch.setattr(server, '_rc_get_subscriber', AsyncMock(return_value={
-                    'non_subscriptions': {server.FREEZE_PACK_5_ID: [{'id': transaction_id}]}}))
                 args = {'headers': {'Authorization': 'Bearer ' + account['token']},
                         'json': {'product_id': server.FREEZE_PACK_5_ID}}
             else:
@@ -2614,7 +2618,7 @@ def test_iap_purchase_requires_transaction_identity(server, monkeypatch, event_t
             synced = await client.post('/api/iap/sync', headers={'Authorization': 'Bearer ' + account['token']},
                                        json={'product_id': server.FREEZE_PACK_5_ID})
             assert synced.status_code == 200 and synced.json()['credited'] == 5
-            event['transaction_id'] = tx
+            event['transaction_id'] = 'synthetic-distinct-store-id'
             for eid in ['synthetic-purchase-event', 'synthetic-alternate-event', 'synthetic-purchase-event']:
                 event['id'] = eid
                 replay = await client.post('/api/iap/webhook', headers=headers, json={'event': event})
@@ -2623,7 +2627,102 @@ def test_iap_purchase_requires_transaction_identity(server, monkeypatch, event_t
             assert user['freezes_available'] == 5 and user['processed_iap'] == [tx]
             assert await server.db.iap_events.count_documents({}) == 2
             event.update(id='synthetic-second-purchase', transaction_id='synthetic-second-transaction')
+            monkeypatch.setattr(server, '_rc_get_subscriber', AsyncMock(return_value={
+                'non_subscriptions': {server.FREEZE_PACK_5_ID: [{'id': tx}, {'id': 'synthetic-second-rc-id'}]}}))
             second = await client.post('/api/iap/webhook', headers=headers, json={'event': event})
             assert second.status_code == 200 and second.json()['credited'] == 1
             assert (await server.db.users.find_one({'id': uid}))['freezes_available'] == 10
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('order', [('sync', 'webhook'), ('webhook', 'sync'), 'concurrent'])
+def test_iap_distinct_provider_and_store_identity(server, monkeypatch, order):
+    async def run():
+        await server.startup()
+        monkeypatch.setenv('REVENUECAT_WEBHOOK_TOKEN', 'synthetic-diagnostic-token')
+        monkeypatch.setattr(server, '_rc_get_subscriber', AsyncMock(return_value={
+            'non_subscriptions': {server.FREEZE_PACK_5_ID: [{
+                'id': 'synthetic-revenuecat-purchase', 'store': 'app_store',
+                'is_sandbox': True, 'purchase_date': '2026-12-12T00:00:00Z'}]}}))
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app), base_url='http://test') as client:
+            account = (await client.post('/api/auth/register', json=payload('synthetic-diagnostic-password'))).json()
+            uid = account['user']['id']
+            async def deliver(action):
+                if action == 'sync':
+                    result = await client.post('/api/iap/sync', json={'product_id': server.FREEZE_PACK_5_ID},
+                        headers={'Authorization': 'Bearer ' + account['token']})
+                else:
+                    result = await client.post('/api/iap/webhook', json={'event': {
+                        'id': 'synthetic-delivery-event', 'app_user_id': uid,
+                        'product_id': server.FREEZE_PACK_5_ID, 'type': 'NON_RENEWING_PURCHASE',
+                        'transaction_id': 'synthetic-store-purchase', 'environment': 'SANDBOX', 'store': 'APP_STORE'}},
+                        headers={'Authorization': 'Bearer synthetic-diagnostic-token'})
+                assert result.status_code == 200
+            if order == 'concurrent':
+                await asyncio.gather(*(deliver(action) for action in ['sync', 'webhook'] * 8))
+            else:
+                for action in order:
+                    await deliver(action)
+            user = await server.db.users.find_one({'id': uid})
+            assert user['freezes_available'] == 5
+            assert user['processed_iap'] == ['synthetic-revenuecat-purchase']
+            assert await server.db.iap_events.count_documents({}) == 1
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('provider_state', [None, {}, {'non_subscriptions': []},
+    {'non_subscriptions': {'rmc.freeze.pack5': [{'id': 'valid-first'}, {'id': None}]}}])
+def test_iap_webhook_provider_failure_is_retryable_without_writes(server, monkeypatch, provider_state):
+    async def run():
+        await server.startup()
+        monkeypatch.setenv('REVENUECAT_WEBHOOK_TOKEN', 'synthetic-provider-token')
+        provider = AsyncMock(return_value=provider_state)
+        monkeypatch.setattr(server, '_rc_get_subscriber', provider)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app), base_url='http://test') as client:
+            account = (await client.post('/api/auth/register', json=payload('synthetic-provider-password'))).json()
+            uid = account['user']['id']
+            event = {'id': 'provider-delivery', 'app_user_id': uid, 'type': 'NON_RENEWING_PURCHASE',
+                     'product_id': server.FREEZE_PACK_5_ID, 'transaction_id': 'provider-store-id'}
+            headers = {'Authorization': 'Bearer synthetic-provider-token'}
+            before = await database_snapshot(server.db)
+            response = await client.post('/api/iap/webhook', json={'event': event}, headers=headers)
+            assert response.status_code == 503
+            assert await database_snapshot(server.db) == before
+            provider.return_value = {'non_subscriptions': {server.FREEZE_PACK_5_ID: [{'id': 'provider-rc-id'}]}}
+            retry = await client.post('/api/iap/webhook', json={'event': event}, headers=headers)
+            assert retry.status_code == 200 and retry.json()['credited'] == 1
+            replay = await client.post('/api/iap/webhook', json={'event': event}, headers=headers)
+            assert replay.status_code == 200 and replay.json()['credited'] == 0
+            user = await server.db.users.find_one({'id': uid})
+            assert user['freezes_available'] == 5 and user['processed_iap'] == ['provider-rc-id']
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('state', ['pending', 'deleted'])
+def test_iap_webhook_provider_wait_preserves_deletion_boundary(server, monkeypatch, state):
+    async def run():
+        await server.startup()
+        monkeypatch.setenv('REVENUECAT_WEBHOOK_TOKEN', 'synthetic-provider-token')
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app), base_url='http://test') as client:
+            account = (await client.post('/api/auth/register', json=payload('synthetic-provider-password'))).json()
+            uid = account['user']['id']
+            async def provider(user_id):
+                assert user_id == uid
+                if state == 'pending':
+                    await server.db.users.update_one({'id': uid}, {'$set': {'account_deletion_pending': True}})
+                else:
+                    response = await client.request('DELETE', '/api/auth/account', json={'password': 'synthetic-provider-password'},
+                        headers={'Authorization': 'Bearer ' + account['token']})
+                    assert response.status_code == 200
+                return {'non_subscriptions': {server.FREEZE_PACK_5_ID: [{'id': 'provider-rc-id'}]}}
+            monkeypatch.setattr(server, '_rc_get_subscriber', provider)
+            response = await client.post('/api/iap/webhook', json={'event': {
+                'id': 'provider-deletion-event', 'app_user_id': uid, 'type': 'NON_RENEWING_PURCHASE',
+                'product_id': server.FREEZE_PACK_5_ID, 'transaction_id': 'provider-store-id'}},
+                headers={'Authorization': 'Bearer synthetic-provider-token'})
+            assert response.status_code == 200 and response.json()['credited'] == 0
+            user = await server.db.users.find_one({'id': uid})
+            assert user is None if state == 'deleted' else user.get('freezes_available', 0) == 0
+            event = await server.db.iap_events.find_one({'event_id': 'provider-deletion-event'})
+            assert event['account_deleted'] and event['app_user_id'] == server._deleted_account_ref(uid)
     asyncio.run(run())

@@ -1727,20 +1727,9 @@ async def _credit_freeze_pack(user_id: str, transaction_ids: List[str]) -> int:
     return credited
 
 
-class IAPSyncIn(BaseModel):
-    product_id: str
-
-
-@api.post("/iap/sync")
-async def iap_sync(body: IAPSyncIn, user: dict = Depends(get_active_user)):
-    """Client calls this after a successful RevenueCat purchase.
-    We fetch authoritative subscriber state from RevenueCat with our secret key
-    and idempotently credit any un-processed freeze packs.
-    """
-    if body.product_id != FREEZE_PACK_5_ID:
-        raise HTTPException(status_code=400, detail="Unknown product")
-
-    subscriber = await _rc_get_subscriber(user["id"])
+async def _verified_freeze_transaction_ids(user_id: str) -> List[str]:
+    """Use RevenueCat purchase IDs consistently across sync and webhooks."""
+    subscriber = await _rc_get_subscriber(user_id)
     if subscriber is None:
         # A paid purchase must never be reported as fulfilled when server-side
         # verification is unavailable. The client treats 503 as sync-pending.
@@ -1764,6 +1753,23 @@ async def iap_sync(body: IAPSyncIn, user: dict = Depends(get_active_user)):
         if not isinstance(entry, dict) or type(entry.get("id")) is not str or not entry["id"].strip():
             raise HTTPException(status_code=503, detail="Purchase verification is temporarily unavailable")
         transaction_ids.append(entry["id"])
+    return transaction_ids
+
+
+class IAPSyncIn(BaseModel):
+    product_id: str
+
+
+@api.post("/iap/sync")
+async def iap_sync(body: IAPSyncIn, user: dict = Depends(get_active_user)):
+    """Client calls this after a successful RevenueCat purchase.
+    We fetch authoritative subscriber state from RevenueCat with our secret key
+    and idempotently credit any un-processed freeze packs.
+    """
+    if body.product_id != FREEZE_PACK_5_ID:
+        raise HTTPException(status_code=400, detail="Unknown product")
+
+    transaction_ids = await _verified_freeze_transaction_ids(user["id"])
     credited = await _credit_freeze_pack(user["id"], transaction_ids)
 
     updated = await db.users.find_one({"id": user["id"]}, {"_id": 0})
@@ -1821,7 +1827,15 @@ async def iap_webhook(request: Request):
         transaction_id = event.get("transaction_id")
         if not isinstance(transaction_id, str) or not transaction_id.strip():
             raise HTTPException(status_code=400, detail="Purchase transaction identity is required")
-        credited = await _credit_freeze_pack(app_user_id, [transaction_id])
+        # Store transaction IDs and RevenueCat non-subscription IDs are distinct.
+        # Reconcile the same authoritative history as client sync; never claim
+        # the store ID in the shared processed_iap ledger.
+        account = await db.users.find_one({"id": app_user_id}, {"account_deletion_pending": 1})
+        if account and not account.get("account_deletion_pending"):
+            transaction_ids = await _verified_freeze_transaction_ids(app_user_id)
+            if not transaction_ids:
+                raise HTTPException(status_code=503, detail="Purchase verification is temporarily unavailable")
+            credited = await _credit_freeze_pack(app_user_id, transaction_ids)
 
     await db.iap_events.update_one(
         {"event_id": event_id},
