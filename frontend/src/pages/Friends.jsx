@@ -45,8 +45,14 @@ export default function Friends() {
     sfx.click();
     scope.busy = true;
     try {
-      await api.post("/friends/add", { email: email.trim() });
+      const { data } = await api.post("/friends/add", { email: email.trim() });
       if (!isCurrent()) return;
+      if (!data || typeof data !== "object" || Array.isArray(data) || data.ok !== true ||
+          !data.friend || typeof data.friend !== "object" || Array.isArray(data.friend) ||
+          typeof data.friend.id !== "string" || !data.friend.id.trim()) {
+        toast.error("Unable to confirm this friend was added. Check your friends list before trying again.");
+        return;
+      }
       toast.success(`Added ${email.trim()}`);
       setEmail("");
       load();
@@ -67,8 +73,12 @@ export default function Friends() {
     sfx.click();
     scope.busy = true;
     try {
-      await api.delete(`/friends/${id}`);
+      const { data } = await api.delete(`/friends/${id}`);
       if (!isCurrent()) return;
+      if (!data || typeof data !== "object" || Array.isArray(data) || data.ok !== true) {
+        toast.error("Unable to confirm this friend was removed. Check your friends list before trying again.");
+        return;
+      }
       // Discard snapshots requested before this confirmed list mutation.
       if (listSession.current) listSession.current.version += 1;
       setLoading(false);
