@@ -1268,6 +1268,12 @@ def test_safety_audit_insert_racing_deletion_preserves_pseudonymous_evidence(
                     entered.set()
                     await asyncio.wait_for(resume.wait(), 5)
                     return await original.safety_reports.insert_one(document, *args, **kwargs)
+                async def update_one(self, query, update, *args, **kwargs):
+                    if '$setOnInsert' in update:
+                        inserted.update(deepcopy(update['$setOnInsert']))
+                        entered.set()
+                        await asyncio.wait_for(resume.wait(), 5)
+                    return await original.safety_reports.update_one(query, update, *args, **kwargs)
             class Database:
                 safety_reports = Reports()
                 def __getattr__(self, name):
@@ -1291,8 +1297,9 @@ def test_safety_audit_insert_racing_deletion_preserves_pseudonymous_evidence(
             finally:
                 resume.set()
             response = await asyncio.wait_for(task, 5)
-            assert response.status_code == 200
-            retained = await original.safety_reports.find_one({"id": response.json()["report_id"]})
+            expected_status = (401 if deleted_index == 0 else 404) if operation == 'block' and deletion_state != 'none' else 200
+            assert response.status_code == expected_status
+            retained = await original.safety_reports.find_one({"id": inserted["id"]})
             field = ["reporter_user_id", "reported_user_id"][deleted_index]
             flag = ["reporter_user_deleted", "reported_user_deleted"][deleted_index]
             expected = deepcopy(inserted)
@@ -1362,7 +1369,13 @@ def test_block_write_racing_deletion_cannot_restore_reference(
                 assert response.status_code == (401 if deleted_index == 0 else 404)
                 assert "blocked_user_id" not in response.json()
                 assert not actor or ids[1] not in actor["blocked_user_ids"]
-                assert await original.safety_reports.count_documents({}) == 0
+                # The audit records a request, retained before the block applies.
+                audit = await original.safety_reports.find_one({'context': 'block'})
+                assert audit is not None
+                field = ['reporter_user_id', 'reported_user_id'][deleted_index]
+                assert audit[field] == server._deleted_account_ref(ids[deleted_index])
+                assert 'requested a block' in audit['reason']
+                assert not actor or actor.get('block_audit_intents', []) == []
             else:
                 assert response.status_code == 200
                 assert ids[1] in actor["blocked_user_ids"]
@@ -2426,4 +2439,149 @@ def test_staged_block_audit_deletion_during_materialization(server, monkeypatch,
         assert await original.safety_reports.count_documents({field: uid}) == 0
         await retain_block_audit_once(original, report, server._deleted_account_ref)
         assert await original.safety_reports.find_one({'id': report['id']}) == stored
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('phase', ['reserve', 'audit', 'apply'])
+@pytest.mark.parametrize('after_write', [False, True])
+def test_block_retry_recovers_uncertain_writes(server, monkeypatch, phase, after_write):
+    from pymongo.errors import AutoReconnect
+    async def run():
+        await server.startup()
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app, raise_app_exceptions=False), base_url='http://test') as client:
+            accounts = [(await client.post('/api/auth/register', json=payload('audit-retry', f'audit-retry-{i}@example.com'))).json() for i in range(2)]
+            actor, target = [a['user']['id'] for a in accounts]
+            headers = {'Authorization': 'Bearer ' + accounts[0]['token']}
+            original = server.db
+            failed = False
+            class Collection:
+                def __init__(self, name): self.name = name
+                def __getattr__(self, name): return getattr(original[self.name], name)
+                async def update_one(self, query, update, *args, **kwargs):
+                    nonlocal failed
+                    hit = ((phase == 'reserve' and 'block_audit_intents' in update.get('$push', {})) or
+                           (phase == 'apply' and 'blocked_user_ids' in update.get('$addToSet', {})) or
+                           (phase == 'audit' and self.name == 'safety_reports' and '$setOnInsert' in update))
+                    if hit and not failed:
+                        failed = True
+                        if after_write: await original[self.name].update_one(query, update, *args, **kwargs)
+                        raise AutoReconnect('synthetic uncertain write')
+                    return await original[self.name].update_one(query, update, *args, **kwargs)
+            class Database:
+                users = Collection('users')
+                safety_reports = Collection('safety_reports')
+                def __getattr__(self, name): return getattr(original, name)
+            monkeypatch.setattr(server, 'db', Database())
+            response = await client.post('/api/safety/block/' + target, headers=headers)
+            assert response.status_code == 500 and failed
+            saved = await original.safety_reports.find_one({'context': 'block'})
+            if phase != 'apply' or not after_write:
+                assert target not in (await original.users.find_one({'id': actor})).get('blocked_user_ids', [])
+            if saved:
+                await original.safety_reports.update_one({'id': saved['id']}, {'$set': {'status': 'resolved', 'resolution_note': 'keep decision'}})
+            retries = await asyncio.gather(*[client.post('/api/safety/block/' + target, headers=headers) for _ in range(12)])
+            assert all(r.status_code == 200 for r in retries)
+            assert await original.safety_reports.count_documents({'context': 'block'}) == 1
+            retained = await original.safety_reports.find_one({'context': 'block'})
+            if saved:
+                assert retained['id'] == saved['id'] and retained['created_at'] == saved['created_at']
+                assert retained['status'] == 'resolved' and retained['resolution_note'] == 'keep decision'
+            user = await original.users.find_one({'id': actor})
+            assert user['blocked_user_ids'].count(target) == 1
+            assert user.get('block_audit_intents', []) == []
+            assert 'block_audit_intents' not in server.public_user(user)
+            assert (await client.delete('/api/safety/block/' + target, headers=headers)).status_code == 200
+            assert (await client.post('/api/safety/block/' + target, headers=headers)).status_code == 200
+            assert await original.safety_reports.count_documents({'context': 'block'}) == 2
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('reblock', [False, True])
+def test_unblock_cancels_inflight_audited_attempt(server, monkeypatch, reblock):
+    async def run():
+        await server.startup()
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app), base_url='http://test') as client:
+            accounts = [(await client.post('/api/auth/register', json=payload('cancel-audit', f'cancel-audit-{i}@example.com'))).json() for i in range(2)]
+            actor, target = [a['user']['id'] for a in accounts]
+            headers = {'Authorization': 'Bearer ' + accounts[0]['token']}
+            original = server.db
+            entered, resume = asyncio.Event(), asyncio.Event()
+            paused = False
+            class Reports:
+                def __getattr__(self, name): return getattr(original.safety_reports, name)
+                async def update_one(self, query, update, *args, **kwargs):
+                    nonlocal paused
+                    if '$setOnInsert' in update and not paused:
+                        paused = True
+                        entered.set()
+                        await asyncio.wait_for(resume.wait(), 5)
+                    return await original.safety_reports.update_one(query, update, *args, **kwargs)
+            class Database:
+                safety_reports = Reports()
+                def __getattr__(self, name): return getattr(original, name)
+            monkeypatch.setattr(server, 'db', Database())
+            task = asyncio.create_task(client.post('/api/safety/block/' + target, headers=headers))
+            try:
+                await asyncio.wait_for(entered.wait(), 5)
+                intent = (await original.users.find_one({'id': actor}))['block_audit_intents'][0]
+                assert target not in str(intent) and actor not in str(intent)
+                assert (await client.delete('/api/safety/block/' + target, headers=headers)).status_code == 200
+                if reblock:
+                    new = await client.post('/api/safety/block/' + target, headers=headers)
+                    assert new.status_code == 200 and new.json()['report_id'] != intent['id']
+            finally:
+                resume.set()
+            response = await asyncio.wait_for(task, 5)
+            # A newer successful block may be observed, but the old attempt never
+            # consumes or overwrites the new attempt's audit identity.
+            assert response.status_code == (200 if reblock else 409)
+            user = await original.users.find_one({'id': actor})
+            assert (target in user.get('blocked_user_ids', [])) == reblock
+            assert user.get('block_audit_intents', []) == []
+            assert await original.safety_reports.count_documents({'context': 'block'}) == (2 if reblock else 1)
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('after_insert', [False, True])
+def test_block_retry_retains_moderation_audit(server, monkeypatch, after_insert):
+    from pymongo.errors import AutoReconnect
+    async def run():
+        await server.startup()
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app, raise_app_exceptions=False), base_url='http://test') as client:
+            accounts=[]
+            for i in range(2):
+                r=await client.post('/api/auth/register',json=payload('audit-recovery-fixture',f'audit-recovery-{i}@example.com'))
+                assert r.status_code==200
+                accounts.append(r.json())
+            actor,target=[a['user']['id'] for a in accounts]
+            headers={'Authorization':'Bearer '+accounts[0]['token']}
+            original=server.db
+            calls=0
+            class Reports:
+                def __getattr__(self,name): return getattr(original.safety_reports,name)
+                async def insert_one(self,doc,*args,**kwargs):
+                    nonlocal calls
+                    calls+=1
+                    if calls==1:
+                        if after_insert: await original.safety_reports.insert_one(doc,*args,**kwargs)
+                        raise AutoReconnect('synthetic audit acknowledgement failure')
+                    return await original.safety_reports.insert_one(doc,*args,**kwargs)
+                async def update_one(self, query, update, *args, **kwargs):
+                    nonlocal calls
+                    if '$setOnInsert' in update:
+                        calls += 1
+                        if calls == 1:
+                            if after_insert: await original.safety_reports.update_one(query, update, *args, **kwargs)
+                            raise AutoReconnect('synthetic audit acknowledgement failure')
+                    return await original.safety_reports.update_one(query, update, *args, **kwargs)
+            class Database:
+                safety_reports=Reports()
+                def __getattr__(self,name): return getattr(original,name)
+            monkeypatch.setattr(server,'db',Database())
+            first=await client.post('/api/safety/block/'+target,headers=headers)
+            assert first.status_code==500
+            retry=await client.post('/api/safety/block/'+target,headers=headers)
+            assert retry.status_code==200
+            assert target in (await original.users.find_one({'id':actor}))['blocked_user_ids']
+            assert await original.safety_reports.count_documents({'reporter_user_id':actor,'reported_user_id':target,'context':'block'})==1
     asyncio.run(run())

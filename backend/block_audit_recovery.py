@@ -1,7 +1,7 @@
-"""Staged block-audit materialization; not wired to the block HTTP route.
+"""Idempotent block-request audit materialization for the block HTTP route.
 
 Caller must recover the SAME trusted, durably persisted report UUID and payload
-for retries. This helper alone cannot recover the route's missing audit intent.
+for retries. The route reserves this identity before auditing and applying the block.
 No provider access, background worker, migration or new index is introduced.
 """
 from copy import deepcopy

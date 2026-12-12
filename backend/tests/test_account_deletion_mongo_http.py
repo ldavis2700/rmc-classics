@@ -13,6 +13,9 @@ import motor.motor_asyncio
 import pytest
 
 from test_password_boundary_http import (
+    test_block_retry_retains_moderation_audit,
+    test_block_retry_recovers_uncertain_writes,
+    test_unblock_cancels_inflight_audited_attempt,
     test_score_racing_purchase_preserves_credit,
     test_score_racing_score_claims_daily_reward_and_freeze_once,
     test_score_conflict_retry_is_bounded_without_score_side_effects,

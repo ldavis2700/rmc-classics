@@ -25,9 +25,11 @@ from motor.motor_asyncio import AsyncIOMotorClient
 from pydantic import BaseModel, EmailStr, Field, ConfigDict
 
 try:
+    from .block_audit_recovery import retain_block_audit_once
     from .game_tables import mount_table_routes
     from .release_identity import backend_source_fingerprint
 except ImportError:
+    from block_audit_recovery import retain_block_audit_once
     from game_tables import mount_table_routes
     from release_identity import backend_source_fingerprint
 
@@ -512,7 +514,8 @@ async def delete_account(body: AccountDeletionIn, user: dict = Depends(get_curre
     # Fence score writes before removing dependent records. A failed cleanup can
     # still be retried through this password-confirmed endpoint.
     await db.users.update_one({"id": uid}, {"$set": {"account_deletion_pending": True}})
-    await db.users.update_many({}, {"$pull": {"friend_ids": uid, "blocked_user_ids": uid}})
+    await db.users.update_many({}, {"$pull": {"friend_ids": uid, "blocked_user_ids": uid,
+        "block_audit_intents": {"target_ref": deleted_ref}}})
     await db.game_events.delete_many({"user_id": uid})
     await db.game_tables.delete_many({"participant_ids": uid})
     await db.safety_reports.update_many(
@@ -1545,21 +1548,57 @@ async def block_user(target_user_id: str, user: dict = Depends(get_current_user)
     target = await db.users.find_one({"id": target_user_id}, {"_id": 0, "id": 1, "account_deletion_pending": 1})
     if not target or target.get("account_deletion_pending"):
         raise HTTPException(status_code=404, detail="User not found")
-    block_result = await db.users.update_one(
-        {"id": user["id"], "account_deletion_pending": {"$ne": True}},
-        {"$addToSet": {"blocked_user_ids": target_user_id}, "$pull": {"friend_ids": target_user_id}},
+    # Reserve a stable attempt identity before writing its audit. The reservation
+    # contains no raw target ID and is never exposed by public_user(). A retry
+    # reuses it; no block is applied until its moderation record is durable.
+    target_ref = _deleted_account_ref(target_user_id)
+    intent = {"id": str(uuid.uuid4()), "target_ref": target_ref,
+              "created_at": datetime.now(timezone.utc).isoformat()}
+    await db.users.update_one(
+        {"id": user["id"], "account_deletion_pending": {"$ne": True},
+         "blocked_user_ids": {"$ne": target_user_id},
+         "block_audit_intents.target_ref": {"$ne": target_ref}},
+        {"$push": {"block_audit_intents": intent}},
     )
-    await db.users.update_one({"id": target_user_id}, {"$pull": {"friend_ids": user["id"]}})
+    actor = await db.users.find_one({"id": user["id"]})
+    if not actor or actor.get("account_deletion_pending"):
+        raise HTTPException(status_code=401, detail="Account is being deleted")
+    already_blocked = target_user_id in (actor.get("blocked_user_ids") or [])
+    report = None
+    if not already_blocked:
+        intent = next((item for item in actor.get("block_audit_intents", [])
+                       if item["target_ref"] == target_ref), None)
+        if not intent:
+            raise HTTPException(status_code=409, detail="Block request was cancelled; try again")
+        report = {"id": intent["id"], "reporter_user_id": user["id"],
+                  "reported_user_id": target_user_id,
+                  "reason": "User requested a block from in-app safety controls",
+                  "context": "block", "status": "open", "created_at": intent["created_at"]}
+        await retain_block_audit_once(db, report, _deleted_account_ref)
+        # Unblock cancels the reservation atomically. A delayed request cannot
+        # reapply it, nor consume a newer unblock/re-block attempt's identity.
+        await db.users.update_one(
+            {"id": user["id"], "account_deletion_pending": {"$ne": True},
+             "block_audit_intents": {"$elemMatch": {"id": intent["id"], "target_ref": target_ref}}},
+            {"$addToSet": {"blocked_user_ids": target_user_id},
+             "$pull": {"friend_ids": target_user_id, "block_audit_intents": {"id": intent["id"]}}},
+        )
     # A delayed block write must not restore a reference after deletion's sweep.
-    actor_now = await db.users.find_one({"id": user["id"]}, {"account_deletion_pending": 1})
+    actor_now = await db.users.find_one({"id": user["id"]}, {"account_deletion_pending": 1, "blocked_user_ids": 1})
     target_now = await db.users.find_one({"id": target_user_id}, {"account_deletion_pending": 1})
     actor_gone = not actor_now or actor_now.get("account_deletion_pending")
     target_gone = not target_now or target_now.get("account_deletion_pending")
     if actor_gone or target_gone:
         await db.users.update_one({"id": user["id"]},
-            {"$pull": {"blocked_user_ids": target_user_id}})
+            {"$pull": {"blocked_user_ids": target_user_id,
+                       "block_audit_intents": {"target_ref": target_ref}}})
+        if report:
+            await retain_block_audit_once(db, report, _deleted_account_ref)
         raise HTTPException(status_code=401 if actor_gone else 404,
             detail="Player is no longer available")
+    if target_user_id not in (actor_now.get("blocked_user_ids") or []):
+        raise HTTPException(status_code=409, detail="Block request was cancelled; try again")
+    await db.users.update_one({"id": target_user_id}, {"$pull": {"friend_ids": user["id"]}})
     # Blocking ends any live direct interaction between the two accounts immediately.
     await db.game_tables.update_many(
         {"participant_ids": {"$all": [user["id"], target_user_id]}, "active": True},
@@ -1569,26 +1608,17 @@ async def block_user(target_user_id: str, user: dict = Depends(get_current_user)
         participants = {room.get("host_id"), room.get("guest_id")}
         if user["id"] in participants and target_user_id in participants:
             _battle_rooms.pop(room_id, None)
-    if block_result.modified_count == 0:
+    if already_blocked:
         return {"ok": True, "blocked_user_id": target_user_id, "already_blocked": True}
-
-    report = {
-        "id": str(uuid.uuid4()),
-        "reporter_user_id": user["id"],
-        "reported_user_id": target_user_id,
-        "reason": "User blocked from in-app safety controls",
-        "context": "block",
-        "status": "open",
-        "created_at": datetime.now(timezone.utc).isoformat(),
-    }
-    await _retain_safety_report(report)
     logger.warning("SAFETY BLOCK %s queued for moderation", report["id"])
     return {"ok": True, "blocked_user_id": target_user_id, "report_id": report["id"]}
 
 
 @api.delete("/safety/block/{target_user_id}")
 async def unblock_user(target_user_id: str, user: dict = Depends(get_current_user)):
-    await db.users.update_one({"id": user["id"]}, {"$pull": {"blocked_user_ids": target_user_id}})
+    await db.users.update_one({"id": user["id"]}, {"$pull": {
+        "blocked_user_ids": target_user_id,
+        "block_audit_intents": {"target_ref": _deleted_account_ref(target_user_id)}}})
     return {"ok": True}
 
 
