@@ -36,64 +36,96 @@ export default function Friends() {
 
   const addFriend = async (e) => {
     e.preventDefault();
+    const scope = listSession.current;
+    const token = localStorage.getItem("rmc_token");
+    if (!scope?.active || !token || scope.busy) return;
+    const isCurrent = () => scope.active && listSession.current === scope && localStorage.getItem("rmc_token") === token;
     if (adding || !email.trim()) return;
     setAdding(true);
     sfx.click();
+    scope.busy = true;
     try {
       await api.post("/friends/add", { email: email.trim() });
+      if (!isCurrent()) return;
       toast.success(`Added ${email.trim()}`);
       setEmail("");
       load();
     } catch (err) {
+      if (!isCurrent()) return;
       toast.error(formatApiErrorDetail(err.response?.data?.detail) || "Couldn't add friend");
     } finally {
-      setAdding(false);
+      scope.busy = false;
+      if (isCurrent()) setAdding(false);
     }
   };
 
   const removeFriend = async (id) => {
+    const scope = listSession.current;
+    const token = localStorage.getItem("rmc_token");
+    if (!scope?.active || !token || scope.busy) return;
+    const isCurrent = () => scope.active && listSession.current === scope && localStorage.getItem("rmc_token") === token;
     sfx.click();
+    scope.busy = true;
     try {
       await api.delete(`/friends/${id}`);
+      if (!isCurrent()) return;
       // Discard snapshots requested before this confirmed list mutation.
       if (listSession.current) listSession.current.version += 1;
       setLoading(false);
       setFriends((f) => f.filter((x) => x.id !== id));
     } catch (e) {
+      if (!isCurrent()) return;
       toast.error("Couldn't remove");
+    } finally {
+      scope.busy = false;
     }
   };
 
   const reportUser = async (friend) => {
+    const scope = listSession.current;
+    const token = localStorage.getItem("rmc_token");
+    if (!scope?.active || !token || scope.busy) return;
+    const isCurrent = () => scope.active && listSession.current === scope && localStorage.getItem("rmc_token") === token;
     const reason = window.prompt(
       `Report ${friend.name || "Player"}. Briefly describe the objectionable or abusive behavior:`
     );
     if (!reason?.trim()) return;
     sfx.click();
+    scope.busy = true;
     try {
       const { data } = await api.post("/safety/report", {
         reported_user_id: friend.id,
         reason: reason.trim(),
         context: "friends",
       });
+      if (!isCurrent()) return;
       if (!data || typeof data !== "object" || Array.isArray(data) || data.ok !== true || typeof data.report_id !== "string" || !data.report_id.trim()) {
         toast.error("Unable to confirm your report was received. Please check before sending again.");
         return;
       }
       toast.success("Report received. Thank you for helping keep RMC Classics safe.");
     } catch (err) {
+      if (!isCurrent()) return;
       toast.error(formatApiErrorDetail(err.response?.data?.detail) || "Couldn't submit report");
+    } finally {
+      scope.busy = false;
     }
   };
 
   const blockUser = async (friend) => {
+    const scope = listSession.current;
+    const token = localStorage.getItem("rmc_token");
+    if (!scope?.active || !token || scope.busy) return;
+    const isCurrent = () => scope.active && listSession.current === scope && localStorage.getItem("rmc_token") === token;
     const confirmed = window.confirm(
       `Block ${friend.name || "Player"}? They will be removed from your friends list and their user-generated content will no longer be shown to you.`
     );
     if (!confirmed) return;
     sfx.click();
+    scope.busy = true;
     try {
       const { data } = await api.post(`/safety/block/${friend.id}`);
+      if (!isCurrent()) return;
       if (!data || typeof data !== "object" || Array.isArray(data) || data.ok !== true || data.blocked_user_id !== friend.id) {
         toast.error("Unable to confirm this player was blocked. Their blocking status is unverified.");
         return;
@@ -103,7 +135,10 @@ export default function Friends() {
       setFriends((current) => current.filter((x) => x.id !== friend.id));
       toast.success("User blocked and removed from your view.");
     } catch (err) {
+      if (!isCurrent()) return;
       toast.error(formatApiErrorDetail(err.response?.data?.detail) || "Couldn't block user");
+    } finally {
+      scope.busy = false;
     }
   };
 

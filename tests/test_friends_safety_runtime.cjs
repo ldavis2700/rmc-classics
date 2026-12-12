@@ -7,7 +7,7 @@ function harness(data,{reason='fixture report',confirmed=true,reject=false}={}){
  const requests=[],events=[],state={friends:[{id:'other',name:'Fixture'},{id:'keep',name:'Keep'}]};
  const actions=vm.runInNewContext(source.slice(start,end)+'\n({reportUser,blockUser})',{
  window:{prompt:()=>reason,confirm:()=>confirmed},sfx:{click(){}},
- listSession:{current:{active:true,version:0}},setLoading(){},
+ listSession:{current:{active:true,version:0}},setLoading(){},localStorage:{getItem:()=> "fixture-token"},
  api:{post:async(url,body)=>{requests.push({url,body});if(reject)throw new Error('offline');return {data};}},
  toast:{success:m=>events.push(['success',m]),error:m=>events.push(['error',m])},
  setFriends:fn=>{state.friends=fn(state.friends);},formatApiErrorDetail:()=> 'Request failed'
