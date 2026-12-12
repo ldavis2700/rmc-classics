@@ -117,3 +117,23 @@ test("refreshing the same account identity preserves its confirmed list", async 
   expect(container.querySelector('[data-testid="friend-row-friend-fixture"]')).not.toBeNull();
   expect(api.get).toHaveBeenCalledTimes(1);
 });
+
+test.each(["resolve", "reject"])("same-account token replacement releases a settled add (%s) without applying stale results", async outcome => {
+  api.get.mockResolvedValue({ data: { friends: [fixture] } }); await render();
+  const input = container.querySelector('[data-testid="friend-email-input"]');
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(input, "pending@example.test");
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  let resolve, reject;
+  api.post.mockReturnValueOnce(new Promise((yes, no) => { resolve = yes; reject = no; }));
+  await act(async () => container.querySelector("form").dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })));
+  expect(container.querySelector('[data-testid="friend-add-btn"]').disabled).toBe(true);
+  localStorage.setItem("rmc_token", "replacement-token"); mockUser = { id: "account-A", xp: 12 }; await render();
+  await act(async () => outcome === "resolve" ? resolve({ data: { ok: true, friend: fixture } }) : reject(new Error("offline")));
+  expect(container.querySelector('[data-testid="friend-add-btn"]').disabled).toBe(false);
+  expect(input.value).toBe("pending@example.test");
+  expect(container.querySelector('[data-testid="friend-row-friend-fixture"]')).not.toBeNull();
+  expect(api.get).toHaveBeenCalledTimes(1);
+  expect(api.post).toHaveBeenCalledTimes(1);
+});

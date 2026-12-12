@@ -88,7 +88,9 @@ function FriendsSession() {
       toast.error(formatApiErrorDetail(err.response?.data?.detail) || "Couldn't add friend");
     } finally {
       scope.busy = false;
-      if (isCurrent()) setAdding(false);
+      // Release only this mounted session's pending UI, even if its token
+      // changed. Success/error effects above still require the original token.
+      if (scope.active && listSession.current === scope) setAdding(false);
     }
   };
 

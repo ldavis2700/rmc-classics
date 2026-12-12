@@ -18,6 +18,15 @@ function harness(){
 }
 const tick=()=>new Promise(r=>setImmediate(r));
 const trigger=(h,action)=>h.render()[action](action==='addFriend'?{preventDefault(){}}:action==='removeFriend'?'other':{id:'other',name:'Fixture'});
+for(const outcome of ['resolve','reject'])test('settled add after token replacement releases its own pending state: '+outcome,async()=>{
+ const h=harness(),pending=trigger(h,'addFriend');
+ assert.equal(h.render().adding,true);h.changeAccount();
+ h.mutations[0][outcome](outcome==='resolve'?{data:{ok:true,friend:{id:'other'}}}:Error('offline'));await pending;
+ assert.equal(h.render().adding,false);assert.equal(h.render().email,'fixture@example.test');assert.deepEqual(h.events,[]);
+ assert.equal(h.requests.length,1);
+ const next=trigger(h,'addFriend');assert.equal(h.mutations.length,2);
+ h.mutations[1].resolve({data:{ok:true,friend:{id:'next'}}});await next;assert.equal(h.render().email,'');
+});
 for(const action of ['addFriend','removeFriend','reportUser','blockUser']){
  for(const departure of ['unmount','account change'])for(const outcome of ['resolve','reject'])test(action+' late '+outcome+' after '+departure+' is silent',async()=>{
   const h=harness();h.requests[0].resolve({data:{friends:[{id:'other'},{id:'keep'}]}});await tick();
