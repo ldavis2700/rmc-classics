@@ -5,7 +5,7 @@ const start=source.indexOf('export default function Friends() {'),end=source.ind
 assert(start>=0&&end>start);
 function harness(){
  const slots=[],effects=[],requests=[],events=[];let cursor=0,ec=0,mounted=true,writes=0,token='original';
- const run=vm.runInNewContext('('+source.slice(start,end).replace('export default ','')+'return {load,blockUser,removeFriend,friends,loading,setFriends};})',{
+ const run=vm.runInNewContext('('+source.slice(start,end).replace('export default ','')+'return {load,blockUser,removeFriend,friends,loading,setFriends,loadError:typeof loadError === "undefined" ? false : loadError};})',{
  useState:v=>{const i=cursor++;if(!(i in slots))slots[i]=v;return[slots[i],n=>{if(!mounted)writes++;slots[i]=typeof n==='function'?n(slots[i]):n;}];},
  useRef:v=>{const i=cursor++;return slots[i]||(slots[i]={current:v});},
  useEffect:(fn,deps)=>{const i=ec++;if(!effects[i])effects[i]={fn,dispose:fn()};},
@@ -50,4 +50,34 @@ for(const action of ['blockUser','removeFriend'])test('older failed refresh cann
  await h.render()[action](action==='blockUser'?{id:'other',name:'Fixture'}:'other');
  h.requests[0].reject(Error('offline'));await tick();
  assert.deepEqual(h.render().friends.map(f=>f.id),['keep']);assert.equal(h.render().loading,false);
+});
+const malformedLists = [null, '<html>shell</html>', {}, {friends:null}, {friends:{}}, {friends:'players'},
+ {friends:[null]}, {friends:[[]]}, {friends:[{}]}, {friends:[{id:' '}]},
+ {friends:[{id:'one',name:{text:'Player'}}]}, {friends:[{id:'one',name:5}]},
+ {friends:[{id:'one',xp:{value:4}}]}, {friends:[{id:'one',xp:-1}]},
+ {friends:[{id:'one',total_wins:1.5}]}, {friends:[{id:'one',online:'false'}]},
+ {friends:[{id:'one'},{id:'one'}]}];
+for(const [index,data] of malformedLists.entries()) test('malformed friend snapshot '+index+' preserves last confirmed list and marks failure', async()=>{
+ const h=harness();h.render().setFriends([{id:'keep',name:'Fixture'}]);
+ h.requests[0].resolve({data});await tick();
+ assert.deepEqual(h.render().friends.map(f=>f.id),['keep']);
+ assert.equal(h.render().loadError,true);assert.equal(h.render().loading,false);
+ assert.equal(h.requests.length,1);
+});
+test('failed refresh preserves confirmed list and a valid explicit retry clears the error',async()=>{
+ const h=harness();h.render().setFriends([{id:'keep'}]);
+ h.requests[0].reject(Error('offline'));await tick();
+ assert.deepEqual(h.render().friends.map(f=>f.id),['keep']);assert.equal(h.render().loadError,true);
+ h.render().load();assert.equal(h.render().loading,true);
+ h.requests[1].resolve({data:{friends:[]}});await tick();
+ assert.equal(h.render().friends.length,0);assert.equal(h.render().loadError,false);assert.equal(h.render().loading,false);
+});
+test('first load failure is distinguishable from a confirmed empty list',async()=>{
+ const h=harness();h.requests[0].reject(Error('offline'));await tick();
+ assert.equal(h.render().friends.length,0);assert.equal(h.render().loadError,true);assert.equal(h.render().loading,false);
+});
+test('malformed older response cannot mark a newer successful list as failed',async()=>{
+ const h=harness();h.render().load();h.requests[1].resolve({data:{friends:[{id:'new',name:'Fixture',xp:0,total_wins:1,online:false}]}});await tick();
+ h.requests[0].resolve({data:{friends:{}}});await tick();
+ assert.equal(h.render().friends[0].id,'new');assert.equal(h.render().loadError,false);
 });

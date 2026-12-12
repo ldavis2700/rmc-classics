@@ -10,6 +10,7 @@ export default function Friends() {
   const [email, setEmail] = useState("");
   const [loading, setLoading] = useState(true);
   const [adding, setAdding] = useState(false);
+  const [loadError, setLoadError] = useState(false);
   const listSession = useRef(null);
 
   const load = () => {
@@ -21,8 +22,27 @@ export default function Friends() {
     setLoading(true);
     api
       .get("/friends")
-      .then((res) => { if (isCurrent()) setFriends(res.data.friends || []); })
-      .catch(() => { if (isCurrent()) setFriends([]); })
+      .then((res) => {
+        if (!isCurrent()) return;
+        const data = res?.data;
+        const ids = new Set();
+        const valid = data && typeof data === "object" && !Array.isArray(data) && Array.isArray(data.friends) && data.friends.every((friend) => {
+          if (!friend || typeof friend !== "object" || Array.isArray(friend) ||
+              typeof friend.id !== "string" || !friend.id.trim() || ids.has(friend.id) ||
+              (friend.name != null && typeof friend.name !== "string") ||
+              (friend.online != null && typeof friend.online !== "boolean") ||
+              [friend.xp, friend.total_wins].some((value) => value != null && (!Number.isSafeInteger(value) || value < 0))) return false;
+          ids.add(friend.id);
+          return true;
+        });
+        if (!valid) {
+          setLoadError(true);
+          return;
+        }
+        setFriends(data.friends);
+        setLoadError(false);
+      })
+      .catch(() => { if (isCurrent()) setLoadError(true); })
       .finally(() => { if (isCurrent()) setLoading(false); });
   };
 
@@ -183,8 +203,16 @@ export default function Friends() {
       </form>
 
       <div className="mt-8 space-y-2" data-testid="friends-list">
+        {loadError && (
+          <div role="status" className="rounded-xl border border-yellow-400/30 bg-yellow-400/5 p-4 text-sm text-yellow-200">
+            <p>Unable to refresh your friends. {friends.length > 0 ? "Showing the last confirmed list; availability may have changed." : "Your friends list is unavailable right now."}</p>
+            <button type="button" onClick={load} disabled={loading} className="mt-2 rounded-lg border border-yellow-400/30 px-3 py-2 font-semibold disabled:opacity-60">
+              {loading ? "Retrying…" : "Retry"}
+            </button>
+          </div>
+        )}
         {loading && <div className="font-pixel text-neon-cyan">LOADING…</div>}
-        {!loading && friends.length === 0 && (
+        {!loading && !loadError && friends.length === 0 && (
           <div className="rounded-2xl border border-dashed border-white/10 bg-white/[0.02] p-10 text-center">
             <Users className="mx-auto h-8 w-8 text-[#6a6890]" />
             <p className="mt-3 font-pixel text-neon-yellow">NO FRIENDS YET</p>

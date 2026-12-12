@@ -79,6 +79,12 @@ jobs:
           CI: 'true'
         run: npm test -- --watchAll=false --runInBand --testPathPattern=Profile.store.test.jsx
 
+      - name: Verify Friends refresh recovery view
+        working-directory: frontend
+        env:
+          CI: 'true'
+        run: npm test -- --watchAll=false --runInBand --testPathPattern=Friends.refresh.test.jsx
+
       - name: Verify account deletion recovery view
         working-directory: frontend
         env:
