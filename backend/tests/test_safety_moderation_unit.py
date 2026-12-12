@@ -98,6 +98,50 @@ def test_disabled_accounts_cannot_login_or_reuse_existing_tokens():
 
 
 def test_repeated_block_does_not_flood_moderation_queue():
-    source = functions()["block_user"]
-    assert "block_result.modified_count == 0" in source
-    assert "already_blocked" in source
+    """Execute the route without importing FastAPI or connecting to Mongo."""
+    import asyncio
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    import uuid
+
+    tree = ast.parse(SERVER.read_text())
+    node = next(node for node in tree.body
+                if isinstance(node, ast.AsyncFunctionDef) and node.name == "block_user")
+    node.decorator_list = []
+    node.args.defaults = []
+    module = ast.Module(body=[node], type_ignores=[])
+    ast.fix_missing_locations(module)
+    actor = {"id": "actor", "blocked_user_ids": ["target"],
+             "block_audit_intents": []}
+    target = {"id": "target"}
+
+    async def find_user(query, *args, **kwargs):
+        return dict(actor if query["id"] == actor["id"] else target)
+
+    users = SimpleNamespace(find_one=AsyncMock(side_effect=find_user),
+                            update_one=AsyncMock(return_value=SimpleNamespace(modified_count=0)))
+    audit = AsyncMock()
+    legacy_audit = AsyncMock()
+    reports = SimpleNamespace(insert_one=AsyncMock(), update_one=AsyncMock())
+    namespace = {
+        "db": SimpleNamespace(users=users, safety_reports=reports,
+                              game_tables=SimpleNamespace(update_many=AsyncMock())),
+        "uuid": uuid, "datetime": datetime, "timezone": timezone,
+        "_deleted_account_ref": lambda uid: "deleted:" + uid,
+        "HTTPException": FakeHTTPException, "_battle_rooms": {},
+        "retain_block_audit_once": audit, "_retain_safety_report": legacy_audit,
+        "logger": SimpleNamespace(warning=lambda *args: None),
+    }
+    exec(compile(module, str(SERVER), "exec"), namespace)
+
+    async def run():
+        for _ in range(3):
+            response = await namespace["block_user"]("target", dict(actor))
+            assert response == {"ok": True, "blocked_user_id": "target", "already_blocked": True}
+        audit.assert_not_awaited()
+        legacy_audit.assert_not_awaited()
+        reports.insert_one.assert_not_awaited()
+        reports.update_one.assert_not_awaited()
+
+    asyncio.run(run())
