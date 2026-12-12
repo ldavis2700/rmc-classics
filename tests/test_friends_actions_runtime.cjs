@@ -1,7 +1,7 @@
 const {test}=require('node:test'),assert=require('node:assert/strict');
 const fs=require('node:fs'),path=require('node:path'),vm=require('node:vm');
 const source=fs.readFileSync(path.join(__dirname,'../frontend/src/pages/Friends.jsx'),'utf8');
-const start=source.indexOf('export default function Friends() {'),end=source.indexOf('\n  return (',start);
+const start=source.indexOf('function FriendsSession() {'),end=source.indexOf('\n  return (',start);
 assert(start>=0&&end>start);
 function harness(){
  const slots=[],effects=[],requests=[],mutations=[],events=[];let cursor=0,ec=0,mounted=true,writes=0,token='original';

@@ -3,9 +3,16 @@ import { Link } from "react-router-dom";
 import { UserPlus, Swords, Trash2, Users, Flag, Ban } from "lucide-react";
 import { toast } from "sonner";
 import api, { formatApiErrorDetail } from "@/lib/api";
+import { useAuth } from "@/context/AuthContext";
 import { sfx } from "@/lib/sound";
 
 export default function Friends() {
+  const { user } = useAuth();
+  // Reset cached relationships, input and pending actions when the account changes.
+  return <FriendsSession key={user?.id || "signed-out"} />;
+}
+
+function FriendsSession() {
   const [friends, setFriends] = useState([]);
   const [email, setEmail] = useState("");
   const [loading, setLoading] = useState(true);
