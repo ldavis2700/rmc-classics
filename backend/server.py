@@ -1335,7 +1335,7 @@ async def list_friends(user: dict = Depends(get_current_user)):
         try:
             if f.get("last_seen"):
                 ls = datetime.fromisoformat(f["last_seen"])
-                online = (now - ls).total_seconds() < 90
+                online = 0 <= (now - ls).total_seconds() < 90
         except Exception:
             online = False
         out.append({

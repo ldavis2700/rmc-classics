@@ -2131,3 +2131,39 @@ def test_friends_hide_pending_deletion_and_reverse_blocks_with_stale_relationshi
         assert await server.db.users.find({}).to_list(10) == before
         assert viewer['friend_ids'] == ids
     asyncio.run(run())
+
+
+@pytest.mark.parametrize('last_seen,expected', [
+    ('2026-12-12T01:00:00+00:00', True),
+    ('2026-12-12T00:58:30.000001+00:00', True),
+    ('2026-12-12T00:58:30+00:00', False),
+    ('2026-12-12T00:58:29.999999+00:00', False),
+    ('2026-12-12T01:00:00.000001+00:00', False),
+    ('2027-01-01T00:00:00+00:00', False),
+    ('2026-12-11T17:00:00-08:00', True),
+    ('2026-12-12T01:00:00', False),
+    ('not-a-timestamp', False),
+    (None, False),
+])
+def test_friend_presence_requires_recent_nonfuture_timestamp(server, monkeypatch, last_seen, expected):
+    from datetime import datetime, timezone
+    instant = datetime(2026, 12, 12, 1, tzinfo=timezone.utc)
+    class FixedClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return instant
+    monkeypatch.setattr(server, 'datetime', FixedClock)
+    async def run():
+        async def authenticated_viewer():
+            return {'id': 'viewer', 'friend_ids': ['friend']}
+        server.app.dependency_overrides[server.get_current_user] = authenticated_viewer
+        await server.db.users.insert_one({'id': 'friend', 'name': 'Friend',
+            'last_seen': last_seen, 'xp': 42, 'total_wins': 3})
+        before = await server.db.users.find_one({'id': 'friend'})
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app), base_url='http://test') as client:
+            response = await client.get('/api/friends')
+        assert response.status_code == 200
+        assert response.json()['friends'] == [{'id': 'friend', 'name': 'Friend',
+            'avatar': None, 'xp': 42, 'total_wins': 3, 'online': expected}]
+        assert await server.db.users.find_one({'id': 'friend'}) == before
+    asyncio.run(run())
