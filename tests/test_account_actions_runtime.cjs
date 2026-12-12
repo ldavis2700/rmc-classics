@@ -58,7 +58,7 @@ for (const action of ['deleteAccount', 'submitScore']) {
 }
 test('current successful deletion still signs out and suspends purchases', async () => {
   const h = harness(); const pending = h.actions.deleteAccount('fixture');
-  h.resolve({}); assert.equal((await pending).ok, true);
+  h.resolve({data:{deleted:true}}); assert.equal((await pending).ok, true);
   assert.equal(h.state.token, null); assert.equal(h.state.user, null);
   assert.deepEqual(h.calls, ['request', 'remove', 'suspend', 'user']);
 });
@@ -163,5 +163,23 @@ for (const failure of [new Error('timeout'), {response:{status:500}}]) {
     h.state.token = 'new-account'; h.state.user = {xp:99};
     h.gets[0].resolve({data:{user:{id:'player',xp:40}}}); await first;
     assert.equal(h.state.user.xp, 99); assert.equal(h.posts.length, 1);
+  });
+}
+
+for (const [label, data] of [
+  ['HTML shell', '<!doctype html><html>RMC CLASSICS</html>'],
+  ['missing body', undefined], ['null', null], ['array', []], ['empty object', {}],
+  ['false deletion', {deleted:false}], ['string deletion', {deleted:'true'}],
+  ['numeric deletion', {deleted:1}], ['ok without deletion', {ok:true}],
+]) {
+  test('unconfirmed deletion: ' + label + ' preserves session and reconciles without resending', async () => {
+    const h = harness(); const pending = h.actions.deleteAccount('fixture');
+    h.resolve({data});
+    const result = await pending;
+    assert.equal(result.ok, false);
+    assert.match(result.error, /Unable to confirm account deletion/);
+    assert.equal(h.state.token, 'original-token');
+    assert.equal(h.state.user.id, 'original-user');
+    assert.deepEqual(h.calls, ['request', 'refresh']);
   });
 }

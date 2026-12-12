@@ -61,7 +61,7 @@ for (const action of ['login', 'register']) {
     h.state.token = 'original-token'; h.state.user = { id: 'original' };
     const pending = h.actions[action]('fixture');
     const deletion = h.actions.deleteAccount('fixture');
-    h.deletions[0].resolve({}); assert.equal((await deletion).ok, true);
+    h.deletions[0].resolve({data:{deleted:true}}); assert.equal((await deletion).ok, true);
     h.requests[0].resolve(response('original'));
     assert.equal((await pending).ok, false);
     assert.equal(h.state.token, null); assert.equal(h.state.user, null);
@@ -72,7 +72,7 @@ for (const action of ['login', 'register']) {
     const pending = h.actions[action]('fixture'); h.requests[0].resolve(response('original'));
     await new Promise(r => setImmediate(r));
     const deletion = h.actions.deleteAccount('fixture');
-    h.deletions[0].resolve({}); assert.equal((await deletion).ok, true);
+    h.deletions[0].resolve({data:{deleted:true}}); assert.equal((await deletion).ok, true);
     gate.resolve(); assert.equal((await pending).ok, false);
     assert.equal(h.state.token, null); assert.equal(h.state.user, null);
     assert.deepEqual(h.configured, ['original', 'suspend']);

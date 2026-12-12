@@ -136,9 +136,14 @@ export function AuthProvider({ children }) {
     const token = localStorage.getItem("rmc_token");
     if (!token) return { ok: false, error: "Please sign in first." };
     try {
-      await api.delete("/auth/account", { data: { password } });
+      const { data } = await api.delete("/auth/account", { data: { password } });
       if (localStorage.getItem("rmc_token") !== token) {
         return { ok: false, error: "Account changed while deletion was processing. Check the original account before retrying." };
+      }
+      // A 2xx transport response can be an HTML hosting fallback or malformed
+      // acknowledgement. Reconcile uncertainty instead of claiming deletion.
+      if (!data || typeof data !== "object" || Array.isArray(data) || data.deleted !== true) {
+        throw new Error("Unconfirmed account deletion");
       }
       // Deletion signs out just like logout, including in-flight auth attempts.
       authAttempt.current += 1;
