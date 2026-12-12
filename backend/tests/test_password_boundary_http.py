@@ -2232,3 +2232,63 @@ def test_friend_add_respects_blocks_before_and_during_writes(server, monkeypatch
                 assert current['blocked_user_ids'] == ([other] if uid == blocker else [])
             assert await original.users.find_one({'id': 'unrelated'}) == unrelated_before
     asyncio.run(run())
+
+
+@pytest.mark.parametrize('fail_write', [1, 2])
+@pytest.mark.parametrize('after_commit', [False, True])
+@pytest.mark.parametrize('blocker', [None, 0, 1])
+def test_authenticated_friend_retry_after_uncertain_write(server, monkeypatch, fail_write, after_commit, blocker):
+    from pymongo.errors import AutoReconnect
+    async def run():
+        await server.startup()
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(
+                app=server.app, raise_app_exceptions=False), base_url='http://test') as client:
+            accounts = []
+            for i in range(3):
+                r = await client.post('/api/auth/register', json=payload(
+                    'friend-retry-fixture', f'friend-retry-{i}@example.com'))
+                assert r.status_code == 200
+                accounts.append(r.json())
+            ids = [a['user']['id'] for a in accounts]
+            headers = [{'Authorization': 'Bearer ' + a['token']} for a in accounts]
+            original = server.db
+            for uid in ids[:2]:
+                await original.users.update_one({'id': uid}, {'$set': {'friend_ids': [ids[2]]}})
+            unrelated = await original.users.find_one({'id': ids[2]})
+            writes = 0
+            class Users:
+                def __getattr__(self, name):
+                    return getattr(original.users, name)
+                async def update_one(self, query, update, *args, **kwargs):
+                    nonlocal writes
+                    if 'friend_ids' in update.get('$addToSet', {}):
+                        writes += 1
+                        if writes == fail_write:
+                            if after_commit:
+                                await original.users.update_one(query, update, *args, **kwargs)
+                            raise AutoReconnect('synthetic interrupted friendship write')
+                    return await original.users.update_one(query, update, *args, **kwargs)
+            class Database:
+                users = Users()
+                def __getattr__(self, name):
+                    return getattr(original, name)
+            monkeypatch.setattr(server, 'db', Database())
+            first = await client.post('/api/friends/add', headers=headers[0],
+                json={'email': 'friend-retry-1@example.com'})
+            assert first.status_code == 500
+            if blocker is not None:
+                blocked = await client.post('/api/safety/block/' + ids[1 - blocker], headers=headers[blocker])
+                assert blocked.status_code == 200
+            for _ in range(2):
+                retry = await client.post('/api/friends/add', headers=headers[0],
+                    json={'email': 'friend-retry-1@example.com'})
+                assert retry.status_code == (200 if blocker is None else 404)
+                if blocker is not None:
+                    assert retry.json() == {'detail': 'No player with that email'}
+            for i in (0, 1):
+                user = await original.users.find_one({'id': ids[i]})
+                assert user['friend_ids'].count(ids[2]) == 1
+                assert user['friend_ids'].count(ids[1 - i]) == (1 if blocker is None else 0)
+                assert user.get('blocked_user_ids', []) == ([ids[1 - i]] if i == blocker else [])
+            assert await original.users.find_one({'id': ids[2]}) == unrelated
+    asyncio.run(run())
