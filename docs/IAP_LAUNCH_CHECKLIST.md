@@ -349,3 +349,10 @@ Candidate `3f3dbb94a1781a5dc9bb889cea4e96b1a7ebff1d` passed [application run 488
 ### Next executable acceptance work
 
 Stage the admission/expiry boundary independently of the live route and test that an expired identity remains rejected after its receipt is absent. Include a negative control for a client-controlled timestamp and a delayed worker crossing the boundary. Then validate the chosen database adapter against actual RMC host capabilities, immutable event payloads, current leaderboard readers and synchronized frontend/backend rollback. A finite replay window, storage cap, migration and production deployment remain unselected and gated.
+
+
+## Purchase identity admission — December 12, 2026
+
+The purchase webhook requires a nonblank string `transaction_id` before crediting the configured freeze pack. Missing, null, empty or whitespace-only identity returns HTTP400 before any user/event write; it no longer substitutes the webhook event ID. Event IDs identify deliveries, while RevenueCat documents `transaction_id` as the store transaction identifier ([official field reference](https://www.revenuecat.com/docs/integrations/webhooks/event-types-and-fields), checked December12). A present field can still be null; this handler fails closed rather than inventing a purchase identity. Unknown products/non-crediting future event types retain their existing compatibility path.
+
+Synthetic acceptance covers both recognized purchase types across all four incomplete identities, zero writes on rejection, authoritative sync recovery, corrected webhook delivery with original and alternate event IDs without extra credits, and a distinct transaction granting one additional pack. These tests do not prove app-specific provider configuration, store delivery, refund handling, historical reconciliation or settlement. They do not authorize production replay. Existing historical fallback claims are not rewritten or assumed absent; reconcile any real affected records privately against provider evidence before paid activation. Refund/balance policy and signed-device/provider gates remain open.

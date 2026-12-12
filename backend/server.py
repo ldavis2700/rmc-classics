@@ -1816,7 +1816,11 @@ async def iap_webhook(request: Request):
     # prevents an event-log write from stranding a paid purchase after a failure.
     credited = 0
     if event_type in ("INITIAL_PURCHASE", "NON_RENEWING_PURCHASE") and product_id == FREEZE_PACK_5_ID:
-        transaction_id = str(event.get("transaction_id") or event_id)
+        # Event delivery identity is not store purchase identity. Falling back
+        # to event_id would let later authoritative sync credit the purchase again.
+        transaction_id = event.get("transaction_id")
+        if not isinstance(transaction_id, str) or not transaction_id.strip():
+            raise HTTPException(status_code=400, detail="Purchase transaction identity is required")
         credited = await _credit_freeze_pack(app_user_id, [transaction_id])
 
     await db.iap_events.update_one(

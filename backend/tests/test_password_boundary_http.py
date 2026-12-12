@@ -2585,3 +2585,45 @@ def test_block_retry_retains_moderation_audit(server, monkeypatch, after_insert)
             assert target in (await original.users.find_one({'id':actor}))['blocked_user_ids']
             assert await original.safety_reports.count_documents({'reporter_user_id':actor,'reported_user_id':target,'context':'block'})==1
     asyncio.run(run())
+
+
+@pytest.mark.parametrize('event_type', ['INITIAL_PURCHASE', 'NON_RENEWING_PURCHASE'])
+@pytest.mark.parametrize('transaction', ['missing', None, '', '   '])
+def test_iap_purchase_requires_transaction_identity(server, monkeypatch, event_type, transaction):
+    async def run():
+        await server.startup()
+        monkeypatch.setenv('REVENUECAT_WEBHOOK_TOKEN', 'synthetic-identity-token')
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app), base_url='http://test') as client:
+            account = (await client.post('/api/auth/register', json=payload('iap-identity-fixture'))).json()
+            uid = account['user']['id']
+            event = {'id': 'synthetic-purchase-event', 'app_user_id': uid,
+                     'product_id': server.FREEZE_PACK_5_ID, 'type': event_type}
+            if transaction != 'missing': event['transaction_id'] = transaction
+            before = await database_snapshot(server.db)
+            headers = {'Authorization': 'Bearer synthetic-identity-token'}
+            response = await client.post('/api/iap/webhook', headers=headers, json={'event': event})
+            assert response.status_code == 400
+            assert response.json() == {'detail': 'Purchase transaction identity is required'}
+            assert await database_snapshot(server.db) == before
+            # Authoritative sync can recover the purchase while webhook data is
+            # incomplete. A corrected webhook, even with another event ID, must
+            # recognize that same transaction rather than issue another pack.
+            tx = 'synthetic-store-transaction'
+            monkeypatch.setattr(server, '_rc_get_subscriber', AsyncMock(return_value={
+                'non_subscriptions': {server.FREEZE_PACK_5_ID: [{'id': tx}]}}))
+            synced = await client.post('/api/iap/sync', headers={'Authorization': 'Bearer ' + account['token']},
+                                       json={'product_id': server.FREEZE_PACK_5_ID})
+            assert synced.status_code == 200 and synced.json()['credited'] == 5
+            event['transaction_id'] = tx
+            for eid in ['synthetic-purchase-event', 'synthetic-alternate-event', 'synthetic-purchase-event']:
+                event['id'] = eid
+                replay = await client.post('/api/iap/webhook', headers=headers, json={'event': event})
+                assert replay.status_code == 200 and replay.json()['credited'] == 0
+            user = await server.db.users.find_one({'id': uid})
+            assert user['freezes_available'] == 5 and user['processed_iap'] == [tx]
+            assert await server.db.iap_events.count_documents({}) == 2
+            event.update(id='synthetic-second-purchase', transaction_id='synthetic-second-transaction')
+            second = await client.post('/api/iap/webhook', headers=headers, json={'event': event})
+            assert second.status_code == 200 and second.json()['credited'] == 1
+            assert (await server.db.users.find_one({'id': uid}))['freezes_available'] == 10
+    asyncio.run(run())
