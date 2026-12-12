@@ -1294,23 +1294,36 @@ async def add_friend(body: FriendAddIn, user: dict = Depends(get_current_user)):
     friend = await db.users.find_one({"email": email}, {"_id": 0})
     if not friend or friend.get("account_deletion_pending"):
         raise HTTPException(status_code=404, detail="No player with that email")
+    actor = await db.users.find_one({"id": user["id"]},
+        {"account_deletion_pending": 1, "blocked_user_ids": 1})
+    if not actor or actor.get("account_deletion_pending"):
+        raise HTTPException(status_code=401, detail="Account is being deleted")
+    if (friend["id"] in (actor.get("blocked_user_ids") or [])
+            or user["id"] in (friend.get("blocked_user_ids") or [])):
+        raise HTTPException(status_code=404, detail="No player with that email")
     # Targeted updates cannot restore stale copies of unrelated deleted IDs.
     await db.users.update_one(
-        {"id": user["id"], "account_deletion_pending": {"$ne": True}},
+        {"id": user["id"], "account_deletion_pending": {"$ne": True},
+         "blocked_user_ids": {"$ne": friend["id"]}},
         {"$addToSet": {"friend_ids": friend["id"]}},
     )
     await db.users.update_one(
-        {"id": friend["id"], "account_deletion_pending": {"$ne": True}},
+        {"id": friend["id"], "account_deletion_pending": {"$ne": True},
+         "blocked_user_ids": {"$ne": user["id"]}},
         {"$addToSet": {"friend_ids": user["id"]}},
     )
-    actor_now = await db.users.find_one({"id": user["id"]}, {"account_deletion_pending": 1})
-    friend_now = await db.users.find_one({"id": friend["id"]}, {"account_deletion_pending": 1})
+    actor_now = await db.users.find_one({"id": user["id"]}, {"account_deletion_pending": 1, "blocked_user_ids": 1})
+    friend_now = await db.users.find_one({"id": friend["id"]}, {"account_deletion_pending": 1, "blocked_user_ids": 1})
     actor_gone = not actor_now or actor_now.get("account_deletion_pending")
     friend_gone = not friend_now or friend_now.get("account_deletion_pending")
-    if actor_gone or friend_gone:
-        # A deletion may have cleaned references before either write completed.
+    blocked = (friend["id"] in ((actor_now or {}).get("blocked_user_ids") or [])
+               or user["id"] in ((friend_now or {}).get("blocked_user_ids") or []))
+    if actor_gone or friend_gone or blocked:
+        # A deletion or block may have cleaned references before a delayed write.
         await db.users.update_one({"id": user["id"]}, {"$pull": {"friend_ids": friend["id"]}})
         await db.users.update_one({"id": friend["id"]}, {"$pull": {"friend_ids": user["id"]}})
+        if blocked and not actor_gone and not friend_gone:
+            raise HTTPException(status_code=404, detail="No player with that email")
         raise HTTPException(status_code=401 if actor_gone else 404, detail="Player is no longer available")
     return {"ok": True, "friend": {"id": friend["id"], "name": _public_player_name(friend)}}
 

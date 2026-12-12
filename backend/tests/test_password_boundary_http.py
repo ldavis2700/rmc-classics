@@ -2167,3 +2167,68 @@ def test_friend_presence_requires_recent_nonfuture_timestamp(server, monkeypatch
             'avatar': None, 'xp': 42, 'total_wins': 3, 'online': expected}]
         assert await server.db.users.find_one({'id': 'friend'}) == before
     asyncio.run(run())
+
+
+@pytest.mark.parametrize('blocker', ['actor', 'target', None])
+@pytest.mark.parametrize('pause_write', [0, 1, 2])
+def test_friend_add_respects_blocks_before_and_during_writes(server, monkeypatch, blocker, pause_write):
+    async def run():
+        original = server.db
+        docs = {uid: {'id': uid, 'email': uid + '@example.com', 'name': uid,
+                     'friend_ids': ['unrelated'], 'blocked_user_ids': []}
+                for uid in ['actor', 'target', 'unrelated']}
+        for doc in docs.values():
+            await original.users.insert_one(deepcopy(doc))
+        async def authenticated(request: server.Request):
+            # Deliberately stale authentication snapshots cannot override a later block.
+            return deepcopy(docs[request.headers.get('x-fixture-user', 'actor')])
+        server.app.dependency_overrides[server.get_current_user] = authenticated
+        unrelated_before = await original.users.find_one({'id': 'unrelated'})
+        entered, resume = asyncio.Event(), asyncio.Event()
+        writes = 0
+        class Users:
+            def __getattr__(self, name):
+                return getattr(original.users, name)
+            async def update_one(self, query, update, *args, **kwargs):
+                nonlocal writes
+                if 'friend_ids' in update.get('$addToSet', {}):
+                    writes += 1
+                    if writes == pause_write:
+                        entered.set()
+                        await asyncio.wait_for(resume.wait(), 5)
+                return await original.users.update_one(query, update, *args, **kwargs)
+        class Database:
+            users = Users()
+            def __getattr__(self, name):
+                return getattr(original, name)
+        monkeypatch.setattr(server, 'db', Database())
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app), base_url='http://test') as client:
+            async def block():
+                if blocker:
+                    other = 'target' if blocker == 'actor' else 'actor'
+                    r = await client.post('/api/safety/block/' + other, headers={'x-fixture-user': blocker})
+                    assert r.status_code == 200
+            if pause_write == 0:
+                await block()
+            before = await original.users.find({}).to_list(10)
+            task = asyncio.create_task(client.post('/api/friends/add', json={'email': 'target@example.com'}))
+            if pause_write:
+                try:
+                    await asyncio.wait_for(entered.wait(), 5)
+                    await block()
+                finally:
+                    resume.set()
+            response = await asyncio.wait_for(task, 5)
+            assert response.status_code == (404 if blocker else 200)
+            if blocker:
+                assert response.json() == {'detail': 'No player with that email'}
+                if not pause_write:
+                    assert writes == 0
+                    assert await original.users.find({}).to_list(10) == before
+            for uid, other in [('actor', 'target'), ('target', 'actor')]:
+                current = await original.users.find_one({'id': uid})
+                assert ('unrelated' in current['friend_ids'])
+                assert (other in current['friend_ids']) == (blocker is None)
+                assert current['blocked_user_ids'] == ([other] if uid == blocker else [])
+            assert await original.users.find_one({'id': 'unrelated'}) == unrelated_before
+    asyncio.run(run())
