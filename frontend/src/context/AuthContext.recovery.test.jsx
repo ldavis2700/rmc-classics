@@ -221,3 +221,26 @@ test.each([400, 422, 429])("explicit score rejection (%s) does not claim uncerta
   expect(auth.user.xp).toBe(0);
   expect(submitLeaderboardScore).not.toHaveBeenCalled();
 });
+
+
+test.each([
+  ["HTML shell", "<html>RMC CLASSICS</html>"],
+  ["missing player", {}],
+  ["invalid player identity", { user: { id: " " } }],
+])("malformed score acknowledgement (%s) reconciles the profile without confirming or resending", async (_label, data) => {
+  localStorage.setItem("rmc_token", "fixture-token");
+  api.get.mockResolvedValueOnce({ data: { user: { id: "A", xp: 0, total_plays: 0 } } });
+  await render();
+  api.get.mockResolvedValueOnce({ data: { user: { id: "A", xp: 5, total_plays: 1 } } });
+  api.post.mockResolvedValueOnce({ data });
+  let result;
+  await act(async () => { result = await auth.submitScore({ game_id: "chess", score: 1 }); });
+  expect(result).toEqual({ ok: false, uncertain: true, error: "Unable to confirm whether your score was saved. Check your profile before trying again." });
+  expect(auth.user.xp).toBe(5);
+  expect(auth.user.total_plays).toBe(1);
+  expect(api.get).toHaveBeenCalledTimes(2);
+  expect(api.post).toHaveBeenCalledTimes(1);
+  expect(submitLeaderboardScore).not.toHaveBeenCalled();
+  expect(suspendIAP).not.toHaveBeenCalled();
+  expect(localStorage.getItem("rmc_token")).toBe("fixture-token");
+});

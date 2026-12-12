@@ -183,3 +183,55 @@ for (const [label, data] of [
     assert.deepEqual(h.calls, ['request', 'refresh']);
   });
 }
+
+for (const [label, data] of [
+  ['HTML shell', '<!doctype html><html>RMC CLASSICS</html>'],
+  ['missing body', undefined], ['null', null], ['array', []], ['empty object', {}],
+  ['null user', {user:null}], ['array user', {user:[]}], ['string user', {user:'player'}],
+  ['missing identity', {user:{xp:20}}], ['blank identity', {user:{id:'  '}}],
+  ['numeric identity', {user:{id:42}}],
+]) {
+  test('unconfirmed score: ' + label + ' preserves profile and reconciles without resending', async () => {
+    const h = harness(); const pending = h.actions.submitScore(score);
+    h.resolve({data});
+    const result = await pending;
+    assert.equal(result.ok, false);
+    assert.equal(result.uncertain, true);
+    assert.match(result.error, /Unable to confirm whether your score was saved/);
+    assert.equal(h.state.token, 'original-token');
+    assert.equal(h.state.user.id, 'original-user');
+    assert.deepEqual(h.calls, ['request', 'refresh']);
+  });
+}
+
+test('malformed score overlapping a valid score reconciles once after both settle', async () => {
+  const h = overlappingHarness(), a = h.actions.submitScore(score), b = h.actions.submitScore(score);
+  h.posts[0].resolve({data:'<html>RMC CLASSICS</html>'});
+  const invalid = await a;
+  assert.equal(invalid.ok, false); assert.equal(invalid.uncertain, true);
+  assert.equal(h.gets.length, 0); assert.equal(h.state.user.xp, 0);
+  h.posts[1].resolve({data:{user:{id:'player',xp:40},xp_gained:20}}); await tick();
+  assert.equal(h.gets.length, 1); assert.equal(h.state.user.xp, 0);
+  h.gets[0].resolve({data:{user:{id:'player',xp:40}}});
+  assert.equal((await b).ok, true); assert.equal(h.state.user.xp, 40);
+  assert.equal(h.posts.length, 2);
+});
+
+for (const nextState of ['new score batch', 'new account']) {
+  test('malformed score reconciliation preserves ' + nextState, async () => {
+    const h = overlappingHarness(), first = h.actions.submitScore(score);
+    h.posts[0].resolve({data:{user:{}}}); await tick();
+    assert.equal(h.gets.length, 1);
+    if (nextState === 'new score batch') {
+      const next = h.actions.submitScore(score);
+      h.posts[1].resolve({data:{user:{id:'player',xp:60},xp_gained:20}}); await next;
+    } else {
+      h.state.token = 'new-account'; h.state.user = {id:'new-player',xp:99};
+    }
+    h.gets[0].resolve({data:{user:{id:'player',xp:40}}});
+    const result = await first;
+    assert.equal(result.ok, false); assert.equal(result.uncertain, true);
+    assert.equal(h.state.user.xp, nextState === 'new score batch' ? 60 : 99);
+    assert.equal(h.posts.length, nextState === 'new score batch' ? 2 : 1);
+  });
+}

@@ -176,6 +176,12 @@ export function AuthProvider({ children }) {
       if (localStorage.getItem("rmc_token") !== token) {
         return { ok: false, error: "Account changed before the score result arrived." };
       }
+      if (!data || typeof data !== "object" || Array.isArray(data) ||
+          !data.user || typeof data.user !== "object" || Array.isArray(data.user) ||
+          typeof data.user.id !== "string" || !data.user.id.trim()) {
+        // The write may have completed: reconcile once, never resend it automatically.
+        throw new Error("Unconfirmed score submission");
+      }
       setRefreshError(null);
       // Concurrent responses are snapshots with no server revision ordering.
       // Reconcile the profile once the batch settles instead of guessing by arrival.
