@@ -1321,7 +1321,13 @@ async def list_friends(user: dict = Depends(get_current_user)):
     ids = [fid for fid in (user.get("friend_ids") or []) if fid not in blocked_ids]
     if not ids:
         return {"friends": []}
-    friends = await db.users.find({"id": {"$in": ids}}, {"_id": 0, "id": 1, "name": 1, "avatar": 1, "last_seen": 1, "total_wins": 1, "xp": 1}).to_list(1000)
+    # Relationship cleanup can lag a block or permanent-deletion fence.
+    friends = await db.users.find(
+        {"id": {"$in": ids}, "account_deletion_pending": {"$ne": True},
+         "blocked_user_ids": {"$ne": user["id"]}},
+        {"_id": 0, "id": 1, "name": 1, "avatar": 1, "last_seen": 1,
+         "total_wins": 1, "xp": 1},
+    ).to_list(1000)
     now = datetime.now(timezone.utc)
     out = []
     for f in friends:

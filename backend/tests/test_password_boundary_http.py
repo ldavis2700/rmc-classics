@@ -2095,3 +2095,39 @@ def test_weekly_leaderboard_uses_one_clock_and_excludes_future_results(server, m
         assert (result['rows'][0]['plays'],result['rows'][0]['wins']) == ((3,2) if game_filter is None else (2,1))
         assert clock_calls == [server.timezone.utc]
     asyncio.run(run())
+
+
+@pytest.mark.parametrize('viewer_blocks', [False, True])
+@pytest.mark.parametrize('active_deletion_marker', [None, False])
+def test_friends_hide_pending_deletion_and_reverse_blocks_with_stale_relationships(server, viewer_blocks, active_deletion_marker):
+    async def run():
+        ids = ['active','pending','blocks-viewer','viewer-blocked','already-deleted']
+        viewer = {'id':'viewer','friend_ids':ids,
+                  'blocked_user_ids':['viewer-blocked'] if viewer_blocks else []}
+        async def authenticated_viewer():
+            return viewer
+        server.app.dependency_overrides[server.get_current_user] = authenticated_viewer
+        for uid in ids[:-1]:
+            doc = {'id':uid,'name':uid,'xp':42,'total_wins':3,
+                   'last_seen':server.datetime.now(server.timezone.utc).isoformat(),
+                   'email':'private-fixture@example.com','password_hash':'synthetic-private-value'}
+            if active_deletion_marker is not None:
+                doc['account_deletion_pending'] = active_deletion_marker
+            if uid == 'pending':
+                doc['account_deletion_pending'] = True
+            if uid == 'blocks-viewer':
+                doc['blocked_user_ids'] = ['viewer']
+            await server.db.users.insert_one(doc)
+        before = await server.db.users.find({}).to_list(10)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app),base_url='http://test') as client:
+            response = await client.get('/api/friends')
+        assert response.status_code == 200
+        friends = response.json()['friends']
+        assert {f['id'] for f in friends} == ({'active'} if viewer_blocks else {'active','viewer-blocked'})
+        for friend in friends:
+            assert set(friend) == {'id','name','avatar','total_wins','xp','online'}
+            assert friend['xp'] == 42 and friend['total_wins'] == 3 and friend['online'] is True
+        # Reads must not alter friendship, block or deletion state.
+        assert await server.db.users.find({}).to_list(10) == before
+        assert viewer['friend_ids'] == ids
+    asyncio.run(run())
