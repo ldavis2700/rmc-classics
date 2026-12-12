@@ -60,11 +60,15 @@ export default function Friends() {
     if (!reason?.trim()) return;
     sfx.click();
     try {
-      await api.post("/safety/report", {
+      const { data } = await api.post("/safety/report", {
         reported_user_id: friend.id,
         reason: reason.trim(),
         context: "friends",
       });
+      if (!data || typeof data !== "object" || Array.isArray(data) || data.ok !== true || typeof data.report_id !== "string" || !data.report_id.trim()) {
+        toast.error("Unable to confirm your report was received. Please check before sending again.");
+        return;
+      }
       toast.success("Report received. Thank you for helping keep RMC Classics safe.");
     } catch (err) {
       toast.error(formatApiErrorDetail(err.response?.data?.detail) || "Couldn't submit report");
@@ -78,7 +82,11 @@ export default function Friends() {
     if (!confirmed) return;
     sfx.click();
     try {
-      await api.post(`/safety/block/${friend.id}`);
+      const { data } = await api.post(`/safety/block/${friend.id}`);
+      if (!data || typeof data !== "object" || Array.isArray(data) || data.ok !== true || data.blocked_user_id !== friend.id) {
+        toast.error("Unable to confirm this player was blocked. Their blocking status is unverified.");
+        return;
+      }
       setFriends((current) => current.filter((x) => x.id !== friend.id));
       toast.success("User blocked and removed from your view.");
     } catch (err) {
