@@ -4,12 +4,14 @@ Set RMC_TEST_MONGO_URL to run against a disposable real MongoDB database; otherw
 mongomock-motor is sufficient for ordinary turn/privacy checks.
 """
 import asyncio
+import ast
 from copy import deepcopy
 import os
 from pathlib import Path
 import sys
 import time
 import uuid
+from unittest.mock import patch
 
 from fastapi import APIRouter, FastAPI, Header, HTTPException
 from fastapi.testclient import TestClient
@@ -33,6 +35,59 @@ async def database():
     service = TableService(db, lambda u, fallback: u.get("name", fallback))
     await service.indexes()
     return client, db, users, service
+
+
+@pytest.mark.parametrize("game,capacity", [("dominoes", 2), ("spades", 4)])
+def test_full_startup_repeatedly_preserves_active_tables_and_existing_records(game, capacity):
+    """Restart acceptance on disposable state; not proof of a production restore."""
+    async def run():
+        client, db, users, service = await database()
+        try:
+            await db.users.update_one({"id": users[0]["id"]}, {"$set": {
+                "email": "continuity@example.invalid", "xp": 83,
+                "password_hash": "synthetic-preserved-hash", "freezes_available": 3}})
+            # Real Mongo's unique email index permits only one missing email.
+            for index, user in enumerate(users[1:], 1):
+                await db.users.update_one({"id": user["id"]}, {"$set": {"email": f"fixture-{index}@example.invalid"}})
+            await db.iap_events.insert_one({"event_id": "fixture-purchase", "user_id": users[0]["id"], "credited": 5})
+            await db.game_events.insert_one({"user_id": users[0]["id"], "score": 17})
+            room = await service.match(MatchIn(game=game), users[0])
+            for user in users[1:capacity]:
+                await service.join(room["id"], user)
+            collections = ("users", "iap_events", "game_events", "game_tables")
+            before = {name: await db[name].find({}).sort("_id", 1).to_list(100) for name in collections}
+            tree = ast.parse((Path(__file__).resolve().parents[1] / "server.py").read_text())
+            functions = [node for node in tree.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+                         and node.name in ("validate_startup_configuration", "startup")]
+            assert len(functions) == 2
+            for node in functions:
+                node.decorator_list = []
+            restored = TableService(db, lambda u, fallback: u.get("name", fallback))
+            namespace = {"os": os, "db": db, "table_service": restored}
+            exec(compile(ast.Module(body=functions, type_ignores=[]), "server.py", "exec"), namespace)
+            with patch.dict(os.environ, {"JWT_SECRET": "isolated-startup-fixture"}, clear=True):
+                await namespace["startup"]()
+                await namespace["startup"]()
+            after = {name: await db[name].find({}).sort("_id", 1).to_list(100) for name in collections}
+            assert after == before
+            indexes = await db.game_tables.index_information()
+            assert indexes["one_active_table_per_user"]["unique"] is True
+            assert indexes["one_active_table_per_user"]["partialFilterExpression"] == {"active": True}
+            assert indexes["purge_at_1"]["expireAfterSeconds"] == 0
+            for name in ("users", "iap_events", "game_events"):
+                assert all("expireAfterSeconds" not in spec for spec in (await db[name].index_information()).values())
+            persisted = await db.game_tables.find_one({"_id": room["id"]})
+            actor = persisted["state"]["turn"]
+            request = TableMoveIn(version=persisted["version"], **computer_action(persisted["state"], actor))
+            result = await restored.move(room["id"], request, users[actor])
+            assert result["version"] == persisted["version"] + 1
+            with pytest.raises(HTTPException) as caught:
+                await service.move(room["id"], request, users[actor])
+            assert caught.value.status_code == 409
+        finally:
+            await client.drop_database(db.name)
+            client.close()
+    asyncio.run(run())
 
 
 @pytest.mark.parametrize("game,capacity", [("dominoes", 2), ("spades", 4)])
