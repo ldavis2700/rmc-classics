@@ -112,3 +112,42 @@ async def recover_completion(completions, users, completion_id, calculate, *, re
         if result['status'] not in ('awarded', 'replayed', 'inactive'):
             return {'status': 'incomplete', 'participants': results}
     return {'status': 'resolved', 'participants': results}
+
+
+async def reconcile_completion_cleanup(completions, users, *, limit, after_id=None):
+    """Bounded, idempotent privacy reconciliation; never awards or deletes games.
+
+    Caller must retain the previous cursor until this entire batch succeeds.
+    Exceptions propagate without returning a next cursor, so retry the batch.
+    At end of a pass restart from None: random UUIDs inserted behind a cursor
+    must be revisited. No worker, cadence, cursor store or retention policy is
+    installed by this helper. Results contain counts/cursor, not participant IDs.
+    """
+    if type(limit) is not int or not 1 <= limit <= 100:
+        raise ValueError('Cleanup batch limit must be between 1 and 100')
+    if after_id is not None:
+        _validate(after_id, 'cursor-host', 'cursor-guest', None)
+    query = {'_id': {'$gt': after_id}} if after_id is not None else {}
+    records = await completions.find(query).sort('_id', 1).limit(limit + 1).to_list(length=limit + 1)
+    batch = records[:limit]
+    checked = invalid = 0
+    for document in batch:
+        # Reject corruption without using malformed values in user lookups.
+        # A corrupt ID cannot become a cursor: fail closed for operator repair.
+        _validate(document.get('_id'), 'cursor-host', 'cursor-guest', None)
+        if (set(document) != {'_id', 'version', 'host_id', 'guest_id', 'winner'}
+                or type(document.get('version')) is not int or document['version'] != 1):
+            invalid += 1
+            continue
+        try:
+            _validate(document['_id'], document['host_id'], document['guest_id'],
+                      document['winner'], allow_redacted=True)
+        except ValueError:
+            invalid += 1
+            continue
+        participants = tuple(uid for uid in (document['host_id'], document['guest_id']) if uid is not None)
+        await _redact_inactive(completions, users, participants)
+        checked += 1
+    return {'checked': checked, 'invalid': invalid,
+            'next_cursor': batch[-1]['_id'] if len(records) > limit else None,
+            'pass_complete': len(records) <= limit}
