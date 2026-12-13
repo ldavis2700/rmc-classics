@@ -137,3 +137,22 @@ test.each(["resolve", "reject"])("same-account token replacement releases a sett
   expect(api.get).toHaveBeenCalledTimes(1);
   expect(api.post).toHaveBeenCalledTimes(1);
 });
+
+test.each(["resolve", "reject"])("token replacement during initial refresh offers retry after %s", async outcome => {
+  let resolve, reject;
+  api.get.mockReturnValueOnce(new Promise((yes, no) => { resolve = yes; reject = no; }));
+  await render();
+  expect(container.textContent).toContain("LOADING…");
+  localStorage.setItem("rmc_token", "replacement-token"); mockUser = { id: "account-A", xp: 12 }; await render();
+  await act(async () => outcome === "resolve" ? resolve({ data: { friends: [fixture] } }) : reject(new Error("offline")));
+  expect(container.textContent).not.toContain("LOADING…");
+  expect(container.textContent).not.toContain("NO FRIENDS YET");
+  expect(container.querySelector('[data-testid="friend-row-friend-fixture"]')).toBeNull();
+  expect(retry().disabled).toBe(false);
+  expect(api.get).toHaveBeenCalledTimes(1);
+  api.get.mockResolvedValueOnce({ data: { friends: [fixture] } });
+  await act(async () => retry().click());
+  expect(container.querySelector('[data-testid="friend-row-friend-fixture"]')).not.toBeNull();
+  expect(container.querySelector('[role="status"]')).toBeNull();
+  expect(api.get).toHaveBeenCalledTimes(2);
+});

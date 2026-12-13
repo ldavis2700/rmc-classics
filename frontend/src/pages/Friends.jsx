@@ -50,7 +50,13 @@ function FriendsSession() {
         setLoadError(false);
       })
       .catch(() => { if (isCurrent()) setLoadError(true); })
-      .finally(() => { if (isCurrent()) setLoading(false); });
+      .finally(() => {
+        // A settled request must release its own spinner even if its token
+        // changed, but cannot finish a newer request or a replacement page.
+        if (!scope.active || listSession.current !== scope || scope.version !== version) return;
+        if (localStorage.getItem("rmc_token") !== token) setLoadError(true);
+        setLoading(false);
+      });
   };
 
   useEffect(() => {

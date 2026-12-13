@@ -17,6 +17,20 @@ function harness(){
  return{render,requests,events,get writes(){return writes;},changeAccount(){token='new';},unmount(){effects.forEach(e=>e.dispose?.());mounted=false;}};
 }
 const tick=()=>new Promise(r=>setImmediate(r));
+for(const outcome of ['resolve','reject'])test('token replacement releases latest settled refresh and permits explicit retry: '+outcome,async()=>{
+ const h=harness();h.changeAccount();
+ h.requests[0][outcome](outcome==='resolve'?{data:{friends:[{id:'old'}]}}:Error('offline'));await tick();
+ assert.equal(h.render().loading,false);assert.equal(h.render().loadError,true);assert.equal(h.render().friends.length,0);
+ assert.equal(h.requests.length,1);h.render().load();
+ h.requests[1].resolve({data:{friends:[{id:'current'}]}});await tick();
+ assert.equal(h.render().friends[0].id,'current');assert.equal(h.render().loadError,false);
+});
+for(const outcome of ['resolve','reject'])test('old-token completion cannot release newer refresh: '+outcome,async()=>{
+ const h=harness();h.changeAccount();h.render().load();
+ h.requests[0][outcome](outcome==='resolve'?{data:{friends:[{id:'old'}]}}:Error('offline'));await tick();
+ assert.equal(h.render().loading,true);assert.equal(h.render().loadError,false);
+ h.requests[1].resolve({data:{friends:[]}});await tick();assert.equal(h.render().loading,false);assert.equal(h.render().loadError,false);
+});
 for(const action of ['blockUser','removeFriend'])test('late list response cannot undo '+action,async()=>{
  const h=harness();h.render().setFriends([{id:'other'},{id:'keep'}]);
  await h.render()[action](action==='blockUser'?{id:'other',name:'Fixture'}:'other');
