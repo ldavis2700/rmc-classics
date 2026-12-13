@@ -3082,3 +3082,288 @@ def test_battle_calculation_handles_legacy_empty_progress(server, legacy):
     assert (fields['total_plays'], fields['total_wins'], fields['xp']) == (1, 0, 5)
     assert fields['stats']['connect4'] == {'plays': 1, 'wins': 0, 'best_score': None}
     assert fields['badges'] == []
+
+
+# Staged writer acceptance: no battle route imports this component yet.
+def test_staged_battle_reward_receipt_replay_and_identity_conflict(server):
+    from battle_reward_persistence import commit_battle_reward
+    async def run():
+        users = server.db.users
+        uid, completion = 'staged-reward-user', str(uuid.uuid4())
+        original = {'id': uid, 'xp': 100, 'streak': 3,
+            'stats': {'chess': {'plays': 1, 'wins': 1, 'best_score': 9}},
+            'badges': ['historical-badge'], 'daily': {'claimed': True},
+            'freezes_available': 4, 'processed_iap': ['synthetic-claim']}
+        await users.insert_one(deepcopy(original))
+        first = await commit_battle_reward(users, uid, completion, True, server.calculate_battle_reward, receipt_limit=1)
+        assert first == {'status': 'awarded', 'receipt': {
+            'version': 1, 'completion_id': completion, 'won': True, 'xp_gained': 45}}
+        stored = await users.find_one({'id': uid})
+        assert stored['xp'] == 145 and stored['total_plays'] == 2 and stored['total_wins'] == 2
+        assert stored['stats']['chess'] == original['stats']['chess']
+        for key in ('daily', 'freezes_available', 'processed_iap'):
+            assert stored[key] == original[key]
+        # Replays work even at capacity and never recalculate from a later balance.
+        await users.update_one({'id': uid}, {'$set': {'xp': 999, 'streak': 100}})
+        before = await users.find_one({'id': uid})
+        replay = await commit_battle_reward(users, uid, completion, True, server.calculate_battle_reward, receipt_limit=1)
+        assert replay == {'status': 'replayed', 'receipt': first['receipt']}
+        replay['receipt']['xp_gained'] = 0
+        conflict = await commit_battle_reward(users, uid, completion, False, server.calculate_battle_reward, receipt_limit=1)
+        full = await commit_battle_reward(users, uid, str(uuid.uuid4()), False, server.calculate_battle_reward, receipt_limit=1)
+        assert conflict == {'status': 'identity_conflict'} and full == {'status': 'capacity'}
+        assert await users.find_one({'id': uid}) == before
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('state', ['missing', 'pending', 'null_receipts', 'bad_receipt'])
+def test_staged_battle_reward_fails_closed_without_mutation(server, state):
+    from battle_reward_persistence import commit_battle_reward
+    async def run():
+        users, uid, completion = server.db.users, 'inactive-reward-user', str(uuid.uuid4())
+        if state != 'missing':
+            account = {'id': uid, 'xp': 0}
+            if state == 'pending':
+                account['account_deletion_pending'] = True
+            else:
+                account['battle_reward_receipts'] = None if state == 'null_receipts' else {completion: {'won': True}}
+            await users.insert_one(account)
+        before = await users.find_one({'id': uid})
+        result = await commit_battle_reward(users, uid, completion, True, server.calculate_battle_reward, receipt_limit=4)
+        assert result == {'status': 'inactive' if state in ('missing', 'pending') else 'corrupt_receipts'}
+        assert await users.find_one({'id': uid}) == before
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('state', ['pending', 'deleted'])
+def test_staged_battle_reward_deletion_at_write(server, monkeypatch, state):
+    from battle_reward_persistence import commit_battle_reward
+    async def run():
+        users, uid = server.db.users, 'deleting-reward-user'
+        await users.insert_one({'id': uid, 'xp': 0})
+        injected = False
+        async def interleave(query, update, *args, **kwargs):
+            nonlocal injected
+            assert not injected
+            injected = True
+            if state == 'pending':
+                await users.update_one({'id': uid}, {'$set': {'account_deletion_pending': True}})
+            else:
+                await users.delete_one({'id': uid})
+            return await users.update_one(query, update, *args, **kwargs)
+        install_score_update_hook(server, monkeypatch, interleave)
+        result = await commit_battle_reward(server.db.users, uid, str(uuid.uuid4()), True, server.calculate_battle_reward, receipt_limit=4)
+        assert injected and result == {'status': 'inactive'}
+        current = await users.find_one({'id': uid})
+        if state == 'pending':
+            assert current['xp'] == 0 and 'battle_reward_receipts' not in current
+        else:
+            assert current is None
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('same_completion', [False, True])
+def test_staged_battle_reward_two_writers_are_atomic(server, monkeypatch, same_completion):
+    from battle_reward_persistence import commit_battle_reward
+    async def run():
+        users, uid = server.db.users, 'two-writers-user'
+        await users.insert_one({'id': uid, 'xp': 0})
+        first_id = str(uuid.uuid4())
+        second_id = first_id if same_completion else str(uuid.uuid4())
+        arrivals, release = 0, asyncio.Event()
+        async def interleave(query, update, *args, **kwargs):
+            nonlocal arrivals
+            arrivals += 1
+            if arrivals <= 2:
+                if arrivals == 2:
+                    release.set()
+                await asyncio.wait_for(release.wait(), timeout=2)
+            return await users.update_one(query, update, *args, **kwargs)
+        install_score_update_hook(server, monkeypatch, interleave)
+        results = await asyncio.gather(*[
+            commit_battle_reward(server.db.users, uid, cid, True, server.calculate_battle_reward, receipt_limit=4)
+            for cid in (first_id, second_id)])
+        assert sorted(r['status'] for r in results) == (['awarded', 'replayed'] if same_completion else ['awarded', 'awarded'])
+        stored = await users.find_one({'id': uid})
+        count = 1 if same_completion else 2
+        assert stored['xp'] == 30 * count
+        assert stored['stats']['connect4']['plays'] == count
+        assert stored['total_wins'] == count and len(stored['battle_reward_receipts']) == count
+    asyncio.run(run())
+
+
+def test_staged_battle_reward_unknown_ack_recovers_original_receipt(server, monkeypatch):
+    from battle_reward_persistence import commit_battle_reward
+    async def run():
+        users, uid, completion = server.db.users, 'unknown-ack-user', str(uuid.uuid4())
+        await users.insert_one({'id': uid, 'xp': 0})
+        calls = 0
+        async def interleave(query, update, *args, **kwargs):
+            nonlocal calls
+            calls += 1
+            result = await users.update_one(query, update, *args, **kwargs)
+            assert result.matched_count == 1
+            raise RuntimeError('synthetic acknowledgment lost after commit')
+        install_score_update_hook(server, monkeypatch, interleave)
+        with pytest.raises(RuntimeError, match='acknowledgment lost'):
+            await commit_battle_reward(server.db.users, uid, completion, False, server.calculate_battle_reward, receipt_limit=4)
+        assert calls == 1  # no hidden retry after an unknown result
+        before = await users.find_one({'id': uid})
+        replay = await commit_battle_reward(server.db.users, uid, completion, False, server.calculate_battle_reward, receipt_limit=4)
+        assert replay['status'] == 'replayed' and replay['receipt']['xp_gained'] == 5
+        assert calls == 1 and before['xp'] == 5
+        assert await users.find_one({'id': uid}) == before
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('order', ['score_first', 'battle_first'])
+def test_staged_battle_reward_preserves_real_http_score_in_both_orders(server, monkeypatch, order):
+    from battle_reward_persistence import commit_battle_reward
+    async def run():
+        await server.startup()
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app), base_url='http://test') as client:
+            registration = await client.post('/api/auth/register', json=payload('staged-concurrent-fixture'))
+            assert registration.status_code == 200
+            account = registration.json()
+            uid, users = account['user']['id'], server.db.users
+            # Isolate reward math from whichever daily challenge rotates today.
+            await users.update_one({'id': uid}, {'$set': {'daily': {'date': server.today_str(), 'claimed': True}, 'streak': 0}})
+            completion, injected = str(uuid.uuid4()), False
+            async def score():
+                response = await client.post('/api/games/submit', headers={'Authorization': 'Bearer ' + account['token']},
+                    json={'game_id': 'chess', 'won': True, 'score': 7})
+                assert response.status_code == 200
+            async def battle(collection):
+                return await commit_battle_reward(collection, uid, completion, True, server.calculate_battle_reward, receipt_limit=4)
+            async def interleave(query, update, *args, **kwargs):
+                nonlocal injected
+                is_battle = 'battle_reward_receipts' in update.get('$set', {})
+                is_score = 'stats' in update.get('$set', {}) and not is_battle
+                if not injected and ((order == 'score_first' and is_battle) or (order == 'battle_first' and is_score)):
+                    injected = True
+                    if order == 'score_first':
+                        await score()
+                    else:
+                        assert (await battle(users))['status'] == 'awarded'
+                return await users.update_one(query, update, *args, **kwargs)
+            install_score_update_hook(server, monkeypatch, interleave)
+            if order == 'score_first':
+                assert (await battle(server.db.users))['status'] == 'awarded'
+            else:
+                await score()
+            stored = await users.find_one({'id': uid})
+            assert injected
+            assert stored['stats']['chess']['wins'] == 1 and stored['stats']['connect4']['wins'] == 1
+            assert stored['total_wins'] == 2 and stored['total_plays'] == 2 and stored['xp'] == 60
+            assert {'battle_win', 'chess_win', 'first_win'} <= set(stored['badges'])
+            assert len(stored['battle_reward_receipts']) == 1
+    asyncio.run(run())
+
+
+def test_staged_battle_reward_bounds_confirmed_conflicts(server, monkeypatch):
+    from battle_reward_persistence import commit_battle_reward
+    async def run():
+        users, uid = server.db.users, 'contended-user'
+        await users.insert_one({'id': uid, 'xp': 0})
+        calls = 0
+        async def interleave(query, update, *args, **kwargs):
+            nonlocal calls
+            calls += 1
+            await users.update_one({'id': uid}, {'$inc': {'xp': 1}})
+            return await users.update_one(query, update, *args, **kwargs)
+        install_score_update_hook(server, monkeypatch, interleave)
+        result = await commit_battle_reward(server.db.users, uid, str(uuid.uuid4()), True, server.calculate_battle_reward, receipt_limit=4)
+        assert result == {'status': 'contended'} and calls == 3
+        stored = await users.find_one({'id': uid})
+        assert stored['xp'] == 3 and 'battle_reward_receipts' not in stored and 'stats' not in stored
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('changes', [
+    {'completion_id': 'unsafe.key'}, {'completion_id': str(uuid.uuid1())},
+    {'won': 1}, {'receipt_limit': True}, {'receipt_limit': 0}, {'user_id': ' invalid '},
+])
+def test_staged_battle_reward_rejects_invalid_identity_before_io(server, changes):
+    from battle_reward_persistence import commit_battle_reward
+    args = {'user_id': 'valid-user', 'completion_id': str(uuid.uuid4()), 'won': True, 'receipt_limit': 4}
+    args.update(changes)
+    # No collection is provided: invalid input must be rejected before I/O.
+    with pytest.raises(ValueError):
+        asyncio.run(commit_battle_reward(None, calculate=server.calculate_battle_reward, **args))
+
+
+@pytest.mark.parametrize('limit', [1, 2])
+def test_staged_battle_reward_capacity_is_guarded_under_race(server, monkeypatch, limit):
+    from battle_reward_persistence import commit_battle_reward
+    async def run():
+        users, uid = server.db.users, 'capacity-race-user'
+        await users.insert_one({'id': uid, 'xp': 0})
+        outer_id, inner_id, injected = str(uuid.uuid4()), str(uuid.uuid4()), False
+        async def interleave(query, update, *args, **kwargs):
+            nonlocal injected
+            if not injected:
+                injected = True
+                inner = await commit_battle_reward(users, uid, inner_id, False, server.calculate_battle_reward, receipt_limit=limit)
+                assert inner['status'] == 'awarded'
+            return await users.update_one(query, update, *args, **kwargs)
+        install_score_update_hook(server, monkeypatch, interleave)
+        outer = await commit_battle_reward(server.db.users, uid, outer_id, True, server.calculate_battle_reward, receipt_limit=limit)
+        assert injected and outer['status'] == ('capacity' if limit == 1 else 'awarded')
+        stored = await users.find_one({'id': uid})
+        assert stored['xp'] == (5 if limit == 1 else 35)
+        assert len(stored['battle_reward_receipts']) == limit
+        assert (outer_id in stored['battle_reward_receipts']) == (limit == 2)
+    asyncio.run(run())
+
+
+def test_staged_battle_reward_partial_participant_retry_preserves_first_award(server):
+    from battle_reward_persistence import commit_battle_reward
+    async def run():
+        users, completion = server.db.users, str(uuid.uuid4())
+        for uid in ('synthetic-host', 'synthetic-guest'):
+            await users.insert_one({'id': uid, 'xp': 0})
+        async def pay(collection, uid, won):
+            return await commit_battle_reward(collection, uid, completion, won, server.calculate_battle_reward, receipt_limit=4)
+        assert (await pay(users, 'synthetic-host', True))['status'] == 'awarded'
+        host_before = await users.find_one({'id': 'synthetic-host'})
+        class InterruptedGuest:
+            async def find_one(self, query):
+                return await users.find_one(query)
+            async def update_one(self, *args, **kwargs):
+                raise RuntimeError('synthetic interruption before guest commit')
+        with pytest.raises(RuntimeError, match='before guest commit'):
+            await pay(InterruptedGuest(), 'synthetic-guest', False)
+        # Caller still has the SAME authorized identity. This demonstrates the
+        # writer primitive, not restart-safe room storage or an HTTP retry path.
+        assert (await pay(users, 'synthetic-host', True))['status'] == 'replayed'
+        assert (await pay(users, 'synthetic-guest', False))['status'] == 'awarded'
+        assert await users.find_one({'id': 'synthetic-host'}) == host_before
+        guest = await users.find_one({'id': 'synthetic-guest'})
+        assert guest['xp'] == 5 and guest['stats']['connect4']['plays'] == 1
+        assert host_before['xp'] == 30
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('field,new_value', [('badges', ['concurrent-badge']), ('streak', 7)])
+def test_staged_battle_reward_recomputes_changed_badges_and_streak(server, monkeypatch, field, new_value):
+    from battle_reward_persistence import commit_battle_reward
+    async def run():
+        users, uid, injected = server.db.users, 'snapshot-change-user', False
+        await users.insert_one({'id': uid, 'xp': 0, 'badges': None, 'streak': 0})
+        async def interleave(query, update, *args, **kwargs):
+            nonlocal injected
+            if not injected:
+                injected = True
+                await users.update_one({'id': uid}, {'$set': {field: new_value}})
+            return await users.update_one(query, update, *args, **kwargs)
+        install_score_update_hook(server, monkeypatch, interleave)
+        result = await commit_battle_reward(server.db.users, uid, str(uuid.uuid4()), True, server.calculate_battle_reward, receipt_limit=4)
+        assert injected and result['status'] == 'awarded'
+        stored = await users.find_one({'id': uid})
+        assert stored['xp'] == (60 if field == 'streak' else 30)
+        assert result['receipt']['xp_gained'] == stored['xp']
+        if field == 'badges':
+            assert 'concurrent-badge' in stored['badges']
+        else:
+            assert {'streak_3', 'streak_7'} <= set(stored['badges'])
+    asyncio.run(run())
