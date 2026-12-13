@@ -3367,3 +3367,79 @@ def test_staged_battle_reward_recomputes_changed_badges_and_streak(server, monke
         else:
             assert {'streak_3', 'streak_7'} <= set(stored['badges'])
     asyncio.run(run())
+
+
+@pytest.mark.parametrize('winner', ['host', 'guest', None])
+def test_staged_battle_completion_persists_outcome_and_recovers(server, winner):
+    from battle_completion_recovery import record_completion, recover_completion
+    async def run():
+        completions, users = server.db.battle_completions, server.db.users
+        cid = str(uuid.uuid4())
+        for uid in ('host', 'guest'):
+            await users.insert_one({'id': uid, 'xp': 0})
+        assert (await record_completion(completions, cid, 'host', 'guest', winner)) == {'status': 'recorded', 'replayed': False}
+        assert (await record_completion(completions, cid, 'host', 'guest', winner))['replayed'] is True
+        assert (await record_completion(completions, cid, 'guest', 'host', winner))['status'] == 'identity_conflict'
+        # Fresh collection handles, no in-memory room or caller outcome used.
+        result = await recover_completion(server.db['battle_completions'], server.db['users'], cid,
+            server.calculate_battle_reward, receipt_limit=4)
+        assert result['status'] == 'resolved'
+        before = {}
+        for role in ('host', 'guest'):
+            before[role] = await users.find_one({'id': role})
+            assert before[role]['xp'] == (30 if winner == role else 5)
+        result = await recover_completion(completions, users, cid, server.calculate_battle_reward, receipt_limit=4)
+        assert all(x['status'] == 'replayed' for x in result['participants'].values())
+        for role in ('host', 'guest'):
+            assert await users.find_one({'id': role}) == before[role]
+    asyncio.run(run())
+
+
+def test_staged_battle_completion_recovers_partial_award_from_storage(server):
+    from battle_completion_recovery import record_completion, recover_completion
+    async def run():
+        completions, users, cid = server.db.battle_completions, server.db.users, str(uuid.uuid4())
+        for uid in ('host', 'guest'):
+            await users.insert_one({'id': uid, 'xp': 0})
+        await record_completion(completions, cid, 'host', 'guest', 'host')
+        class InterruptedUsers:
+            async def find_one(self, query):
+                return await users.find_one(query)
+            async def update_one(self, query, *args, **kwargs):
+                if query['id'] == 'guest':
+                    raise RuntimeError('synthetic interrupted guest')
+                return await users.update_one(query, *args, **kwargs)
+        with pytest.raises(RuntimeError, match='interrupted guest'):
+            await recover_completion(completions, InterruptedUsers(), cid, server.calculate_battle_reward, receipt_limit=4)
+        assert (await users.find_one({'id': 'host'}))['xp'] == 30
+        assert (await users.find_one({'id': 'guest'}))['xp'] == 0
+        recovered = await recover_completion(server.db['battle_completions'], users, cid, server.calculate_battle_reward, receipt_limit=4)
+        assert recovered['status'] == 'resolved'
+        assert recovered['participants']['host']['status'] == 'replayed'
+        assert (await users.find_one({'id': 'host'}))['xp'] == 30
+        assert (await users.find_one({'id': 'guest'}))['xp'] == 5
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('state', ['missing', 'corrupt', 'deleted', 'capacity'])
+def test_staged_battle_completion_recovery_fails_closed(server, state):
+    from battle_completion_recovery import record_completion, recover_completion
+    async def run():
+        completions, users, cid = server.db.battle_completions, server.db.users, str(uuid.uuid4())
+        await users.insert_one({'id': 'host', 'xp': 0})
+        if state != 'deleted':
+            await users.insert_one({'id': 'guest', 'xp': 0})
+        if state != 'missing':
+            await record_completion(completions, cid, 'host', 'guest', 'host')
+        if state == 'corrupt':
+            await completions.update_one({'_id': cid}, {'$set': {'version': 99}})
+        if state == 'capacity':
+            await users.update_one({'id': 'host'}, {'$set': {'battle_reward_receipts': {'occupied': {}}}})
+        result = await recover_completion(completions, users, cid, server.calculate_battle_reward, receipt_limit=1)
+        assert result['status'] == {'missing': 'missing', 'corrupt': 'corrupt_completion', 'deleted': 'resolved', 'capacity': 'incomplete'}[state]
+        if state == 'deleted':
+            assert result['participants']['guest']['status'] == 'inactive'
+            assert await users.find_one({'id': 'guest'}) is None
+        else:
+            assert (await users.find_one({'id': 'host'}))['xp'] == 0
+    asyncio.run(run())

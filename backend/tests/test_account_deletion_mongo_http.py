@@ -13,6 +13,9 @@ import motor.motor_asyncio
 import pytest
 
 from test_password_boundary_http import (
+    test_staged_battle_completion_persists_outcome_and_recovers,
+    test_staged_battle_completion_recovers_partial_award_from_storage,
+    test_staged_battle_completion_recovery_fails_closed,
     test_staged_battle_reward_receipt_replay_and_identity_conflict,
     test_staged_battle_reward_fails_closed_without_mutation,
     test_staged_battle_reward_deletion_at_write,
