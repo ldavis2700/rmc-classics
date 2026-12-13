@@ -3548,3 +3548,50 @@ def test_battle_completion_cleanup_failure_keeps_http_deletion_retryable(server,
             stored = await db.battle_completions.find_one({'_id': cid})
             assert stored['host_id'] is None and stored['guest_id'] == 'survivor'
     asyncio.run(run())
+
+
+@pytest.mark.parametrize('launch_mode', ['package', 'flat'])
+def test_account_deletion_in_fresh_runtime_import_modes(launch_mode):
+    import os
+    import subprocess
+    import sys
+    root = Path(__file__).resolve().parents[2]
+    # Fresh interpreter: the main HTTP fixture prepends backend/ and would mask
+    # imports that fail when the browser runner launches backend.server.
+    code = r'''
+import asyncio, importlib, os, sys
+from pathlib import Path
+import dotenv, httpx, motor.motor_asyncio
+from mongomock_motor import AsyncMongoMockClient
+root, mode = Path(sys.argv[1]), sys.argv[2]
+sys.path.insert(0, str(root if mode == 'package' else root / 'backend'))
+dotenv.load_dotenv = lambda *a, **k: False
+motor.motor_asyncio.AsyncIOMotorClient = lambda *a, **k: AsyncMongoMockClient()
+server = importlib.import_module('backend.server' if mode == 'package' else 'server')
+async def run():
+    await server.startup()
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app), base_url='http://test') as client:
+        response = await client.post('/api/auth/register', json={
+            'email': 'isolated-import@example.com', 'name': 'Import Fixture',
+            'password': 'synthetic-import-password', 'accepted_terms': True})
+        assert response.status_code == 200
+        account = response.json()
+        await server.db.battle_completions.insert_one({
+            '_id': 'synthetic-import-completion', 'host_id': account['user']['id'], 'guest_id': 'survivor'})
+        response = await client.request('DELETE', '/api/auth/account',
+            headers={'Authorization': 'Bearer ' + account['token']},
+            json={'password': 'synthetic-import-password'})
+        assert response.status_code == 200
+        assert await server.db.users.find_one({'id': account['user']['id']}) is None
+        record = await server.db.battle_completions.find_one({'_id': 'synthetic-import-completion'})
+        assert record['host_id'] is None and record['guest_id'] == 'survivor'
+asyncio.run(run())
+'''
+    import tempfile
+    with tempfile.TemporaryDirectory(prefix='rmc-import-test-') as isolated:
+        result = subprocess.run([sys.executable, '-c', code, str(root), launch_mode],
+            cwd=isolated, capture_output=True, text=True, timeout=30,
+            env={'PATH': os.defpath, 'PYTHON_DOTENV_DISABLED': '1',
+                 'MONGO_URL': 'mongodb://127.0.0.1:1', 'DB_NAME': 'synthetic_import_test',
+                 'JWT_SECRET': 'synthetic-import-test-key-not-a-real-secret'})
+    assert result.returncode == 0, result.stderr[-4000:]

@@ -8,7 +8,10 @@ and durable game identity remain required before route integration; no TTL is se
 """
 from uuid import UUID
 from pymongo.errors import DuplicateKeyError
-from battle_reward_persistence import commit_battle_reward
+if __package__:
+    from .battle_reward_persistence import commit_battle_reward
+else:
+    from battle_reward_persistence import commit_battle_reward
 
 
 def _validate(completion_id, host_id, guest_id, winner, *, allow_redacted=False):
