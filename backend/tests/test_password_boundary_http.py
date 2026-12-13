@@ -2932,3 +2932,48 @@ def test_score_badge_write_respects_deletion_boundary(server, monkeypatch, state
                     assert stored.get('badges', []) == []
             assert await server.db.game_events.count_documents({'user_id': uid}) == 0
     asyncio.run(run())
+
+
+@pytest.mark.parametrize('role', ['host', 'guest'])
+@pytest.mark.parametrize('deletion', ['pending', 'complete'])
+def test_battle_reward_write_preserves_deletion(server, monkeypatch, role, deletion):
+    async def run():
+        await server.startup()
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app), base_url='http://test') as client:
+            accounts = {}
+            for name in ('host', 'guest'):
+                r = await client.post('/api/auth/register', json=payload('battle-deletion-fixture', name + '@example.com'))
+                assert r.status_code == 200
+                accounts[name] = r.json()
+            room = playing_room()
+            room.update(host_id=accounts['host']['user']['id'], guest_id=accounts['guest']['user']['id'], moves=6)
+            room['board'][5][:3] = [1, 1, 1]
+            room['board'][4][:3] = [2, 2, 2]
+            server._battle_rooms[room['id']] = room
+            uid = accounts[role]['user']['id']
+            users = server.db.users
+            original = users.update_one
+            interrupted = False
+            snapshot = None
+            async def interleave(query, update, *args, **kwargs):
+                nonlocal interrupted, snapshot
+                if query.get('id') == uid and 'stats' in update.get('$set', {}) and not interrupted:
+                    interrupted = True
+                    if deletion == 'pending':
+                        await original({'id': uid}, {'$set': {'account_deletion_pending': True}})
+                        snapshot = deepcopy(await users.find_one({'id': uid}))
+                    else:
+                        deleted = await client.request('DELETE', '/api/auth/account',
+                            headers={'Authorization': 'Bearer ' + accounts[role]['token']},
+                            json={'password': 'battle-deletion-fixture'})
+                        assert deleted.status_code == 200
+                return await original(query, update, *args, **kwargs)
+            install_score_update_hook(server, monkeypatch, interleave)
+            response = await client.post('/api/battle/' + room['id'] + '/move',
+                headers={'Authorization': 'Bearer ' + accounts['host']['token']}, json={'col': 3})
+            assert interrupted and response.status_code == 200
+            assert await users.find_one({'id': uid}) == snapshot
+            survivor = await users.find_one({'id': accounts['guest' if role == 'host' else 'host']['user']['id']})
+            assert survivor['stats']['connect4']['plays'] == 1
+            assert survivor['xp'] == (5 if role == 'host' else 30)
+    asyncio.run(run())

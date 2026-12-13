@@ -400,7 +400,7 @@ Acceptance includes distinct IDs in both arrival orders, 16 concurrent sync/webh
 
 Source audited at `7ea56348de8122176ac25d59f72cf03d9e087e0d`. The actual helper is `backend/server.py::_award_battle_result` (not the previously named `_apply_battle_results`). The HTTP `battle_move` handler marks the room ended before awaiting this helper.
 
-### Source finding; runtime reproduction pending
+### Source finding and subsequent runtime verification
 
 The helper reads an account, computes Connect Four progress and XP, unions badges with that snapshot, then writes **stats, total_wins, total_plays, xp and badges together using an id-only filter**. It neither excludes pending-deletion accounts nor checks the write result. This writer can bypass `submit_score`'s compare-and-set protection: the guarded score can commit first, followed by the battle helper's stale replacement. The score badge fix alone does not protect against that later writer.
 
@@ -420,10 +420,21 @@ Do not limit a repair to `$addToSet` for badges: the same write can replace XP a
 | Two participants; one write interrupted/conflicted | No duplicate first-player award and no permanently lost second-player award on permitted recovery |
 | Battle loss/draw, legacy absent/null badge list | Plays and base XP preserved, no winner-only badge, legacy compatibility retained |
 
-Use the existing in-process HTTP fixtures and database update hooks; finish a real battle through its move route rather than relying only on a reimplemented calculation. Establish exact expected rewards with daily challenges controlled. These acceptance cases are **specified, not executed** in this audit: the local execution service could not create a process (exec-server: “No such file or directory”). Do not claim a runtime reproduction or a fix from source inspection alone.
+Use the existing in-process HTTP fixtures and database update hooks; finish a real battle through its move route rather than relying only on a reimplemented calculation. Establish exact expected rewards with daily challenges controlled. The initial audit could not execute these cases because its temporary checkout no longer existed. On December13, rebuilding an isolated checkout restored execution. Synthetic real-HTTP battle completion with a score injected before the award write reproduced loss of the chess win. A pending-deletion interleaving also reproduced reward mutation for either participant. Completed deletion already prevented recreation. The entire matrix above is not yet satisfied.
 
 ### Evidence and release limits
 
 For the audited head, [application validation49093106664](https://github.com/ldavis2700/rmc-classics/actions/runs/49093106664), [iOS readiness49093106666](https://github.com/ldavis2700/rmc-classics/actions/runs/49093106666) and [Android readiness49093106610](https://github.com/ldavis2700/rmc-classics/actions/runs/49093106610) succeeded. Application job151013860690 reports successful backend regressions, real-API/disposable-MongoDB/browser acceptance and Apple Review remediation. Those checks do not establish the cross-writer cases above.
 
 Do not roll out the pending battle reward repair or claim release readiness until its regression/recovery evidence exists. Main-game host/database/restore/rollback, compatible deployment, signed-device and provider gates remain separate. No production records, provider configuration, retained artifacts or payment settings were changed by this audit.
+
+
+### Narrow deletion-boundary repair — December 13, 2026
+
+`_award_battle_result` now skips accounts already pending deletion and conditions its final write on `account_deletion_pending != true`. There is no upsert. Four real-HTTP regressions complete the winning move while either host or guest begins or completes deletion immediately before reward persistence. They require the target account to remain exactly unchanged or absent, while the surviving participant receives one normal award. Before the patch, both pending-deletion cases failed; both completed-deletion cases passed.
+
+This patch does **not** repair battle-versus-score lost updates, introduce reward idempotency, change room completion, or prove two-player interruption recovery. Those release gates remain open. The temporary source checkout issue is resolved; do not keep reporting the execution service as unavailable merely because the previous directory was removed. The repository-pinned bcrypt4.1.3 also passes the existing legacy-long-password case locally.
+
+The reproducible diagnostic is retained at `agent_notes/rmc_battle_reward_probe.py`. Run explicitly with `python -m pytest agent_notes/rmc_battle_reward_probe.py -q`; it is outside default test discovery and intentionally fails until the score-overwrite gate is repaired. After this narrow patch its deletion case passes and its score case still fails (stored chess wins0 instead of1). The hook requires the audited write to be reached; update it alongside any persistence redesign rather than treating an untriggered hook as acceptance. Promote repaired scenarios into normal CI before claiming the cross-writer gate closed.
+
+Local validation after the deletion repair: all410 tests in `backend/tests/test_password_boundary_http.py` passed; the separate known-failure probe reported one failed (score overwrite) and one passed (pending deletion). These use mocked MongoDB and in-process HTTP, not a production database or signed device.

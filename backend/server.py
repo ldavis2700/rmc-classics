@@ -1072,7 +1072,7 @@ async def _award_battle_result(room: dict):
         if not uid:
             continue
         u = await db.users.find_one({"id": uid}, {"_id": 0})
-        if not u:
+        if not u or u.get("account_deletion_pending"):
             continue
         stats = u.get("stats") or empty_stats()
         gstat = stats.get("connect4") or {"plays": 0, "wins": 0, "best_score": None}
@@ -1091,7 +1091,9 @@ async def _award_battle_result(room: dict):
         interim = {**u, "stats": stats, "total_wins": total_wins, "total_plays": total_plays}
         earned = set(compute_earned_badges(interim, {"battle_win": won}))
         merged = list(set(u.get("badges") or []) | earned)
-        await db.users.update_one({"id": uid}, {"$set": {
+        # Deletion may begin after the reward snapshot was read. Never
+        # mutate that pending account; no upsert means deleted users stay absent.
+        await db.users.update_one({"id": uid, "account_deletion_pending": {"$ne": True}}, {"$set": {
             "stats": stats,
             "total_wins": total_wins,
             "total_plays": total_plays,
