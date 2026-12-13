@@ -697,14 +697,31 @@ async def submit_score(body: SubmitScoreIn, user: dict = Depends(get_current_use
         await db.game_events.delete_one({"id": event_id, "user_id": user["id"]})
         raise HTTPException(status_code=401, detail="Account is being deleted")
 
-    # Compute newly earned badges
-    prev_badges = set(user.get("badges") or [])
+    # Achievements are permanent. Atomically union them with the latest badge
+    # list so a delayed score cannot erase another round's unlocks. The prior
+    # image identifies which unlocks this write actually added.
     earned = set(compute_earned_badges(updated))
-    newly_unlocked = list(earned - prev_badges)
-    if newly_unlocked:
-        merged = list(earned)
-        await db.users.update_one({"id": user["id"]}, {"$set": {"badges": merged}})
-        updated["badges"] = merged
+    newly_unlocked = []
+    if earned:
+        active_account = {"id": user["id"], "account_deletion_pending": {"$ne": True}}
+        # Preserve support for legacy null badge lists; the conditional write
+        # cannot replace an array that a concurrent score has already created.
+        if "badges" in updated and updated["badges"] is None:
+            await db.users.update_one(
+                {**active_account, "badges": None}, {"$set": {"badges": []}},
+            )
+        before = await db.users.find_one_and_update(
+            active_account, {"$addToSet": {"badges": {"$each": sorted(earned)}}},
+        )
+        if before:
+            newly_unlocked = sorted(earned - set(before.get("badges") or []))
+
+    # The badge write is another await during which deletion may begin or
+    # finish. Never return a stale profile or leave this request's event behind.
+    updated = await db.users.find_one({"id": user["id"]}, {"_id": 0})
+    if not updated or updated.get("account_deletion_pending"):
+        await db.game_events.delete_one({"id": event_id, "user_id": user["id"]})
+        raise HTTPException(status_code=401, detail="Account is being deleted")
 
     return {
         "user": public_user(updated),

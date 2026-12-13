@@ -2804,3 +2804,131 @@ def test_score_reward_contract_at_streak_boundary(server, monkeypatch,
             assert again['user']['freezes_available'] == stored['freezes_available']
             assert await server.db.game_events.count_documents({'user_id': uid}) == 2
     asyncio.run(run())
+
+
+def install_badge_write_hook(server, monkeypatch, hook):
+    """Pause the real score route at either supported atomic badge operation."""
+    original = server.db
+    users = original.users
+    class Users:
+        async def update_one(self, query, update, *args, **kwargs):
+            return await hook(users.update_one, query, update, *args, **kwargs)
+        async def find_one_and_update(self, query, update, *args, **kwargs):
+            return await hook(users.find_one_and_update, query, update, *args, **kwargs)
+        def __getattr__(self, name):
+            return getattr(users, name)
+    class Database:
+        def __getattr__(self, name):
+            return Users() if name == 'users' else getattr(original, name)
+    monkeypatch.setattr(server, 'db', Database())
+
+
+def is_badge_write(update):
+    return any('badges' in update.get(op, {}) for op in ('$set', '$addToSet'))
+
+
+@pytest.mark.parametrize('initial_badges', [['streak_7', 'battle_win'], None, 'missing'])
+def test_score_badges_preserve_historical_achievements(server, monkeypatch, initial_badges):
+    async def run():
+        await server.startup()
+        monkeypatch.setattr(server, 'get_todays_challenge', lambda: {'type': 'plays', 'goal': 100})
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app), base_url='http://test') as client:
+            account = (await client.post('/api/auth/register', json=payload('badge-history-fixture'))).json()
+            uid = account['user']['id']
+            await server.db.users.update_one({'id': uid}, {'$set': {'streak': 0}})
+            if initial_badges == 'missing':
+                await server.db.users.update_one({'id': uid}, {'$unset': {'badges': ''}})
+            else:
+                await server.db.users.update_one({'id': uid}, {'$set': {'badges': initial_badges}})
+            response = await client.post('/api/games/submit',
+                headers={'Authorization': 'Bearer ' + account['token']},
+                json={'game_id': 'chess', 'won': True, 'score': 1})
+            assert response.status_code == 200
+            stored = await server.db.users.find_one({'id': uid})
+            expected = {'first_win', 'chess_win'} | (set(initial_badges) if isinstance(initial_badges, list) else set())
+            assert set(stored['badges']) == expected
+            assert set(response.json()['user']['badges']) == expected
+            assert {b['id'] for b in response.json()['newly_unlocked_badges']} == {'first_win', 'chess_win'}
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('second_game', ['chess', 'scrabble'])
+def test_score_badge_write_racing_score_preserves_union_and_unique_unlock(server, monkeypatch, second_game):
+    async def run():
+        await server.startup()
+        monkeypatch.setattr(server, 'get_todays_challenge', lambda: {'type': 'plays', 'goal': 100})
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app), base_url='http://test') as client:
+            account = (await client.post('/api/auth/register', json=payload('badge-concurrency-fixture'))).json()
+            uid = account['user']['id']
+            headers = {'Authorization': 'Bearer ' + account['token']}
+            injected = False
+            other = None
+            async def interleave(operation, query, update, *args, **kwargs):
+                nonlocal injected, other
+                if is_badge_write(update) and not injected:
+                    injected = True
+                    other = await client.post('/api/games/submit', headers=headers,
+                        json={'game_id': second_game, 'won': True, 'score': 2})
+                return await operation(query, update, *args, **kwargs)
+            install_badge_write_hook(server, monkeypatch, interleave)
+            first = await client.post('/api/games/submit', headers=headers,
+                json={'game_id': 'chess', 'won': True, 'score': 1})
+            assert injected and first.status_code == other.status_code == 200
+            expected = {'first_win', 'chess_win'} | ({'scrabble_win'} if second_game == 'scrabble' else set())
+            stored = await server.db.users.find_one({'id': uid})
+            assert set(stored['badges']) == expected
+            assert len(stored['badges']) == len(expected)
+            assert set(first.json()['user']['badges']) == expected
+            unlocked = [b['id'] for response in (first, other) for b in response.json()['newly_unlocked_badges']]
+            assert set(unlocked) == expected and len(unlocked) == len(expected)
+            assert stored['total_plays'] == stored['total_wins'] == 2
+            assert stored['xp'] == sum(r.json()['xp_gained'] for r in (first, other))
+            assert await server.db.game_events.count_documents({'user_id': uid}) == 2
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('state', ['pending', 'deleted'])
+@pytest.mark.parametrize('timing', ['before', 'after'])
+def test_score_badge_write_respects_deletion_boundary(server, monkeypatch, state, timing):
+    async def run():
+        await server.startup()
+        monkeypatch.setattr(server, 'get_todays_challenge', lambda: {'type': 'plays', 'goal': 100})
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app), base_url='http://test') as client:
+            password = 'badge-deletion-fixture'
+            account = (await client.post('/api/auth/register', json=payload(password))).json()
+            uid = account['user']['id']
+            headers = {'Authorization': 'Bearer ' + account['token']}
+            original_users = server.db.users
+            injected = False
+            async def remove():
+                if state == 'pending':
+                    await original_users.update_one({'id': uid}, {'$set': {'account_deletion_pending': True}})
+                else:
+                    response = await client.request('DELETE', '/api/auth/account',
+                        headers=headers, json={'password': password})
+                    assert response.status_code == 200
+            async def interleave(operation, query, update, *args, **kwargs):
+                nonlocal injected
+                if is_badge_write(update) and not injected:
+                    injected = True
+                    if timing == 'before':
+                        await remove()
+                    result = await operation(query, update, *args, **kwargs)
+                    if timing == 'after':
+                        await remove()
+                    return result
+                return await operation(query, update, *args, **kwargs)
+            install_badge_write_hook(server, monkeypatch, interleave)
+            response = await client.post('/api/games/submit', headers=headers,
+                json={'game_id': 'chess', 'won': True, 'score': 1})
+            assert injected and response.status_code == 401
+            assert 'user' not in response.json()
+            stored = await original_users.find_one({'id': uid})
+            if state == 'deleted':
+                assert stored is None
+            else:
+                assert stored['account_deletion_pending'] is True
+                if timing == 'before':
+                    assert stored.get('badges', []) == []
+            assert await server.db.game_events.count_documents({'user_id': uid}) == 0
+    asyncio.run(run())
