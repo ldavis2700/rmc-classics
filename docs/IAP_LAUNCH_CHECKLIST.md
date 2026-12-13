@@ -348,8 +348,33 @@ Candidate `3f3dbb94a1781a5dc9bb889cea4e96b1a7ebff1d` passed [application run 488
 
 ### Next executable acceptance work
 
-Stage the admission/expiry boundary independently of the live route and test that an expired identity remains rejected after its receipt is absent. Include a negative control for a client-controlled timestamp and a delayed worker crossing the boundary. Then validate the chosen database adapter against actual RMC host capabilities, immutable event payloads, current leaderboard readers and synchronized frontend/backend rollback. A finite replay window, storage cap, migration and production deployment remain unselected and gated.
+The admission/expiry model and guarded database cases described here now exist. See section 20 for the source-verified inventory and remaining integration work; do not recreate these probes from this historical next-action paragraph. A production replay window, storage cap, migration and deployment remain unselected and gated.
 
+
+## 20. Score recovery implementation inventory — December 12, 2026
+
+This inventory supersedes earlier pending-work descriptions in sections 14–19. Source checked at `81c2b42fa037af8f4463c246e18ee47aed075fc2`; passing probe tests do not establish a production duplicate-score fix.
+
+| Boundary | Present in this candidate | Still required |
+| --- | --- | --- |
+| Attempt identity and admission | `backend/score_attempt_identity.py` binds account/UUID/payload and issues/verifies account/round/game/epoch admission MACs | Integration with authenticated server round admission, managed keys and actual game authorization; never trust a client-supplied epoch |
+| Durable round issuance/recovery | `persist_authorized_round` and `recover_round_admission` in the guarded Mongo probe preserve a server-generated round across retries, reject changed game/expired authorization, and do not mint on recovery | Production issuance policy, limits, retention and lifecycle; probe capacity four is not a launch setting |
+| Expiry and replay | `EpochRecoveryModel`, `commit_epoch` and `advance_epoch` reject old admission after receipt removal; commit predicate and award share one document write | Full production reward calculation, immutable result and event payloads; model/probe transitions remain disconnected from the API |
+| Concurrency and process interruption | Existing tests cover delayed workers, deletion, fresh-process retry, capacity, forged admission and authorization replay; new cases race16 old retries with fence/cleanup and new receipt creation | Real host capabilities and operational durability; disposable MongoDB tests do not establish database failover or a safe production cleanup policy |
+| Events and readers | Negative control proves separate event insertion can recreate data after deletion; embedded-materialization comparison avoids that particular cross-document write | Complete event representation, weekly reader compatibility, deletion serialization and event retention; an embedded boolean is not a game event |
+| Live submit route | `backend/server.py::submit_score` guards progress against stale account snapshots, then separately inserts a game event and updates badges | It does not import staged admission/receipt helpers or atomically persist progress/result/event as one recovery operation; do not enable automatic retry on the strength of probe success |
+
+### Latest verified acceptance
+
+At this source revision, [application run49075954729](https://github.com/ldavis2700/rmc-classics/actions/runs/49075954729) (job150959917692), [iOS readiness49075954702](https://github.com/ldavis2700/rmc-classics/actions/runs/49075954702) and [Android readiness49075954670](https://github.com/ldavis2700/rmc-classics/actions/runs/49075954670) succeeded. The application workflow explicitly selects the identity/model tests and the database probe tests with its disposable MongoDB7 service. The database step and real-API/browser step succeeded. This is job/step and source-selection evidence; it is not a separately retrieved per-test log or a signed-device receipt.
+
+The model suite locally passed33 tests, including560 actor orderings at9 restart boundaries (5,040 combinations). The two new database scenarios require old retry outcomes to remain replay/expired, preserve the new-epoch receipt and an unrelated account, and reject a fresh-process old replay after cleanup. They deliberately remove receipts only in their generated fixture database. They do not select production garbage collection or validate event retention.
+
+### Next integration boundary
+
+Before another admission/expiry probe, inspect the existing tests and functions above. The next independent code task is to define and test the real reward/result contract against current `submit_score` behavior: stats, best-score direction, XP/streak multipliers, daily completion, freeze consumption/refill and badge results. Use synthetic snapshots and controlled dates; include concurrent-credit preservation and replay returning the original award without replacing a newer profile. Keep any staged calculation disconnected until equivalence is established.
+
+Then assess the complete atomic persistence/event/reader adapter against the verified RMC host. Preserve admission fencing, deletion privacy and compatible rollback writers. Do not enable retry, clear histories, change a production schema or select retention merely because these components pass. Actual main-game host/data/restore/rollback, synchronized deployment, signed-device and provider evidence remain separate release gates.
 
 ## Purchase identity admission — December 12, 2026
 
