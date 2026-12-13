@@ -372,7 +372,7 @@ The model suite locally passed33 tests, including560 actor orderings at9 restart
 
 ### Next integration boundary
 
-Before another admission/expiry probe, inspect the existing tests and functions above. The next independent code task is to define and test the real reward/result contract against current `submit_score` behavior: stats, best-score direction, XP/streak multipliers, daily completion, freeze consumption/refill and badge results. Use synthetic snapshots and controlled dates; include concurrent-credit preservation and replay returning the original award without replacing a newer profile. Keep any staged calculation disconnected until equivalence is established.
+The reward contract now has fixed-date HTTP coverage at `93a8ec8f`: streak6→7, freeze use and gaps without protection, XP multipliers, daily completion, stats/best score, purchase-claim preservation and a distinct second round. These are not idempotent replay tests. `7ea56348` adds atomic score badge union and deletion rechecks with nine regression cases. Do not recreate those cases or infer that every reward writer is safe. Resolve the cross-writer boundary in section21 before integrating recovery or enabling automatic retries.
 
 Then assess the complete atomic persistence/event/reader adapter against the verified RMC host. Preserve admission fencing, deletion privacy and compatible rollback writers. Do not enable retry, clear histories, change a production schema or select retention merely because these components pass. Actual main-game host/data/restore/rollback, synchronized deployment, signed-device and provider evidence remain separate release gates.
 
@@ -394,3 +394,36 @@ This follows [RevenueCat's recommendation to read subscriber state after a webho
 Acceptance includes distinct IDs in both arrival orders, 16 concurrent sync/webhook requests granting one pack, retry after four provider-history failures, deletion during provider lookup, corrected delivery IDs, and another verified purchase. Tests use synthetic accounts and provider responses; real delivery/signed-device acceptance remains required.
 
 **Rollout gate:** this changes the identity consumed by webhooks. Before deployment, privately inventory historical `processed_iap` claims against authoritative provider records and establish a reversible reconciliation for any store/event-ID claims. Do not clear, relabel or replay existing histories automatically. Rolling back only the webhook code can restore mixed-ID crediting; use a compatible backend/frontend release and verified data rollback. No production claims were read or changed by this patch. This does not activate environment filtering, choose refund balance policy, prove provider eligibility, or establish paid activation, settlement or App Store readiness.
+
+
+## 21. Battle reward cross-writer gate — December 13, 2026
+
+Source audited at `7ea56348de8122176ac25d59f72cf03d9e087e0d`. The actual helper is `backend/server.py::_award_battle_result` (not the previously named `_apply_battle_results`). The HTTP `battle_move` handler marks the room ended before awaiting this helper.
+
+### Source finding; runtime reproduction pending
+
+The helper reads an account, computes Connect Four progress and XP, unions badges with that snapshot, then writes **stats, total_wins, total_plays, xp and badges together using an id-only filter**. It neither excludes pending-deletion accounts nor checks the write result. This writer can bypass `submit_score`'s compare-and-set protection: the guarded score can commit first, followed by the battle helper's stale replacement. The score badge fix alone does not protect against that later writer.
+
+Concrete interleaving to reproduce with a synthetic account:
+
+1. Pause the battle helper immediately before its account update, after it has calculated the reward from snapshot A.
+2. Complete a winning chess submission through `POST /api/games/submit`; record its XP delta, chess stats, daily/freeze changes and badges.
+3. Resume the battle write. Its current replacement fields were computed from A, not the newer account. Assert both awards and the union of achievements survive.
+
+Do not limit a repair to `$addToSet` for badges: the same write can replace XP and all game stats. Conversely, adding a bounded conflict exception alone is insufficient: the room is already ended, so a rejected award could become permanently unavailable. Preserve completion/recovery semantics for both participants.
+
+| Controlled interleaving | Required result |
+| --- | --- |
+| Score commits before delayed battle award | Chess and Connect Four plays/wins both retained; XP equals independently expected awards; unrelated best scores, daily state, freezes and purchase claims preserved; badge union retained |
+| Battle award commits before delayed score | Existing score conflict recomputation preserves battle progress and achievements |
+| Pending deletion before battle lookup or before write | No reward mutation to the pending account; no recreation after completed deletion |
+| Two participants; one write interrupted/conflicted | No duplicate first-player award and no permanently lost second-player award on permitted recovery |
+| Battle loss/draw, legacy absent/null badge list | Plays and base XP preserved, no winner-only badge, legacy compatibility retained |
+
+Use the existing in-process HTTP fixtures and database update hooks; finish a real battle through its move route rather than relying only on a reimplemented calculation. Establish exact expected rewards with daily challenges controlled. These acceptance cases are **specified, not executed** in this audit: the local execution service could not create a process (exec-server: “No such file or directory”). Do not claim a runtime reproduction or a fix from source inspection alone.
+
+### Evidence and release limits
+
+For the audited head, [application validation49093106664](https://github.com/ldavis2700/rmc-classics/actions/runs/49093106664), [iOS readiness49093106666](https://github.com/ldavis2700/rmc-classics/actions/runs/49093106666) and [Android readiness49093106610](https://github.com/ldavis2700/rmc-classics/actions/runs/49093106610) succeeded. Application job151013860690 reports successful backend regressions, real-API/disposable-MongoDB/browser acceptance and Apple Review remediation. Those checks do not establish the cross-writer cases above.
+
+Do not roll out the pending battle reward repair or claim release readiness until its regression/recovery evidence exists. Main-game host/database/restore/rollback, compatible deployment, signed-device and provider gates remain separate. No production records, provider configuration, retained artifacts or payment settings were changed by this audit.
