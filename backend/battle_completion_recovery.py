@@ -122,6 +122,8 @@ async def reconcile_completion_cleanup(completions, users, *, limit, after_id=No
     At end of a pass restart from None: random UUIDs inserted behind a cursor
     must be revisited. No worker, cadence, cursor store or retention policy is
     installed by this helper. Results contain counts/cursor, not participant IDs.
+    At most two participant lookups and two single-record writes per batch item;
+    the look-ahead record and other records sharing a participant are untouched.
     """
     if type(limit) is not int or not 1 <= limit <= 100:
         raise ValueError('Cleanup batch limit must be between 1 and 100')
@@ -145,8 +147,16 @@ async def reconcile_completion_cleanup(completions, users, *, limit, after_id=No
         except ValueError:
             invalid += 1
             continue
-        participants = tuple(uid for uid in (document['host_id'], document['guest_id']) if uid is not None)
-        await _redact_inactive(completions, users, participants)
+        for role in ('host', 'guest'):
+            field = role + '_id'
+            uid = document[field]
+            if uid is not None and await users.find_one({
+                    'id': uid, 'account_deletion_pending': {'$ne': True}}) is None:
+                # Scope reconciliation to this batch, unlike full account
+                # deletion. Match the observed identity so a concurrent change
+                # cannot cause us to redact a different participant.
+                await completions.update_one(
+                    {'_id': document['_id'], field: uid}, {'$set': {field: None}})
         checked += 1
     return {'checked': checked, 'invalid': invalid,
             'next_cursor': batch[-1]['_id'] if len(records) > limit else None,

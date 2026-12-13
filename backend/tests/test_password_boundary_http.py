@@ -3609,6 +3609,11 @@ def test_completion_cleanup_reconciles_without_original_request(server):
         before = list(await users.find({}).to_list(length=10))
         first = await reconcile_completion_cleanup(c, users, limit=1)
         assert first == {'checked': 1, 'invalid': 0, 'next_cursor': ids[0], 'pass_complete': False}
+        # Shared inactive participants must not expand this batch's writes.
+        for cid, host in zip(ids[1:], ('pending', 'active')):
+            assert await c.find_one({'_id': cid}) == {
+                '_id': cid, 'version': 1, 'host_id': host,
+                'guest_id': 'other-missing', 'winner': 'host'}
         # Fresh handles resume from only the returned cursor, no room/request.
         second = await reconcile_completion_cleanup(server.db['battle_completions'], users, limit=2, after_id=first['next_cursor'])
         assert second == {'checked': 2, 'invalid': 0, 'next_cursor': None, 'pass_complete': True}
@@ -3632,8 +3637,8 @@ def test_completion_cleanup_failed_batch_retries_without_cursor_advance(server):
         class Interrupted:
             def __getattr__(self, name):
                 return getattr(c, name)
-            async def update_many(self, *args, **kwargs):
-                await c.update_many(*args, **kwargs)
+            async def update_one(self, *args, **kwargs):
+                await c.update_one(*args, **kwargs)
                 raise RuntimeError('synthetic cleanup acknowledgment lost')
         with pytest.raises(RuntimeError, match='acknowledgment lost'):
             await reconcile_completion_cleanup(Interrupted(), users, limit=1)
@@ -3678,4 +3683,31 @@ def test_completion_cleanup_empty_and_corrupt_records_are_explicit(server):
         result = await reconcile_completion_cleanup(c, users, limit=2)
         assert result['invalid'] == 1 and result['checked'] == 0
         assert await c.find_one({'_id': doc['_id']}) == doc
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('replacement', [None, 'active-replacement'])
+def test_completion_cleanup_preserves_concurrent_participant_changes(server, replacement):
+    from battle_completion_recovery import reconcile_completion_cleanup
+    async def run():
+        c, users = server.db.battle_completions, server.db.users
+        cid = str(uuid.uuid4())
+        await users.insert_one({'id': 'active-guest'})
+        await users.insert_one({'id': 'active-replacement'})
+        await c.insert_one({'_id': cid, 'version': 1, 'host_id': 'missing',
+                            'guest_id': 'active-guest', 'winner': 'host'})
+        writes = []
+        class RacingCollection:
+            def __getattr__(self, name):
+                return getattr(c, name)
+            async def update_one(self, query, update, *args, **kwargs):
+                writes.append((query, update))
+                await c.update_one({'_id': cid}, {'$set': {'host_id': replacement}})
+                return await c.update_one(query, update, *args, **kwargs)
+        result = await reconcile_completion_cleanup(RacingCollection(), users, limit=1)
+        assert result['pass_complete'] and result['checked'] == 1
+        assert writes == [({'_id': cid, 'host_id': 'missing'}, {'$set': {'host_id': None}})]
+        assert await c.find_one({'_id': cid}) == {
+            '_id': cid, 'version': 1, 'host_id': replacement,
+            'guest_id': 'active-guest', 'winner': 'host'}
     asyncio.run(run())
