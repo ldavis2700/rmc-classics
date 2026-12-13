@@ -161,3 +161,40 @@ async def reconcile_completion_cleanup(completions, users, *, limit, after_id=No
     return {'checked': checked, 'invalid': invalid,
             'next_cursor': batch[-1]['_id'] if len(records) > limit else None,
             'pass_complete': len(records) <= limit}
+
+
+async def checkpoint_completion_cleanup(completions, users, checkpoints, *, limit):
+    """Run one batch with durable, optimistic checkpoint coordination.
+
+    A caller supplies the app's private Mongo checkpoint collection. No worker
+    is launched. Concurrent callers may repeat idempotent cleanup, but only one
+    may advance a given revision. A crash or unknown acknowledgment propagates;
+    the next invocation reads persisted state rather than a cached cursor.
+    No lease, exclusive execution, automatic retry or cadence is implied.
+    """
+    if type(limit) is not int or not 1 <= limit <= 100:
+        raise ValueError('Cleanup batch limit must be between 1 and 100')
+    key = 'battle-completion-privacy-v1'
+    state = await checkpoints.find_one({'_id': key})
+    if state is None:
+        try:
+            await checkpoints.insert_one({
+                '_id': key, 'version': 1, 'revision': 0, 'cursor': None})
+        except DuplicateKeyError:
+            pass  # The existing primary key arbitrates initialization races.
+        state = await checkpoints.find_one({'_id': key})
+    if (not isinstance(state, dict)
+            or set(state) != {'_id', 'version', 'revision', 'cursor'}
+            or type(state['version']) is not int or state['version'] != 1
+            or type(state['revision']) is not int or state['revision'] < 0):
+        raise ValueError('Corrupt completion cleanup checkpoint')
+    result = await reconcile_completion_cleanup(
+        completions, users, limit=limit, after_id=state['cursor'])
+    if result['invalid']:
+        # Do not silently move past malformed records requiring repair.
+        return {'status': 'blocked_corrupt_records', **result}
+    saved = await checkpoints.update_one(state, {
+        '$set': {'cursor': result['next_cursor']}, '$inc': {'revision': 1}})
+    # Revision prevents stale writers even when a full pass resets cursor=None.
+    return {'status': 'checkpointed' if saved.matched_count == 1 else 'checkpoint_conflict',
+            **result}

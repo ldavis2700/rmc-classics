@@ -3711,3 +3711,84 @@ def test_completion_cleanup_preserves_concurrent_participant_changes(server, rep
             '_id': cid, 'version': 1, 'host_id': replacement,
             'guest_id': 'active-guest', 'winner': 'host'}
     asyncio.run(run())
+
+
+@pytest.mark.parametrize('failure', ['cleanup_ack', 'before_checkpoint', 'checkpoint_ack'])
+def test_completion_checkpoint_recovers_interrupted_batch(server, failure):
+    from battle_completion_recovery import checkpoint_completion_cleanup
+    async def run():
+        c, users, states = server.db.battle_completions, server.db.users, server.db.cleanup_checkpoints
+        ids = sorted(str(uuid.uuid4()) for _ in range(2))
+        for cid in ids:
+            await c.insert_one({'_id': cid, 'version': 1, 'host_id': 'gone', 'guest_id': 'gone-too', 'winner': None})
+        class Interrupted:
+            def __init__(self, collection, phase):
+                self.collection, self.phase = collection, phase
+            def __getattr__(self, name):
+                return getattr(self.collection, name)
+            async def update_one(self, *args, **kwargs):
+                if self.phase != 'before_checkpoint':
+                    await self.collection.update_one(*args, **kwargs)
+                raise RuntimeError('synthetic interruption')
+        with pytest.raises(RuntimeError, match='synthetic interruption'):
+            await checkpoint_completion_cleanup(
+                Interrupted(c, failure) if failure == 'cleanup_ack' else c, users,
+                states if failure == 'cleanup_ack' else Interrupted(states, failure), limit=1)
+        state = await states.find_one({})
+        assert state['revision'] == (1 if failure == 'checkpoint_ack' else 0)
+        assert state['cursor'] == (ids[0] if failure == 'checkpoint_ack' else None)
+        # Discard caller state: new invocation resumes only from stored state.
+        result = await checkpoint_completion_cleanup(server.db['battle_completions'],
+            server.db['users'], server.db['cleanup_checkpoints'], limit=1)
+        assert result['status'] == 'checkpointed'
+        if failure != 'checkpoint_ack':
+            assert not result['pass_complete']
+            result = await checkpoint_completion_cleanup(c, users, states, limit=1)
+        assert result['pass_complete']
+        assert (await states.find_one({}))['cursor'] is None
+        assert await c.count_documents({'host_id': None, 'guest_id': None}) == 2
+        assert await users.count_documents({}) == 0
+    asyncio.run(run())
+
+
+def test_completion_checkpoint_rejects_stale_writer_after_full_pass(server):
+    from battle_completion_recovery import checkpoint_completion_cleanup
+    async def run():
+        c, users, states = server.db.battle_completions, server.db.users, server.db.cleanup_checkpoints
+        cid = str(uuid.uuid4())
+        await c.insert_one({'_id': cid, 'version': 1, 'host_id': 'gone', 'guest_id': None, 'winner': None})
+        competing = []
+        class CompetingCheckpoint:
+            def __getattr__(self, name):
+                return getattr(states, name)
+            async def update_one(self, *args, **kwargs):
+                competing.append(await checkpoint_completion_cleanup(c, users, states, limit=1))
+                return await states.update_one(*args, **kwargs)
+        result = await checkpoint_completion_cleanup(c, users, CompetingCheckpoint(), limit=1)
+        assert competing[0]['status'] == 'checkpointed'
+        assert result['status'] == 'checkpoint_conflict'
+        state = await states.find_one({})
+        assert state['revision'] == 1 and state['cursor'] is None
+        # Cursor resets do not permit stale revisions, and new passes see late inserts.
+        late = str(uuid.uuid4())
+        await c.insert_one({'_id': late, 'version': 1, 'host_id': 'gone', 'guest_id': None, 'winner': None})
+        assert (await checkpoint_completion_cleanup(c, users, states, limit=2))['status'] == 'checkpointed'
+        assert (await c.find_one({'_id': late}))['host_id'] is None
+        assert (await states.find_one({}))['revision'] == 2
+    asyncio.run(run())
+
+
+def test_completion_checkpoint_corruption_does_not_advance(server):
+    from battle_completion_recovery import checkpoint_completion_cleanup
+    async def run():
+        c, users, states = server.db.battle_completions, server.db.users, server.db.cleanup_checkpoints
+        await c.insert_one({'_id': str(uuid.uuid4()), 'version': 99})
+        result = await checkpoint_completion_cleanup(c, users, states, limit=1)
+        assert result['status'] == 'blocked_corrupt_records' and result['invalid'] == 1
+        state = await states.find_one({})
+        assert state['revision'] == 0 and state['cursor'] is None
+        await states.update_one({'_id': state['_id']}, {'$set': {'revision': True}})
+        with pytest.raises(ValueError, match='Corrupt completion cleanup checkpoint'):
+            await checkpoint_completion_cleanup(c, users, states, limit=1)
+        assert await c.count_documents({}) == 1
+    asyncio.run(run())
