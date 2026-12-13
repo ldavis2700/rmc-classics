@@ -13,6 +13,17 @@ import motor.motor_asyncio
 import pytest
 
 from test_password_boundary_http import (
+    test_staged_battle_reward_receipt_replay_and_identity_conflict,
+    test_staged_battle_reward_fails_closed_without_mutation,
+    test_staged_battle_reward_deletion_at_write,
+    test_staged_battle_reward_two_writers_are_atomic,
+    test_staged_battle_reward_unknown_ack_recovers_original_receipt,
+    test_staged_battle_reward_preserves_real_http_score_in_both_orders,
+    test_staged_battle_reward_bounds_confirmed_conflicts,
+    test_staged_battle_reward_rejects_invalid_identity_before_io,
+    test_staged_battle_reward_capacity_is_guarded_under_race,
+    test_staged_battle_reward_partial_participant_retry_preserves_first_award,
+    test_staged_battle_reward_recomputes_changed_badges_and_streak,
     test_iap_purchase_requires_transaction_identity,
     test_iap_distinct_provider_and_store_identity,
     test_iap_webhook_provider_failure_is_retryable_without_writes,
