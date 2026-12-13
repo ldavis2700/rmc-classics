@@ -3037,3 +3037,48 @@ def test_battle_reward_contract_preserves_unrelated_account_state(server, winner
             # Existing battle route does not emit solo-score leaderboard events.
             assert await server.db.game_events.count_documents({}) == 0
     asyncio.run(run())
+
+
+@pytest.mark.parametrize('streak,winning_xp,losing_xp', [
+    (0, 30, 5), (2, 30, 5), (3, 45, 7), (6, 45, 7),
+    (7, 60, 10), (29, 60, 10), (30, 90, 15), (99, 90, 15), (100, 150, 25),
+])
+@pytest.mark.parametrize('won', [False, True])
+def test_battle_calculation_is_pure_and_preserves_reward_thresholds(server, streak, winning_xp, losing_xp, won):
+    account = {'id': 'synthetic-calculation-account', 'xp': 101, 'streak': streak,
+        'stats': {'connect4': {'plays': 4, 'wins': 1, 'best_score': 9},
+                  'chess': {'plays': 5, 'wins': 3, 'best_score': 12}},
+        'badges': ['first_win', 'chess_win', 'streak_100'],
+        'daily': {'claimed': True}, 'freezes_available': 8,
+        'processed_iap': ['synthetic-calculation-claim']}
+    before = deepcopy(account)
+    fields = server.calculate_battle_reward(account, won)
+    assert account == before
+    assert set(fields) == {'stats', 'total_wins', 'total_plays', 'xp', 'badges'}
+    assert fields['xp'] == 101 + (winning_xp if won else losing_xp)
+    assert fields['stats']['connect4'] == {'plays': 5, 'wins': 1 + int(won), 'best_score': 9}
+    assert fields['stats']['chess'] == before['stats']['chess']
+    assert (fields['total_plays'], fields['total_wins']) == (10, 4 + int(won))
+    expected = set(before['badges']) | {'plays_10'}
+    if won:
+        expected |= {'wins_5', 'battle_win'}
+    for threshold, badge in [(3, 'streak_3'), (7, 'streak_7'), (30, 'streak_30'), (100, 'streak_100')]:
+        if streak >= threshold:
+            expected.add(badge)
+    assert set(fields['badges']) == expected
+    # A future persistence adapter may alter its output without corrupting the
+    # original snapshot used in a compare-and-set predicate.
+    fields['stats']['connect4']['plays'] = 999
+    fields['stats']['chess']['best_score'] = 999
+    fields['badges'].append('synthetic-output-only')
+    assert account == before
+
+
+@pytest.mark.parametrize('legacy', [{}, {'stats': None, 'badges': None}, {'stats': {}, 'badges': []}])
+def test_battle_calculation_handles_legacy_empty_progress(server, legacy):
+    before = deepcopy(legacy)
+    fields = server.calculate_battle_reward(legacy, False)
+    assert legacy == before
+    assert (fields['total_plays'], fields['total_wins'], fields['xp']) == (1, 0, 5)
+    assert fields['stats']['connect4'] == {'plays': 1, 'wins': 0, 'best_score': None}
+    assert fields['badges'] == []

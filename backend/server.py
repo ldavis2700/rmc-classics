@@ -1066,6 +1066,37 @@ async def battle_move(room_id: str, body: MoveIn, user: dict = Depends(get_activ
     return _public_room(room)
 
 
+def calculate_battle_reward(u: dict, won: bool) -> dict:
+    """Calculate replacement fields without I/O or changing the input snapshot.
+
+    This is not a persistence operation or replay protection. Callers must guard
+    the snapshot and couple any completion receipt with the eventual write.
+    """
+    stats = deepcopy(u.get("stats") or empty_stats())
+    gstat = stats.get("connect4") or {"plays": 0, "wins": 0, "best_score": None}
+    gstat["plays"] += 1
+    if won:
+        gstat["wins"] += 1
+    stats["connect4"] = gstat
+    total_wins = sum(int(s.get("wins", 0)) for s in stats.values())
+    total_plays = sum(int(s.get("plays", 0)) for s in stats.values())
+    streak = int(u.get("streak", 0))
+    mult = streak_multiplier(streak)
+    base = XP_PLAY + (XP_WIN if won else 0)
+    new_xp = int(u.get("xp", 0)) + int(base * mult)
+    # Compute badges for this user
+    interim = {**u, "stats": stats, "total_wins": total_wins, "total_plays": total_plays}
+    earned = set(compute_earned_badges(interim, {"battle_win": won}))
+    merged = list(set(u.get("badges") or []) | earned)
+    return {
+        "stats": stats,
+        "total_wins": total_wins,
+        "total_plays": total_plays,
+        "xp": new_xp,
+        "badges": merged,
+    }
+
+
 async def _award_battle_result(room: dict):
     winner = room.get("winner")
     for uid, is_h in [(room["host_id"], True), (room.get("guest_id"), False)]:
@@ -1074,33 +1105,14 @@ async def _award_battle_result(room: dict):
         u = await db.users.find_one({"id": uid}, {"_id": 0})
         if not u or u.get("account_deletion_pending"):
             continue
-        stats = u.get("stats") or empty_stats()
-        gstat = stats.get("connect4") or {"plays": 0, "wins": 0, "best_score": None}
-        gstat["plays"] += 1
         won = (winner == "host" and is_h) or (winner == "guest" and not is_h)
-        if won:
-            gstat["wins"] += 1
-        stats["connect4"] = gstat
-        total_wins = sum(int(s.get("wins", 0)) for s in stats.values())
-        total_plays = sum(int(s.get("plays", 0)) for s in stats.values())
-        streak = int(u.get("streak", 0))
-        mult = streak_multiplier(streak)
-        base = XP_PLAY + (XP_WIN if won else 0)
-        new_xp = int(u.get("xp", 0)) + int(base * mult)
-        # Compute badges for this user
-        interim = {**u, "stats": stats, "total_wins": total_wins, "total_plays": total_plays}
-        earned = set(compute_earned_badges(interim, {"battle_win": won}))
-        merged = list(set(u.get("badges") or []) | earned)
+        fields = calculate_battle_reward(u, won)
         # Deletion may begin after the reward snapshot was read. Never
         # mutate that pending account; no upsert means deleted users stay absent.
-        await db.users.update_one({"id": uid, "account_deletion_pending": {"$ne": True}}, {"$set": {
-            "stats": stats,
-            "total_wins": total_wins,
-            "total_plays": total_plays,
-            "xp": new_xp,
-            "badges": merged,
-        }})
-
+        await db.users.update_one(
+            {"id": uid, "account_deletion_pending": {"$ne": True}},
+            {"$set": fields},
+        )
 
 @app.websocket("/api/ws/battle/{room_id}")
 async def ws_battle(websocket: WebSocket, room_id: str, token: str = Query(None)):

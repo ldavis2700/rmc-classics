@@ -449,3 +449,12 @@ The existing manual probe now also injects a failure before the second participa
 Validation on the unchanged runtime from `6204956b`:23 focused HTTP cases passed (six new plus existing reward/deletion/badge cases). The explicit manual diagnostic reports **two failed, one passed**: score-overwrite and duplicate first-player recovery fail; pending-deletion protection passes. Syntax checks passed. All three hosted workflows for6204956b succeeded: application49103658813, iOS49103658896, Android49103658800. No claim of a complete battle reward repair follows from these results.
 
 Next repair must couple each participant's progress change with a stable, server-authorized completion identity and provide a safe way to finish a partially awarded room. Validate both score/battle orders, duplicate or uncertain acknowledgments, host/guest interruption and deletion before integrating. Do not invent a receipt-retention window, discard historical data, introduce automatic production replay or claim process-restart recovery from an in-memory room marker.
+
+
+### Pure battle reward calculation — December 13, 2026
+
+`calculate_battle_reward(user, won)` now calculates the five existing replacement fields without database access or mutating the input snapshot. `_award_battle_result` calls it and retains the same pending-deletion write guard. The calculator deep-copies nested stats: modifying its output cannot corrupt the original snapshot needed by a future compare-and-set predicate.
+
+Eighteen direct cases check winning/losing XP at streak0,2,3,6,7,29,30,99 and100, including integer truncation, total counts, historical/threshold badges, other-game best scores and input/output isolation. Three more cover missing/null/empty legacy progress. Existing six real-HTTP battle contract cases and four deletion races remain acceptance controls. This extraction does not make the persistence write atomic, supply completion identity, choose receipt retention or repair partial two-player recovery. Use this calculator in the pending persistence adapter; do not duplicate its formula.
+
+Validation after extraction: all437 tests in the HTTP suite passed;31 focused calculator/HTTP reward/deletion cases passed. Existing WebSocket unit checks passed (five tests with28 subtests). The manual diagnostic remains two failed/one passed for the previously documented persistence defects. No concurrency or replay repair is claimed.
