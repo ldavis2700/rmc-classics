@@ -37,6 +37,18 @@ async def database():
     return client, db, users, service
 
 
+def startup_for(db, service):
+    tree = ast.parse((Path(__file__).resolve().parents[1] / "server.py").read_text())
+    functions = [node for node in tree.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+                 and node.name in ("validate_startup_configuration", "startup")]
+    assert len(functions) == 2
+    for node in functions:
+        node.decorator_list = []
+    namespace = {"os": os, "db": db, "table_service": service}
+    exec(compile(ast.Module(body=functions, type_ignores=[]), "server.py", "exec"), namespace)
+    return namespace["startup"]
+
+
 @pytest.mark.parametrize("game,capacity", [("dominoes", 2), ("spades", 4)])
 def test_full_startup_repeatedly_preserves_active_tables_and_existing_records(game, capacity):
     """Restart acceptance on disposable state; not proof of a production restore."""
@@ -56,18 +68,11 @@ def test_full_startup_repeatedly_preserves_active_tables_and_existing_records(ga
                 await service.join(room["id"], user)
             collections = ("users", "iap_events", "game_events", "game_tables")
             before = {name: await db[name].find({}).sort("_id", 1).to_list(100) for name in collections}
-            tree = ast.parse((Path(__file__).resolve().parents[1] / "server.py").read_text())
-            functions = [node for node in tree.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-                         and node.name in ("validate_startup_configuration", "startup")]
-            assert len(functions) == 2
-            for node in functions:
-                node.decorator_list = []
             restored = TableService(db, lambda u, fallback: u.get("name", fallback))
-            namespace = {"os": os, "db": db, "table_service": restored}
-            exec(compile(ast.Module(body=functions, type_ignores=[]), "server.py", "exec"), namespace)
+            startup = startup_for(db, restored)
             with patch.dict(os.environ, {"JWT_SECRET": "isolated-startup-fixture"}, clear=True):
-                await namespace["startup"]()
-                await namespace["startup"]()
+                await startup()
+                await startup()
             after = {name: await db[name].find({}).sort("_id", 1).to_list(100) for name in collections}
             assert after == before
             indexes = await db.game_tables.index_information()
@@ -84,6 +89,49 @@ def test_full_startup_repeatedly_preserves_active_tables_and_existing_records(ga
             with pytest.raises(HTTPException) as caught:
                 await service.move(room["id"], request, users[actor])
             assert caught.value.status_code == 409
+        finally:
+            await client.drop_database(db.name)
+            client.close()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("conflict", ["duplicate_email", "duplicate_purchase_event"])
+def test_startup_rejects_duplicate_recovery_records_without_modifying_them(conflict):
+    """Conflicts require explicit recovery; startup must not deduplicate user data."""
+    from pymongo.errors import OperationFailure
+
+    async def run():
+        client, db, users, service = await database()
+        try:
+            for index, user in enumerate(users):
+                await db.users.update_one({"id": user["id"]}, {"$set": {
+                    "email": f"recovery-{index}@example.invalid", "freezes_available": index,
+                    "xp": 10 + index, "password_hash": "synthetic-preserved-hash"}})
+            # This legacy-account fixture would be disabled by startup if it
+            # incorrectly continued after an index failure.
+            await db.users.insert_one({"id": "legacy-fixture", "email": "admin@rmc.com",
+                                       "disabled": False, "role": "moderation_operator"})
+            if conflict == "duplicate_email":
+                await db.users.update_one({"id": users[1]["id"]}, {
+                    "$set": {"email": "recovery-0@example.invalid"}})
+            await db.iap_events.insert_many([
+                {"event_id": "recovery-purchase", "user_id": users[0]["id"], "credited": 5},
+                {"event_id": "recovery-purchase" if conflict == "duplicate_purchase_event" else "other-purchase",
+                 "user_id": users[1]["id"], "credited": 5}])
+            room = await service.match(MatchIn(game="dominoes"), users[0])
+            await service.join(room["id"], users[1])
+            await db.game_events.insert_one({"user_id": users[0]["id"], "score": 17})
+            names = ("users", "iap_events", "game_events", "game_tables")
+            before = {name: await db[name].find({}).sort("_id", 1).to_list(100) for name in names}
+            startup = startup_for(db, service)
+            with patch.dict(os.environ, {"JWT_SECRET": "isolated-startup-fixture"}, clear=True):
+                # A repeated attempt must still fail, never silently repair data.
+                for _ in range(2):
+                    with pytest.raises(OperationFailure) as caught:
+                        await startup()
+                    assert caught.value.code == 11000
+                    after = {name: await db[name].find({}).sort("_id", 1).to_list(100) for name in names}
+                    assert after == before
         finally:
             await client.drop_database(db.name)
             client.close()
