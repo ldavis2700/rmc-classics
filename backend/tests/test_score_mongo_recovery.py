@@ -464,3 +464,53 @@ def test_ambiguous_write_recovery_returns_original_round_without_retrying_intern
     assert p.persist_authorized_round(collection,'fixture-A','auth','chess',0) == {
         'status':'recovered','record':original}
     assert collection.state['round_admissions'] == [original]
+
+
+@pytest.mark.parametrize('new_round_before_cleanup', [False, True])
+def test_old_retries_racing_expiry_cleanup_preserve_new_epoch_receipt(db, new_round_before_cleanup):
+    """Disposable receipt-only probe; not an approved event retention policy."""
+    from threading import Barrier
+    db.accounts.update_one({'_id': 'fixture-A'}, {'$set': {'acceptance_epoch': 0}})
+    assert p.commit_epoch(db.accounts, 'fixture-A', 'round-A', 'digest-A', 0) == 'committed'
+    db.accounts.insert_one({'_id': 'fixture-B', 'deleting': False, 'acceptance_epoch': 0,
+                            'xp': 83, 'receipts': [{'key': 'unrelated', 'epoch': 0}]})
+    unrelated = db.accounts.find_one({'_id': 'fixture-B'})
+    barrier = Barrier(17, timeout=15)
+
+    def retry_old():
+        barrier.wait()
+        return p.commit_epoch(db.accounts, 'fixture-A', 'round-A', 'digest-A', 0)
+
+    def expire_and_collect():
+        barrier.wait()
+        assert p.advance_epoch(db.accounts, 'fixture-A', 0, 1)
+        def new_round():
+            assert p.commit_epoch(db.accounts, 'fixture-A', 'round-B', 'digest-B', 1) == 'committed'
+        if new_round_before_cleanup:
+            new_round()
+        # Deliberately remove old receipts only inside this disposable fixture.
+        # The durable fence is already acknowledged; the epoch predicate must
+        # not remove a concurrently accepted newer receipt.
+        result = db.accounts.update_one(
+            {'_id': 'fixture-A', 'deleting': False, 'acceptance_epoch': 1},
+            {'$pull': {'receipts': {'epoch': {'$lt': 1}}}})
+        assert result.matched_count == 1
+        if not new_round_before_cleanup:
+            new_round()
+
+    with ThreadPoolExecutor(max_workers=17) as pool:
+        retries = [pool.submit(retry_old) for _ in range(16)]
+        cleanup = pool.submit(expire_and_collect)
+        outcomes = [future.result(timeout=25) for future in retries]
+        cleanup.result(timeout=25)
+    assert set(outcomes) <= {'replay', 'expired'}
+    state = db.accounts.find_one({'_id': 'fixture-A'})
+    assert state['xp'] == 10 and state['acceptance_epoch'] == 1
+    assert state['receipts'] == [{'key': 'round-B', 'digest': 'digest-B', 'award': 5, 'epoch': 1}]
+    assert db.accounts.find_one({'_id': 'fixture-B'}) == unrelated
+    # Reconnect through a fresh process with the old fixed admission after GC.
+    event_worker(db, 'complete', strategy='epoch')
+    assert p.commit_epoch(db.accounts, 'fixture-A', 'round-B', 'digest-B', 1) == 'replay'
+    assert p.commit_epoch(db.accounts, 'fixture-A', 'round-B', 'changed', 1) == 'conflict'
+    assert db.accounts.find_one({'_id': 'fixture-A'}) == state
+    assert db.accounts.find_one({'_id': 'fixture-B'}) == unrelated
