@@ -13,6 +13,7 @@ import motor.motor_asyncio
 import pytest
 
 from test_password_boundary_http import (
+    test_completion_command_executes_one_real_helper_batch,
     test_completion_cleanup_reconciles_without_original_request,
     test_completion_cleanup_failed_batch_retries_without_cursor_advance,
     test_completion_cleanup_new_pass_catches_late_insert_behind_cursor,

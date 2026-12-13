@@ -3792,3 +3792,74 @@ def test_completion_checkpoint_corruption_does_not_advance(server):
             await checkpoint_completion_cleanup(c, users, states, limit=1)
         assert await c.count_documents({}) == 1
     asyncio.run(run())
+
+
+@pytest.mark.parametrize('status,code', [('checkpointed', 0), ('checkpoint_conflict', 2), ('blocked_corrupt_records', 3)])
+def test_completion_command_reports_bounded_result(server, monkeypatch, capsys, status, code):
+    import completion_cleanup_command as command
+    result = {'status': status, 'checked': 1, 'invalid': 0, 'pass_complete': True,
+              'next_cursor': 'private-cursor'}
+    monkeypatch.setattr(command, 'checkpoint_completion_cleanup', AsyncMock(return_value=result))
+    class Client:
+        closed = False
+        def __getitem__(self, name):
+            return server.db
+        def close(self):
+            self.closed = True
+    client = Client()
+    monkeypatch.setattr(command, 'AsyncIOMotorClient', lambda *a, **k: client)
+    assert command.main(['--execute', '--limit', '1']) == code
+    output = capsys.readouterr().out
+    assert status in output and 'private-cursor' not in output
+    assert 'mongodb' not in output and client.closed
+
+
+@pytest.mark.parametrize('error', [RuntimeError('mongodb://secret-credential'), asyncio.TimeoutError()])
+def test_completion_command_failure_is_redacted_and_closes_client(server, monkeypatch, capsys, error):
+    import completion_cleanup_command as command
+    class Client:
+        closed = False
+        def __getitem__(self, name): return server.db
+        def close(self): self.closed = True
+    client = Client()
+    monkeypatch.setattr(command, 'AsyncIOMotorClient', lambda *a, **k: client)
+    monkeypatch.setattr(command, 'checkpoint_completion_cleanup', AsyncMock(side_effect=error))
+    assert command.main(['--execute', '--limit', '1']) == 1
+    output = capsys.readouterr().out
+    assert 'unverified_failure' in output and 'secret-credential' not in output
+    assert client.closed
+
+
+@pytest.mark.parametrize('arguments,database', [(['--limit', '1'], 'safe'),
+    (['--execute', '--limit', '0'], 'safe'), (['--execute', '--limit', '101'], 'safe'),
+    (['--execute', '--limit', '1'], 'admin'), (['--execute', '--limit', '1'], '')])
+def test_completion_command_rejects_unsafe_invocation_before_io(server, monkeypatch, arguments, database):
+    import completion_cleanup_command as command
+    monkeypatch.setenv('DB_NAME', database)
+    def forbidden(*args, **kwargs): raise AssertionError('Database accessed before validation')
+    monkeypatch.setattr(command, 'AsyncIOMotorClient', forbidden)
+    with pytest.raises(SystemExit) as exc:
+        command.main(arguments)
+    assert exc.value.code == 2
+
+
+def test_completion_command_executes_one_real_helper_batch(server, monkeypatch, capsys):
+    import completion_cleanup_command as command
+    ids = sorted(str(uuid.uuid4()) for _ in range(2))
+    async def seed():
+        for cid in ids:
+            await server.db.battle_completions.insert_one({'_id': cid, 'version': 1,
+                'host_id': 'deleted', 'guest_id': None, 'winner': None})
+    asyncio.run(seed())
+    class Client:
+        def __getitem__(self, name): return server.db
+        def close(self): pass
+    monkeypatch.setattr(command, 'AsyncIOMotorClient', lambda *a, **k: Client())
+    assert command.main(['--execute', '--limit', '1']) == 0
+    async def verify():
+        assert (await server.db.battle_completions.find_one({'_id': ids[0]}))['host_id'] is None
+        assert (await server.db.battle_completions.find_one({'_id': ids[1]}))['host_id'] == 'deleted'
+        state = await server.db.cleanup_checkpoints.find_one({})
+        assert state['cursor'] == ids[0] and state['revision'] == 1
+    asyncio.run(verify())
+    assert ids[0] not in capsys.readouterr().out
