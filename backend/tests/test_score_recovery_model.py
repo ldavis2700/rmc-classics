@@ -172,3 +172,63 @@ def test_client_controlled_epoch_negative_control_can_reaward_old_round():
     # This demonstrates why a client timestamp/new epoch is NOT authorization.
     assert model.commit_admitted('old', 'digest', 1) == 'committed'
     assert model.durable.xp == 10
+
+
+def run_expiry_schedule(schedule, restart_at, *, ignore_expiry=False):
+    """Abstract atomic steps only; no claim about MongoDB serialization."""
+    model = m.EpochRecoveryModel()
+    positions = [0, 0, 0]
+    committed = False
+    for boundary, actor in enumerate(schedule):
+        if boundary == restart_at:
+            model = m.EpochRecoveryModel(model.durable)
+        step = positions[actor]
+        positions[actor] += 1
+        if actor == 2:
+            if step == 0:
+                model.advance_epoch(1)
+            else:
+                model.collect_expired_materialized_receipts()
+        elif step == 0:
+            # Both workers retain the same previously verified epoch-zero admission.
+            result = (model.commit((0, 'round'), 'digest') if ignore_expiry else
+                      model.commit_admitted('round', 'digest', 0))
+            committed = committed or result == 'committed'
+        elif step == 1:
+            model.materialize((0, 'round'))
+        else:
+            reply = model.reply((0, 'round'), 'digest')
+            assert reply in ({'award': 5}, 'unconfirmed')
+        # Each intermediate state matters, including after one worker's reply.
+        assert model.durable.xp == (5 if committed else 0), f'duplicate award: {schedule}'
+        assert len(model.durable.events) <= 1, schedule
+    if restart_at == len(schedule):
+        model = m.EpochRecoveryModel(model.durable)
+    assert len(model.durable.events) == int(committed), schedule
+    return model
+
+
+@pytest.mark.parametrize('restart_at', range(9))
+def test_all_expiry_cleanup_retry_orderings_survive_each_restart_boundary(restart_at):
+    schedules = list(m.interleavings((3, 3, 2)))
+    assert len(schedules) == 560
+    for schedule in schedules:
+        model = run_expiry_schedule(schedule, restart_at)
+        assert model.epoch == 1
+        events = deepcopy(model.durable.events)
+        xp = model.durable.xp
+        # A final collection may remove receipts whose events completed after
+        # the scheduled collector. Ranking events must remain intact.
+        model.collect_expired_materialized_receipts()
+        assert not model.durable.receipts
+        assert model.durable.events == events
+        assert model.commit_admitted('round', 'digest', 0) == 'expired'
+        assert model.durable.xp == xp
+        assert model.durable.events == events
+
+
+def test_expiry_schedule_negative_control_detects_reaward_after_cleanup():
+    # First worker finishes, fence and cleanup run, then an old retry arrives.
+    # Bypassing expiry deliberately exposes the unsafe missing-receipt path.
+    with pytest.raises(AssertionError, match='duplicate award'):
+        run_expiry_schedule((0, 0, 0, 2, 2, 1, 1, 1), 5, ignore_expiry=True)
