@@ -104,3 +104,69 @@ def server(monkeypatch):
         finally:
             mongo.close()
 
+
+
+@pytest.mark.parametrize('phase', ['cleanup_committed', 'checkpoint_before', 'checkpoint_committed'])
+def test_completion_cleanup_survives_process_exit(server, phase):
+    """Real Mongo survives an exited interpreter; no in-memory substitute."""
+    import json
+    import subprocess
+    import sys
+
+    uri = os.environ['RMC_TEST_MONGO_URL']  # Already restricted by fixture.
+    db_name = server.db.name
+    db = server.db.client.delegate[db_name]
+    cid = str(uuid.uuid4())
+    db.users.insert_one({'id': 'survivor', 'xp': 7})
+    db.battle_completions.insert_one({'_id': cid, 'version': 1,
+        'host_id': 'deleted', 'guest_id': 'survivor', 'winner': 'guest'})
+    child = r'''
+import asyncio, json, os, re, sys
+from motor.motor_asyncio import AsyncIOMotorClient
+from battle_completion_recovery import checkpoint_completion_cleanup
+uri, name, phase = sys.argv[1:]
+assert uri == 'mongodb://127.0.0.1:27017/?serverSelectionTimeoutMS=5000'
+assert re.fullmatch(r'rmc_deletion_test_[0-9a-f]{32}', name)
+async def main():
+    client = AsyncIOMotorClient(uri)
+    db = client[name]
+    class ExitAtWrite:
+        def __init__(self, collection): self.collection = collection
+        def __getattr__(self, key): return getattr(self.collection, key)
+        async def update_one(self, *args, **kwargs):
+            if phase != 'checkpoint_before':
+                await self.collection.update_one(*args, **kwargs)
+            os._exit(73)  # No finally, cached cursor, or graceful shutdown.
+    try:
+        result = await checkpoint_completion_cleanup(
+            ExitAtWrite(db.battle_completions) if phase == 'cleanup_committed' else db.battle_completions,
+            db.users,
+            ExitAtWrite(db.cleanup_checkpoints) if phase.startswith('checkpoint_') else db.cleanup_checkpoints,
+            limit=1)
+        print(json.dumps(result))
+    finally:
+        client.close()
+asyncio.run(main())
+'''
+    # Deliberately exclude inherited app credentials, .env and provider settings.
+    env = {'PATH': os.environ.get('PATH', ''),
+           'PYTHONPATH': str(Path(__file__).resolve().parents[1])}
+    def invoke(mode):
+        return subprocess.run([sys.executable, '-c', child, uri, db_name, mode],
+            env=env, cwd=Path(__file__).parent, capture_output=True, text=True, timeout=30)
+    interrupted = invoke(phase)
+    assert interrupted.returncode == 73, interrupted.stderr
+    checkpoint = db.cleanup_checkpoints.find_one({})
+    assert checkpoint['revision'] == (1 if phase == 'checkpoint_committed' else 0)
+    assert checkpoint['cursor'] is None
+    doc = db.battle_completions.find_one({'_id': cid})
+    assert doc['host_id'] is None  # Committed cleanup survives abrupt exit.
+    assert doc['guest_id'] == 'survivor'
+    resumed = invoke('resume')
+    assert resumed.returncode == 0, resumed.stderr
+    result = json.loads(resumed.stdout)
+    assert result['status'] == 'checkpointed' and result['pass_complete']
+    assert db.cleanup_checkpoints.find_one({})['revision'] == checkpoint['revision'] + 1
+    assert db.battle_completions.find_one({'_id': cid}) == doc
+    assert db.users.find_one({'id': 'survivor'})['xp'] == 7
+    assert db.users.count_documents({}) == 1
