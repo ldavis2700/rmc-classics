@@ -2726,3 +2726,81 @@ def test_iap_webhook_provider_wait_preserves_deletion_boundary(server, monkeypat
             event = await server.db.iap_events.find_one({'event_id': 'provider-deletion-event'})
             assert event['account_deleted'] and event['app_user_id'] == server._deleted_account_ref(uid)
     asyncio.run(run())
+
+
+@pytest.mark.parametrize('days_since_claim,balance,expected_streak,expected_gain,used', [
+    (1, 5, 7, 245, False),
+    (2, 5, 7, 245, True),
+    (2, 0, 1, 145, False),
+    (3, 5, 1, 145, False),
+])
+def test_score_reward_contract_at_streak_boundary(server, monkeypatch,
+        days_since_claim, balance, expected_streak, expected_gain, used):
+    """Current HTTP reward contract, not idempotent replay acceptance."""
+    from datetime import datetime, timezone, timedelta
+    fixed = datetime(2026, 12, 13, 12, tzinfo=timezone.utc)
+    class FixedDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return fixed.astimezone(tz) if tz else fixed.replace(tzinfo=None)
+
+    async def run():
+        await server.startup()
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app), base_url='http://test') as client:
+            registered = await client.post('/api/auth/register', json=payload('reward-contract-fixture'))
+            assert registered.status_code == 200
+            account = registered.json()
+            uid = account['user']['id']
+            monkeypatch.setattr(server, 'datetime', FixedDateTime)
+            monkeypatch.setattr(server, 'today_str', lambda: '2026-12-13')
+            monkeypatch.setattr(server, 'get_todays_challenge', lambda: {
+                'type': 'win', 'game_id': 'chess', 'goal': 1})
+            memory = {'plays': 2, 'wins': 0, 'best_score': 12}
+            await server.db.users.update_one({'id': uid}, {'$set': {
+                'stats': {'chess': {'plays': 9, 'wins': 4, 'best_score': 10}, 'memory': memory},
+                'total_plays': 11, 'total_wins': 4, 'xp': 1000,
+                'daily': {'date': '2026-12-12', 'progress': 99, 'claimed': True},
+                'streak': 6, 'streak_last_date': (fixed - timedelta(days=days_since_claim)).date().isoformat(),
+                'freezes_available': balance, 'freezes_last_refill': '2026-12-13',
+                'processed_iap': ['synthetic-preserved-purchase'],
+                'badges': ['first_win', 'plays_10', 'streak_3', 'chess_win']}})
+            headers = {'Authorization': 'Bearer ' + account['token']}
+            response = await client.post('/api/games/submit', headers=headers,
+                json={'game_id': 'chess', 'won': True, 'score': 9})
+            assert response.status_code == 200
+            result = response.json()
+            assert result['xp_gained'] == expected_gain
+            assert result['challenge_completed'] is True and result['freeze_used'] is used
+            unlocked = {'wins_5'} | ({'streak_7'} if expected_streak == 7 else set())
+            assert {b['id'] for b in result['newly_unlocked_badges']} == unlocked
+            stored = await server.db.users.find_one({'id': uid})
+            assert stored['xp'] == 1000 + expected_gain
+            assert stored['stats']['chess'] == {'plays': 10, 'wins': 5, 'best_score': 10}
+            assert stored['stats']['memory'] == memory
+            assert (stored['total_plays'], stored['total_wins']) == (12, 5)
+            assert stored['streak'] == expected_streak and stored['streak_last_date'] == '2026-12-13'
+            assert stored['daily'] == {'date': '2026-12-13', 'progress': 1, 'claimed': True}
+            assert stored['freezes_available'] == balance - int(used)
+            assert stored['processed_iap'] == ['synthetic-preserved-purchase']
+            for field in ('xp', 'stats', 'streak', 'freezes_available', 'badges'):
+                assert result['user'][field] == stored[field]
+            events = await server.db.game_events.find({'user_id': uid}).to_list(10)
+            assert len(events) == 1
+            assert {k: events[0][k] for k in ('game_id', 'won', 'score', 'created_at')} == {
+                'game_id': 'chess', 'won': True, 'score': 9, 'created_at': fixed.isoformat()}
+            # A distinct second round earns base XP at the resulting multiplier,
+            # improves the best score, and must not claim the daily bonus again.
+            second = await client.post('/api/games/submit', headers=headers,
+                json={'game_id': 'chess', 'won': True, 'score': 11})
+            assert second.status_code == 200
+            again = second.json()
+            second_gain = 60 if expected_streak == 7 else 30
+            assert again['xp_gained'] == second_gain
+            assert again['challenge_completed'] is False and again['freeze_used'] is False
+            assert again['newly_unlocked_badges'] == []
+            assert again['user']['xp'] == stored['xp'] + second_gain
+            assert again['user']['stats']['chess'] == {'plays': 11, 'wins': 6, 'best_score': 11}
+            assert (await server.db.users.find_one({'id': uid}))['daily'] == stored['daily']
+            assert again['user']['freezes_available'] == stored['freezes_available']
+            assert await server.db.game_events.count_documents({'user_id': uid}) == 2
+    asyncio.run(run())
