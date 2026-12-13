@@ -2977,3 +2977,63 @@ def test_battle_reward_write_preserves_deletion(server, monkeypatch, role, delet
             assert survivor['stats']['connect4']['plays'] == 1
             assert survivor['xp'] == (5 if role == 'host' else 30)
     asyncio.run(run())
+
+
+@pytest.mark.parametrize('winner', ['host', 'guest'])
+@pytest.mark.parametrize('streak,win_xp,loss_xp', [(0, 30, 5), (3, 45, 7), (7, 60, 10)])
+def test_battle_reward_contract_preserves_unrelated_account_state(server, winner, streak, win_xp, loss_xp):
+    async def run():
+        await server.startup()
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app), base_url='http://test') as client:
+            accounts, before = {}, {}
+            for role in ('host', 'guest'):
+                r = await client.post('/api/auth/register', json=payload('battle-contract-fixture', role + '@example.com'))
+                assert r.status_code == 200
+                accounts[role] = r.json()
+                uid = r.json()['user']['id']
+                await server.db.users.update_one({'id': uid}, {'$set': {
+                    'stats': {'connect4': {'plays': 2, 'wins': 1, 'best_score': 17},
+                              'chess': {'plays': 3, 'wins': 2, 'best_score': 9}},
+                    'total_plays': 5, 'total_wins': 3, 'xp': 100,
+                    'streak': streak, 'streak_last_date': '2026-12-12',
+                    'daily': {'date': '2026-12-12', 'progress': 2, 'claimed': False},
+                    'freezes_available': 4, 'freezes_last_refill': '2026-12-12',
+                    'processed_iap': ['synthetic-battle-contract-purchase'],
+                    'badges': ['first_win', 'chess_win', 'streak_30']}})
+                before[role] = deepcopy(await server.db.users.find_one({'id': uid}))
+            room = playing_room()
+            room.update(host_id=accounts['host']['user']['id'], guest_id=accounts['guest']['user']['id'],
+                        moves=6, turn=winner)
+            marker = 1 if winner == 'host' else 2
+            room['board'][5][:3] = [marker] * 3
+            room['board'][4][:3] = [3 - marker] * 3
+            server._battle_rooms[room['id']] = room
+            headers = {'Authorization': 'Bearer ' + accounts[winner]['token']}
+            response = await client.post('/api/battle/' + room['id'] + '/move', headers=headers, json={'col': 3})
+            assert response.status_code == 200
+            assert response.json()['status'] == 'ended' and response.json()['winner'] == winner
+            for role in ('host', 'guest'):
+                uid = accounts[role]['user']['id']
+                current = await server.db.users.find_one({'id': uid})
+                won = role == winner
+                assert current['xp'] == 100 + (win_xp if won else loss_xp)
+                assert current['stats']['connect4'] == {'plays': 3, 'wins': 1 + int(won), 'best_score': 17}
+                assert current['stats']['chess'] == before[role]['stats']['chess']
+                assert (current['total_plays'], current['total_wins']) == (6, 3 + int(won))
+                expected_badges = set(before[role]['badges']) | ({'battle_win'} if won else set())
+                if streak >= 3:
+                    expected_badges.add('streak_3')
+                if streak >= 7:
+                    expected_badges.add('streak_7')
+                assert set(current['badges']) == expected_badges
+                for key in ('daily', 'streak', 'streak_last_date', 'freezes_available', 'freezes_last_refill', 'processed_iap'):
+                    assert current[key] == before[role][key]
+                before[role] = current
+            # A repeated final move must not pay either participant again.
+            repeated = await client.post('/api/battle/' + room['id'] + '/move', headers=headers, json={'col': 3})
+            assert repeated.status_code == 400
+            for role in ('host', 'guest'):
+                assert await server.db.users.find_one({'id': accounts[role]['user']['id']}) == before[role]
+            # Existing battle route does not emit solo-score leaderboard events.
+            assert await server.db.game_events.count_documents({}) == 0
+    asyncio.run(run())

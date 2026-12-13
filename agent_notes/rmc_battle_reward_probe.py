@@ -71,3 +71,48 @@ def test_battle_award_preserves_concurrent_account_change(server, monkeypatch, i
                 assert stored['daily']['progress'] == 1
                 assert await server.db.game_events.count_documents({'user_id': uid}) == 1
     asyncio.run(run())
+
+
+def test_interrupted_battle_award_cannot_be_safely_recovered_by_repeating_helper(server, monkeypatch):
+    """Required recovery invariant; fails until per-participant recovery is safe."""
+    async def run():
+        await server.startup()
+        transport = httpx.ASGITransport(app=server.app, raise_app_exceptions=False)
+        async with httpx.AsyncClient(transport=transport, base_url='http://test') as client:
+            accounts = []
+            for role in ('host', 'guest'):
+                r = await client.post('/api/auth/register', json=payload('interrupted-award-fixture', role + '@example.com'))
+                assert r.status_code == 200
+                accounts.append(r.json())
+            host, guest = accounts
+            room = playing_room()
+            room.update(host_id=host['user']['id'], guest_id=guest['user']['id'], moves=6)
+            room['board'][5][:3] = [1, 1, 1]
+            room['board'][4][:3] = [2, 2, 2]
+            server._battle_rooms[room['id']] = room
+            users = server.db.users
+            original = users.update_one
+            interrupted = False
+            async def interleave(query, update, *args, **kwargs):
+                nonlocal interrupted
+                if query.get('id') == guest['user']['id'] and 'stats' in update.get('$set', {}) and not interrupted:
+                    interrupted = True
+                    raise RuntimeError('synthetic failure before second participant write')
+                return await original(query, update, *args, **kwargs)
+            install_score_update_hook(server, monkeypatch, interleave)
+            headers = {'Authorization': 'Bearer ' + host['token']}
+            response = await client.post('/api/battle/' + room['id'] + '/move', headers=headers, json={'col': 3})
+            assert interrupted and response.status_code == 500
+            assert room['status'] == 'ended'
+            host_before = await users.find_one({'id': host['user']['id']})
+            guest_before = await users.find_one({'id': guest['user']['id']})
+            assert host_before['xp'] == 30 and guest_before['xp'] == 0
+            retry = await client.post('/api/battle/' + room['id'] + '/move', headers=headers, json={'col': 3})
+            assert retry.status_code == 400
+            # Negative control: operator-style helper replay is not a safe fix.
+            await server._award_battle_result(room)
+            guest_after = await users.find_one({'id': guest['user']['id']})
+            assert guest_after['xp'] == 5
+            host_after = await users.find_one({'id': host['user']['id']})
+            assert host_after == host_before, 'Recovery duplicated the already committed first participant award'
+    asyncio.run(run())
