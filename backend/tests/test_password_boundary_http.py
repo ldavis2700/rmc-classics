@@ -3377,9 +3377,9 @@ def test_staged_battle_completion_persists_outcome_and_recovers(server, winner):
         cid = str(uuid.uuid4())
         for uid in ('host', 'guest'):
             await users.insert_one({'id': uid, 'xp': 0})
-        assert (await record_completion(completions, cid, 'host', 'guest', winner)) == {'status': 'recorded', 'replayed': False}
-        assert (await record_completion(completions, cid, 'host', 'guest', winner))['replayed'] is True
-        assert (await record_completion(completions, cid, 'guest', 'host', winner))['status'] == 'identity_conflict'
+        assert (await record_completion(completions, cid, 'host', 'guest', winner, users=users)) == {'status': 'recorded', 'replayed': False}
+        assert (await record_completion(completions, cid, 'host', 'guest', winner, users=users))['replayed'] is True
+        assert (await record_completion(completions, cid, 'guest', 'host', winner, users=users))['status'] == 'identity_conflict'
         # Fresh collection handles, no in-memory room or caller outcome used.
         result = await recover_completion(server.db['battle_completions'], server.db['users'], cid,
             server.calculate_battle_reward, receipt_limit=4)
@@ -3401,7 +3401,7 @@ def test_staged_battle_completion_recovers_partial_award_from_storage(server):
         completions, users, cid = server.db.battle_completions, server.db.users, str(uuid.uuid4())
         for uid in ('host', 'guest'):
             await users.insert_one({'id': uid, 'xp': 0})
-        await record_completion(completions, cid, 'host', 'guest', 'host')
+        await record_completion(completions, cid, 'host', 'guest', 'host', users=users)
         class InterruptedUsers:
             async def find_one(self, query):
                 return await users.find_one(query)
@@ -3427,10 +3427,11 @@ def test_staged_battle_completion_recovery_fails_closed(server, state):
     async def run():
         completions, users, cid = server.db.battle_completions, server.db.users, str(uuid.uuid4())
         await users.insert_one({'id': 'host', 'xp': 0})
-        if state != 'deleted':
-            await users.insert_one({'id': 'guest', 'xp': 0})
+        await users.insert_one({'id': 'guest', 'xp': 0})
         if state != 'missing':
-            await record_completion(completions, cid, 'host', 'guest', 'host')
+            await record_completion(completions, cid, 'host', 'guest', 'host', users=users)
+        if state == 'deleted':
+            await users.delete_one({'id': 'guest'})
         if state == 'corrupt':
             await completions.update_one({'_id': cid}, {'$set': {'version': 99}})
         if state == 'capacity':
@@ -3442,4 +3443,108 @@ def test_staged_battle_completion_recovery_fails_closed(server, state):
             assert await users.find_one({'id': 'guest'}) is None
         else:
             assert (await users.find_one({'id': 'host'}))['xp'] == 0
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('role', ['host', 'guest'])
+@pytest.mark.parametrize('phase', ['before_insert', 'after_insert', 'lost_ack', 'cleanup_retry'])
+def test_battle_completion_record_racing_http_deletion_redacts_identity(server, role, phase):
+    from battle_completion_recovery import record_completion, recover_completion
+    async def run():
+        await server.startup()
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app), base_url='http://test') as client:
+            accounts = {}
+            for player in ('host', 'guest'):
+                r = await client.post('/api/auth/register', json=payload('completion-delete-fixture', player + '@example.com'))
+                assert r.status_code == 200
+                accounts[player] = r.json()
+            uid = accounts[role]['user']['id']
+            collection, users, cid = server.db.battle_completions, server.db.users, str(uuid.uuid4())
+            async def delete():
+                response = await client.request('DELETE', '/api/auth/account',
+                    headers={'Authorization': 'Bearer ' + accounts[role]['token']},
+                    json={'password': 'completion-delete-fixture'})
+                assert response.status_code == 200
+            cleanup_failed = False
+            class RacingCollection:
+                async def update_many(self, *args, **kwargs):
+                    nonlocal cleanup_failed
+                    if phase == 'cleanup_retry' and not cleanup_failed:
+                        cleanup_failed = True
+                        raise RuntimeError('synthetic late cleanup failure')
+                    return await collection.update_many(*args, **kwargs)
+                def __getattr__(self, name):
+                    return getattr(collection, name)
+                async def insert_one(self, doc):
+                    if phase in ('before_insert', 'cleanup_retry'):
+                        await delete()
+                    result = await collection.insert_one(doc)
+                    if phase not in ('before_insert', 'cleanup_retry'):
+                        await delete()
+                    if phase == 'lost_ack':
+                        raise RuntimeError('synthetic lost completion acknowledgment')
+                    return result
+            args = (RacingCollection(), cid, accounts['host']['user']['id'], accounts['guest']['user']['id'], 'host')
+            if phase == 'cleanup_retry':
+                with pytest.raises(RuntimeError, match='late cleanup failure'):
+                    await record_completion(*args, users=users)
+                assert await users.find_one({'id': uid}) is None
+                assert (await collection.find_one({'_id': cid}))[role + '_id'] == uid
+                assert (await record_completion(*args, users=users))['status'] == 'inactive'
+            elif phase == 'lost_ack':
+                with pytest.raises(RuntimeError, match='lost completion acknowledgment'):
+                    await record_completion(*args, users=users)
+            else:
+                assert (await record_completion(*args, users=users))['status'] == 'inactive'
+            stored = await collection.find_one({'_id': cid})
+            assert stored[role + '_id'] is None
+            assert await collection.count_documents({'$or': [{'host_id': uid}, {'guest_id': uid}]}) == 0
+            result = await recover_completion(collection, users, cid, server.calculate_battle_reward, receipt_limit=4)
+            assert result['status'] == 'resolved' and result['participants'][role]['status'] == 'inactive'
+            survivor = 'guest' if role == 'host' else 'host'
+            assert (await users.find_one({'id': accounts[survivor]['user']['id']}))['xp'] == (30 if survivor == 'host' else 5)
+            assert await users.find_one({'id': uid}) is None
+            before = await collection.find_one({'_id': cid})
+            assert (await record_completion(collection, cid, accounts['host']['user']['id'], accounts['guest']['user']['id'], 'host', users=users))['status'] == 'inactive'
+            assert await collection.find_one({'_id': cid}) == before
+    asyncio.run(run())
+
+
+def test_battle_completion_cleanup_failure_keeps_http_deletion_retryable(server, monkeypatch):
+    from battle_completion_recovery import record_completion
+    async def run():
+        await server.startup()
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app), base_url='http://test') as client:
+            r = await client.post('/api/auth/register', json=payload('completion-cleanup-fixture'))
+            assert r.status_code == 200
+            account, db = r.json(), server.db
+            uid = account['user']['id']
+            await db.users.insert_one({'id': 'survivor', 'xp': 0})
+            cid = str(uuid.uuid4())
+            await record_completion(db.battle_completions, cid, uid, 'survivor', 'guest', users=db.users)
+            failed = False
+            class Completions:
+                def __getattr__(self, name):
+                    return getattr(db.battle_completions, name)
+                async def update_many(self, *args, **kwargs):
+                    nonlocal failed
+                    if not failed:
+                        failed = True
+                        raise RuntimeError('synthetic completion cleanup failure')
+                    return await db.battle_completions.update_many(*args, **kwargs)
+            class Database:
+                def __getattr__(self, name):
+                    return Completions() if name == 'battle_completions' else getattr(db, name)
+            monkeypatch.setattr(server, 'db', Database())
+            async def delete():
+                return await client.request('DELETE', '/api/auth/account',
+                    headers={'Authorization': 'Bearer ' + account['token']},
+                    json={'password': 'completion-cleanup-fixture'})
+            with pytest.raises(RuntimeError, match='completion cleanup failure'):
+                await delete()
+            assert (await db.users.find_one({'id': uid}))['account_deletion_pending'] is True
+            assert (await delete()).status_code == 200
+            assert await db.users.find_one({'id': uid}) is None
+            stored = await db.battle_completions.find_one({'_id': cid})
+            assert stored['host_id'] is None and stored['guest_id'] == 'survivor'
     asyncio.run(run())

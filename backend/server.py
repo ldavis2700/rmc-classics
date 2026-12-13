@@ -518,6 +518,8 @@ async def delete_account(body: AccountDeletionIn, user: dict = Depends(get_curre
         "block_audit_intents": {"target_ref": deleted_ref}}})
     await db.game_events.delete_many({"user_id": uid})
     await db.game_tables.delete_many({"participant_ids": uid})
+    from battle_completion_recovery import redact_completion_participant
+    await redact_completion_participant(db.battle_completions, uid)
     await db.safety_reports.update_many(
         {"reporter_user_id": uid},
         {"$set": {

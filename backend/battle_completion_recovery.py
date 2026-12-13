@@ -3,15 +3,15 @@
 Only trusted game-finalization code may call record_completion after verifying
 an ended game. The caller must persist/reuse one server-issued UUID per game;
 UUID syntax is NOT proof of a valid game. No client-supplied outcomes permitted.
-No TTL/cleanup policy is selected here. Before route integration, completion
-records must join account-deletion cleanup and bounded admission/retention.
+Account deletion redacts participant references. Bounded admission/retention
+and durable game identity remain required before route integration; no TTL is selected.
 """
 from uuid import UUID
 from pymongo.errors import DuplicateKeyError
 from battle_reward_persistence import commit_battle_reward
 
 
-def _validate(completion_id, host_id, guest_id, winner):
+def _validate(completion_id, host_id, guest_id, winner, *, allow_redacted=False):
     if type(completion_id) is not str or len(completion_id) != 36:
         raise ValueError('Invalid completion identity')
     try:
@@ -21,31 +21,61 @@ def _validate(completion_id, host_id, guest_id, winner):
     if parsed.version != 4 or str(parsed) != completion_id:
         raise ValueError('Invalid completion identity')
     for uid in (host_id, guest_id):
+        if allow_redacted and uid is None:
+            continue
         if type(uid) is not str or not uid or len(uid) > 128 or uid.strip() != uid:
             raise ValueError('Invalid participant identity')
-    if host_id == guest_id:
+    if host_id is not None and host_id == guest_id:
         raise ValueError('Distinct participants required')
     if winner not in ('host', 'guest', None):
         raise ValueError('Invalid winner')
 
 
-async def record_completion(completions, completion_id, host_id, guest_id, winner):
-    """Insert immutable outcome before paying anyone; reconcile duplicate IDs.
+async def redact_completion_participant(completions, user_id):
+    """Remove personal references, preserving the other player's recovery."""
+    for role in ('host', 'guest'):
+        await completions.update_many({role + '_id': user_id}, {'$set': {role + '_id': None}})
 
-    Unknown acknowledgments propagate. Retry this SAME ID, never mint a new one.
-    MongoDB's built-in unique _id enforces identity without extra indexes.
+
+async def _redact_inactive(completions, users, participant_ids):
+    inactive = False
+    for uid in participant_ids:
+        if await users.find_one({'id': uid, 'account_deletion_pending': {'$ne': True}}) is None:
+            inactive = True
+            await redact_completion_participant(completions, uid)
+    return inactive
+
+
+async def record_completion(completions, completion_id, host_id, guest_id, winner, *, users):
+    """Insert immutable outcome before awards; fence concurrent deletion.
+
+    Unknown acknowledgments propagate after the post-write deletion check.
+    Retry the SAME ID. No new identity, upsert, or automatic retry is permitted.
     """
     _validate(completion_id, host_id, guest_id, winner)
+    participants = (host_id, guest_id)
+    if await _redact_inactive(completions, users, participants):
+        return {'status': 'inactive'}
     document = {'_id': completion_id, 'version': 1,
                 'host_id': host_id, 'guest_id': guest_id, 'winner': winner}
+    replayed = False
+    conflict = False
     try:
-        await completions.insert_one(document.copy())
-    except DuplicateKeyError:
-        existing = await completions.find_one({'_id': completion_id})
-        if existing != document:
-            return {'status': 'identity_conflict'}
-        return {'status': 'recorded', 'replayed': True}
-    return {'status': 'recorded', 'replayed': False}
+        try:
+            await completions.insert_one(document.copy())
+        except DuplicateKeyError:
+            replayed = True
+            conflict = await completions.find_one({'_id': completion_id}) != document
+    finally:
+        # Also executes after an uncertain insert acknowledgment. A failed
+        # cleanup propagates. The caller must retry this same completion ID;
+        # account deletion may already have completed before a late insert.
+        inactive = await _redact_inactive(completions, users, participants)
+    if inactive:
+        return {'status': 'inactive'}
+    if conflict:
+        return {'status': 'identity_conflict'}
+    return {'status': 'recorded', 'replayed': replayed}
 
 
 async def recover_completion(completions, users, completion_id, calculate, *, receipt_limit):
@@ -65,11 +95,14 @@ async def recover_completion(completions, users, completion_id, calculate, *, re
             or type(document.get('version')) is not int or document['version'] != 1):
         return {'status': 'corrupt_completion'}
     try:
-        _validate(document['_id'], document['host_id'], document['guest_id'], document['winner'])
+        _validate(document['_id'], document['host_id'], document['guest_id'], document['winner'], allow_redacted=True)
     except ValueError:
         return {'status': 'corrupt_completion'}
     results = {}
     for role in ('host', 'guest'):
+        if document[role + '_id'] is None:
+            results[role] = {'status': 'inactive'}
+            continue
         result = await commit_battle_reward(users, document[role + '_id'], completion_id,
             document['winner'] == role, calculate, receipt_limit=receipt_limit)
         results[role] = result
