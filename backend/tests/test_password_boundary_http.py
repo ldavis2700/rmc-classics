@@ -4468,3 +4468,93 @@ def test_admission_cancellation_recovers_without_releasing_capacity(server, phas
         if phase == 'deleted': assert doc['host_id'] is None
         assert (await cancel_battle_admission(c, users, cid, 'host', 'wrong-guest'))['status'] == 'identity_conflict'
     asyncio.run(run())
+
+
+def test_durable_battle_moves_reconstruct_outcome_and_retry(server):
+    from battle_admission import admit_battle
+    from battle_game_state import persist_battle_move, replay_moves
+    async def run():
+        db, cid = server.db, str(uuid.uuid4())
+        await db.users.insert_many([{'id': uid, 'xp': 3} for uid in ('host', 'guest', 'outsider')])
+        assert (await admit_battle(db.battle_admissions, db.users, cid, 'host', 'guest', receipt_limit=1))['status'] == 'admitted'
+        args = (db.battle_game_states, db.battle_admissions, db.users, cid)
+        assert (await persist_battle_move(*args, 'outsider', 0, 0))['status'] == 'inactive'
+        assert (await persist_battle_move(*args, 'guest', 0, 0))['status'] == 'wrong_turn'
+        moves = [0, 1, 0, 1, 0, 1, 0]
+        for revision, col in enumerate(moves):
+            uid = 'host' if revision % 2 == 0 else 'guest'
+            assert (await persist_battle_move(*args, uid, revision, col))['status'] == 'persisted'
+            assert (await persist_battle_move(*args, uid, revision, col))['status'] == 'replayed'
+        # Reconstruct solely from storage; no room/global cache participates.
+        stored = await db.battle_game_states.find_one({'_id': cid})
+        state = replay_moves(stored['moves'])
+        assert state['winner'] == 'host' and state['status'] == 'ended' and state['revision'] == 7
+        assert (await persist_battle_move(*args, 'guest', 7, 2))['status'] == 'ended'
+        assert (await persist_battle_move(*args, 'host', 0, 2))['status'] == 'revision_conflict'
+        assert await db.battle_game_states.find_one({'_id': cid}) == stored
+        assert set(stored) == {'_id', 'version', 'moves'}
+        assert await db.users.count_documents({'xp': 3}) == 3
+        assert await db.battle_completions.count_documents({}) == 0
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('phase', ['lost_ack', 'competing_move', 'deletion'])
+def test_durable_battle_move_interruption_and_races(server, phase):
+    from battle_admission import admit_battle, redact_admission_participant
+    from battle_game_state import persist_battle_move
+    async def run():
+        db, cid = server.db, str(uuid.uuid4())
+        await db.users.insert_many([{'id': uid, 'xp': 0} for uid in ('host', 'guest')])
+        await admit_battle(db.battle_admissions, db.users, cid, 'host', 'guest', receipt_limit=1)
+        c = db.battle_game_states
+        args = (db.battle_admissions, db.users, cid, 'host', 0)
+        class State:
+            def __getattr__(self, name): return getattr(c, name)
+            async def update_one(self, *a, **k):
+                if phase == 'competing_move':
+                    assert (await persist_battle_move(c, *args, 2))['status'] == 'persisted'
+                if phase == 'deletion':
+                    await db.users.delete_one({'id': 'host'})
+                    await redact_admission_participant(db.battle_admissions, 'host')
+                saved = await c.update_one(*a, **k)
+                if phase == 'lost_ack': raise RuntimeError('synthetic lost move acknowledgment')
+                return saved
+        if phase == 'lost_ack':
+            with pytest.raises(RuntimeError, match='lost move acknowledgment'):
+                await persist_battle_move(State(), *args, 0)
+            assert (await persist_battle_move(c, *args, 0))['status'] == 'replayed'
+        else:
+            result = await persist_battle_move(State(), *args, 0)
+            assert result['status'] == ('revision_conflict' if phase == 'competing_move' else 'inactive')
+        assert (await c.find_one({'_id': cid}))['moves'] == ([2] if phase == 'competing_move' else [0])
+        assert await db.users.count_documents({'xp': {'$ne': 0}}) == 0
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('moves', [[True], [7], [0]*7, [0,1,0,1,0,1,0,2], 'bad', [0]*43])
+def test_durable_battle_rejects_corrupt_histories(moves):
+    from battle_game_state import replay_moves
+    with pytest.raises(ValueError): replay_moves(moves)
+
+
+def test_durable_battle_replay_matches_existing_rules(server):
+    import random
+    from battle_game_state import replay_moves
+    rng = random.Random(9814)
+    winners = set()
+    for _ in range(100):
+        board, moves = server._empty_board(), []
+        for index in range(42):
+            col = rng.choice([c for c in range(7) if board[0][c] == 0])
+            marker = 1 + index % 2
+            assert server._c4_drop(board, col, marker) is not None
+            moves.append(col)
+            state = replay_moves(moves)
+            win = server._c4_win(board, marker)
+            assert state['board'] == board and state['revision'] == len(moves)
+            assert state['winner'] == (('host' if marker == 1 else 'guest') if win else None)
+            assert (state['status'] == 'ended') == bool(win or server._c4_full(board))
+            if state['status'] == 'ended':
+                winners.add(state['winner'])
+                break
+    assert {'host', 'guest'} <= winners

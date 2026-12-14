@@ -13,6 +13,8 @@ import motor.motor_asyncio
 import pytest
 
 from test_password_boundary_http import (
+    test_durable_battle_moves_reconstruct_outcome_and_retry,
+    test_durable_battle_move_interruption_and_races,
     test_admission_cancellation_fences_inflight_start,
     test_admission_cancellation_recovers_without_releasing_capacity,
     test_admission_http_deletion_retry_and_late_insert_cleanup,

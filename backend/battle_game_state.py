@@ -1,0 +1,115 @@
+"""Staged Connect Four state persistence; no route/worker invokes this module.
+
+Stores only the server-owned game UUID and at most 42 column choices. Participant
+identity remains in battle_admissions, where deletion/cancellation is enforced.
+No client board/outcome is accepted and no XP is awarded. Route integration,
+completion materialization, retention and signed-device validation remain gates.
+"""
+from pymongo.errors import DuplicateKeyError
+if __package__:
+    from .battle_completion_recovery import _validate
+    from .battle_reward_persistence import _validate_identity
+else:
+    from battle_completion_recovery import _validate
+    from battle_reward_persistence import _validate_identity
+
+
+def replay_moves(moves):
+    """Derive board/turn/outcome from a bounded legal alternating move history."""
+    if type(moves) is not list or len(moves) > 42:
+        raise ValueError('Invalid move history')
+    board = [[0] * 7 for _ in range(6)]
+    winner = None
+    ended = False
+    for index, col in enumerate(moves):
+        if ended or type(col) is not int or not 0 <= col < 7:
+            raise ValueError('Invalid move history')
+        row = next((r for r in range(5, -1, -1) if board[r][col] == 0), None)
+        if row is None:
+            raise ValueError('Invalid move history')
+        marker = 1 + index % 2
+        board[row][col] = marker
+        for dr, dc in ((0, 1), (1, 0), (1, 1), (1, -1)):
+            for r in range(6):
+                for c in range(7):
+                    if all(0 <= r + k*dr < 6 and 0 <= c + k*dc < 7
+                           and board[r + k*dr][c + k*dc] == marker for k in range(4)):
+                        winner = 'host' if marker == 1 else 'guest'
+        ended = winner is not None or index == 41
+    return {'board': board, 'revision': len(moves), 'status': 'ended' if ended else 'playing',
+            'winner': winner, 'turn': None if ended else ('host' if len(moves) % 2 == 0 else 'guest')}
+
+
+async def _active_identity(admissions, users, completion_id, user_id):
+    journal = await admissions.find_one({'_id': completion_id})
+    if (not isinstance(journal, dict)
+            or set(journal) != {'_id', 'version', 'host_id', 'guest_id', 'status'}
+            or type(journal.get('version')) is not int or journal['version'] != 1
+            or journal['status'] != 'admitted'):
+        return None
+    try:
+        _validate(completion_id, journal['host_id'], journal['guest_id'], None)
+    except ValueError:
+        return None
+    if user_id not in (journal['host_id'], journal['guest_id']):
+        return None
+    for uid in (journal['host_id'], journal['guest_id']):
+        if await users.find_one({'id': uid, 'account_deletion_pending': {'$ne': True}}) is None:
+            return None
+    return journal
+
+
+async def persist_battle_move(states, admissions, users, completion_id, user_id, expected_revision, col):
+    """Persist one authorized turn using a snapshot CAS; retries use same revision.
+
+    Authentication is the caller's responsibility; user_id must come from the
+    authenticated principal. Conflicting/stale requests are never auto-rebased.
+    Unknown acknowledgment propagates: explicit retry reads persisted history.
+    Journal and state writes are NOT a transaction. Recheck admission/accounts
+    after writing; a deletion race may leave a non-personal move, but returns
+    inactive and never awards. Finalization must independently enforce its gates.
+    """
+    _validate_identity(user_id, completion_id, 1)
+    if type(expected_revision) is not int or not 0 <= expected_revision < 42:
+        raise ValueError('Invalid revision')
+    if type(col) is not int or not 0 <= col < 7:
+        raise ValueError('Invalid column')
+    journal = await _active_identity(admissions, users, completion_id, user_id)
+    if journal is None:
+        return {'status': 'inactive'}
+    role = 'host' if user_id == journal['host_id'] else 'guest'
+    if role != ('host' if expected_revision % 2 == 0 else 'guest'):
+        return {'status': 'wrong_turn'}
+    document = await states.find_one({'_id': completion_id})
+    if document is None:
+        # Never create a game from a stale noninitial turn.
+        if expected_revision != 0:
+            return {'status': 'revision_conflict'}
+        try:
+            await states.insert_one({'_id': completion_id, 'version': 1, 'moves': []})
+        except DuplicateKeyError:
+            pass
+        document = await states.find_one({'_id': completion_id})
+    if (not isinstance(document, dict) or set(document) != {'_id', 'version', 'moves'}
+            or type(document.get('version')) is not int or document['version'] != 1):
+        return {'status': 'corrupt_state'}
+    try:
+        current = replay_moves(document['moves'])
+    except ValueError:
+        return {'status': 'corrupt_state'}
+    if current['revision'] > expected_revision:
+        result = {'status': 'replayed' if document['moves'][expected_revision] == col else 'revision_conflict'}
+    elif current['revision'] != expected_revision:
+        result = {'status': 'revision_conflict'}
+    elif current['status'] == 'ended':
+        result = {'status': 'ended'}
+    else:
+        try:
+            replay_moves(document['moves'] + [col])
+        except ValueError:
+            return {'status': 'illegal_move'}
+        saved = await states.update_one(document, {'$set': {'moves': document['moves'] + [col]}})
+        result = {'status': 'persisted' if saved.matched_count == 1 else 'revision_conflict'}
+    if await _active_identity(admissions, users, completion_id, user_id) != journal:
+        return {'status': 'inactive'}
+    return result
