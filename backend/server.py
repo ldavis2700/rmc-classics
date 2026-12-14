@@ -1117,17 +1117,23 @@ async def _award_battle_result(room: dict):
     for uid, is_h in [(room["host_id"], True), (room.get("guest_id"), False)]:
         if not uid:
             continue
-        u = await db.users.find_one({"id": uid}, {"_id": 0})
-        if not u or u.get("account_deletion_pending"):
-            continue
-        won = (winner == "host" and is_h) or (winner == "guest" and not is_h)
-        fields = calculate_battle_reward(u, won)
-        # Deletion may begin after the reward snapshot was read. Never
-        # mutate that pending account; no upsert means deleted users stay absent.
-        await db.users.update_one(
-            {"id": uid, "account_deletion_pending": {"$ne": True}},
-            {"$set": fields},
-        )
+        # Recompute only after a confirmed snapshot conflict. Unknown write
+        # acknowledgments propagate; repeating this helper is NOT replay-safe.
+        for _ in range(3):
+            u = await db.users.find_one({"id": uid}, {"_id": 0})
+            if not u or u.get("account_deletion_pending"):
+                break
+            won = (winner == "host" and is_h) or (winner == "guest" and not is_h)
+            fields = calculate_battle_reward(u, won)
+            query = {"id": uid, "account_deletion_pending": {"$ne": True}}
+            for key in (*fields, "streak"):
+                query[key] = ({"$eq": u[key], "$exists": True}
+                              if key in u else {"$exists": False})
+            result = await db.users.update_one(query, {"$set": fields}, upsert=False)
+            if result.matched_count == 1:
+                break
+        else:
+            raise HTTPException(status_code=503, detail="Battle reward could not be saved")
 
 @app.websocket("/api/ws/battle/{room_id}")
 async def ws_battle(websocket: WebSocket, room_id: str, token: str = Query(None)):
