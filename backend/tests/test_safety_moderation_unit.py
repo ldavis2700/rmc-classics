@@ -97,17 +97,27 @@ def test_disabled_accounts_cannot_login_or_reuse_existing_tokens():
     assert "user.get('disabled')" in source["get_current_user"]
 
 
-def test_repeated_block_does_not_flood_moderation_queue(monkeypatch):
+@pytest.mark.parametrize('terminal_status', [None, 'cancelled', 'completed', 'corrupt_decision'])
+def test_repeated_block_does_not_flood_moderation_queue(monkeypatch, terminal_status):
     """Execute the route without importing FastAPI or connecting to Mongo."""
     import asyncio
     from datetime import datetime, timezone
-    from types import SimpleNamespace
+    from types import ModuleType, SimpleNamespace
     from unittest.mock import AsyncMock
+    import sys
     import uuid
-    monkeypatch.syspath_prepend(str(SERVER.parent))
-    async def no_admissions():
-        if False:
-            yield None
+    # This focused CI suite intentionally has no backend dependencies. Stub the
+    # persistence boundary, not the route or pair-cleanup helper under test.
+    # HTTP/Mongo suites exercise the real terminal-decision implementation.
+    decisions_module = ModuleType('battle_outcome_decision')
+    cancel = AsyncMock(return_value={'status': terminal_status})
+    decisions_module.cancel_outcome = cancel
+    monkeypatch.setitem(sys.modules, 'battle_outcome_decision', decisions_module)
+    completion_id = str(uuid.uuid4())
+
+    async def admissions():
+        if terminal_status is not None:
+            yield {'_id': completion_id}
 
     tree = ast.parse(SERVER.read_text())
     node = next(node for node in tree.body
@@ -132,7 +142,9 @@ def test_repeated_block_does_not_flood_moderation_queue(monkeypatch):
     namespace = {
         "db": SimpleNamespace(users=users, safety_reports=reports,
                               game_tables=SimpleNamespace(update_many=AsyncMock()),
-                              battle_admissions=SimpleNamespace(update_many=AsyncMock(), find=lambda query: no_admissions())),
+                              battle_outcome_decisions=object(),
+                              battle_admissions=SimpleNamespace(update_many=AsyncMock(), find=lambda query: admissions())),
+        '__package__': '',
         "uuid": uuid, "datetime": datetime, "timezone": timezone,
         "_deleted_account_ref": lambda uid: "deleted:" + uid,
         "HTTPException": FakeHTTPException, "_battle_rooms": {},
@@ -143,9 +155,22 @@ def test_repeated_block_does_not_flood_moderation_queue(monkeypatch):
 
     async def run():
         for _ in range(3):
-            response = await namespace["block_user"]("target", dict(actor))
-            assert response == {"ok": True, "blocked_user_id": "target", "already_blocked": True}
-        assert namespace["db"].battle_admissions.update_many.await_count == 3
+            if terminal_status == 'corrupt_decision':
+                with pytest.raises(FakeHTTPException) as error:
+                    await namespace["block_user"]("target", dict(actor))
+                assert error.value.status_code == 503
+            else:
+                response = await namespace["block_user"]("target", dict(actor))
+                assert response == {"ok": True, "blocked_user_id": "target", "already_blocked": True}
+        if terminal_status is None:
+            cancel.assert_not_awaited()
+        else:
+            assert cancel.await_count == 3
+            cancel.assert_awaited_with(namespace['db'].battle_outcome_decisions, completion_id)
+        if terminal_status == 'corrupt_decision':
+            namespace['db'].battle_admissions.update_many.assert_not_awaited()
+        else:
+            assert namespace['db'].battle_admissions.update_many.await_count == 3
         audit.assert_not_awaited()
         legacy_audit.assert_not_awaited()
         reports.insert_one.assert_not_awaited()
