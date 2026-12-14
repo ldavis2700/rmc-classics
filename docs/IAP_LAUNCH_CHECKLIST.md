@@ -573,3 +573,14 @@ Inspection of the exact step's pytest inputs identified a concrete defect in its
 The acceptance test now seeds, awaits command.run_batch, and verifies persisted state in one asyncio.run. It retains a loop-ownership guard so mocked Mongo no longer hides this mistake. It still verifies exact redacted result, client closure, one-record write scope and durable cursor/revision. CLI parsing and exit-code tests remain separate. No application runtime or cleanup command implementation changed.
 
 All79 focused completion/reward/import cases passed locally in18.63s (427 deselected), syntax passed. Existing real-Mongo suite still collects the command test (1/206). Local verification uses mocked Mongo plus the isolated real-driver loop probe, not a live Mongo acceptance run. Exact-head hosted step26 and skipped step27 must now pass before closing this failure. Main-game deployment/database/rollback, signed-device/provider evidence and live gameplay recovery remain unresolved.
+
+
+### Collision-safe battle identity — December 13, 2026
+
+Both create and rematch previously assigned a truncated six-character UUID directly into _battle_rooms, allowing a code collision to overwrite an existing game. A shared allocator now checks occupied codes and tries at most eight UUIDs, returning503 without changing rooms if all collide. Allocation and insertion contain no intervening await, preserving process-local atomicity. New rooms retain the full server-issued UUID as private completion_id; public room responses omit it. Rematches get a new identity, while repeated requests return the same rematch and preserve its identity. Existing live rooms are not assigned invented historical completion identities.
+
+Five new handler cases force collisions for create/rematch, exhaustion without mutation/broadcast, stable retry, and distinct private identity. Existing rematch AST acceptance now loads the allocator and uses a real UUID fixture. All15 targeted collision/rematch cases passed in2.34s; the full backend HTTP suite passed511 cases in182.11s. Syntax passed. New cases imported into the existing real-Mongo suite (5/211 collected); local execution uses mocked Mongo. No production player/data access.
+
+Prior1f7d6f8e application49184812066, iOS49184812171 and Android49184812092 passed. Application job151305864888 specifically shows step26 and step27 successful, confirming recovery of the previously failing stage after the test lifecycle repair. New exact-head validation is separate.
+
+This removes an actual room-overwrite path and establishes process-local game identity only. Rooms and UUIDs are still in memory; durable game/outcome persistence, admission/retention, and live reward recovery integration remain open. No production deployment, worker activation, DB migration or signing/store submission occurred. Main-game host/database/rollback and signed-device/provider release evidence remain unverified.

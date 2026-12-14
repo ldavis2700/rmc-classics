@@ -3872,3 +3872,58 @@ def test_completion_command_executes_one_real_helper_batch(server, monkeypatch):
         state = await server.db.cleanup_checkpoints.find_one({})
         assert state['cursor'] == ids[0] and state['revision'] == 1
     asyncio.run(run())
+
+
+@pytest.mark.parametrize('rematch', [False, True])
+@pytest.mark.parametrize('exhausted', [False, True])
+def test_battle_identity_collision_never_overwrites_room(server, monkeypatch, rematch, exhausted):
+    from unittest.mock import Mock
+    occupied = {'id': 'ABCDEF', 'sentinel': 'existing game'}
+    server._battle_rooms['ABCDEF'] = occupied
+    old = {'id': 'OLD123', 'host_id': 'host', 'host_name': 'Host',
+           'guest_id': 'guest', 'guest_name': 'Guest', 'status': 'ended', 'winner': 'host'}
+    server._battle_rooms['OLD123'] = old
+    collision = uuid.UUID('abcdef00-0000-4000-8000-000000000000')
+    available = uuid.UUID('12345600-0000-4000-8000-000000000000')
+    allocator = Mock(side_effect=[collision] * 8 if exhausted else [collision, available])
+    monkeypatch.setattr(server.uuid, 'uuid4', allocator)
+    monkeypatch.setattr(server, 'broadcast_battle_state', AsyncMock())
+    before = deepcopy(server._battle_rooms)
+    async def run():
+        call = server.rematch_battle('OLD123', {'id': 'host'}) if rematch else server.create_battle({'id': 'host', 'name': 'Host'})
+        if exhausted:
+            with pytest.raises(server.HTTPException) as exc:
+                await call
+            assert exc.value.status_code == 503
+            assert server._battle_rooms == before
+            assert allocator.call_count == 8
+            server.broadcast_battle_state.assert_not_awaited()
+            return
+        result = await call
+        assert result['id'] == '123456' and 'completion_id' not in result
+        assert server._battle_rooms['ABCDEF'] is occupied
+        room = server._battle_rooms['123456']
+        assert room['completion_id'] == str(available)
+        assert allocator.call_count == 2
+        if rematch:
+            retry = await server.rematch_battle('OLD123', {'id': 'guest'})
+            assert retry == result and allocator.call_count == 2
+            assert room['completion_id'] == str(available)
+        else:
+            assert 'rematch_id' not in old
+    asyncio.run(run())
+
+
+def test_battle_rematch_has_distinct_private_completion_identity(server, monkeypatch):
+    monkeypatch.setattr(server, 'broadcast_battle_state', AsyncMock())
+    async def run():
+        public = await server.create_battle({'id': 'host', 'name': 'Host'})
+        old = server._battle_rooms[public['id']]
+        original = old['completion_id']
+        assert uuid.UUID(original).version == 4 and 'completion_id' not in public
+        old.update(status='ended', winner='draw')
+        new = await server.rematch_battle(old['id'], {'id': 'host'})
+        new_id = server._battle_rooms[new['id']]['completion_id']
+        assert uuid.UUID(new_id).version == 4 and new_id != original
+        assert old['completion_id'] == original and 'completion_id' not in new
+    asyncio.run(run())

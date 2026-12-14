@@ -949,11 +949,23 @@ class MoveIn(BaseModel):
     col: int
 
 
+def _new_battle_identity():
+    # Allocation and insertion must remain on this process's event loop with
+    # no intervening await. The public invite code is not a completion identity.
+    for _ in range(8):
+        identity = uuid.uuid4()
+        rid = identity.hex[:6].upper()
+        if rid not in _battle_rooms:
+            return rid, str(identity)
+    raise HTTPException(status_code=503, detail="Unable to allocate battle; try again")
+
+
 @api.post("/battle/create")
 async def create_battle(user: dict = Depends(get_active_user)):
-    rid = uuid.uuid4().hex[:6].upper()
+    rid, completion_id = _new_battle_identity()
     room = {
         "id": rid,
+        "completion_id": completion_id,
         "host_id": user["id"],
         "host_name": _public_player_name(user, "Host"),
         "guest_id": None,
@@ -1234,9 +1246,10 @@ async def rematch_battle(room_id: str, user: dict = Depends(get_active_user)):
     if old.get("winner") == "guest":
         new_host_id, new_guest_id = new_guest_id, new_host_id
         new_host_name, new_guest_name = new_guest_name, new_host_name
-    rid = uuid.uuid4().hex[:6].upper()
+    rid, completion_id = _new_battle_identity()
     new_room = {
         "id": rid,
+        "completion_id": completion_id,
         "host_id": new_host_id,
         "host_name": new_host_name,
         "guest_id": new_guest_id,
