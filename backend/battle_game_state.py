@@ -2,8 +2,9 @@
 
 Stores only the server-owned game UUID and at most 42 column choices. Participant
 identity remains in battle_admissions, where deletion/cancellation is enforced.
-No client board/outcome is accepted and no XP is awarded. Route integration,
-completion materialization, retention and signed-device validation remain gates.
+No client board/outcome is accepted. Move persistence never awards; finalization
+uses immutable outcomes and duplicate-safe award receipts. Route integration,
+block cancellation, retention and signed-device validation remain gates.
 """
 from pymongo.errors import DuplicateKeyError
 if __package__:
@@ -53,8 +54,9 @@ async def _active_identity(admissions, users, completion_id, user_id):
         return None
     if user_id not in (journal['host_id'], journal['guest_id']):
         return None
-    for uid in (journal['host_id'], journal['guest_id']):
-        if await users.find_one({'id': uid, 'account_deletion_pending': {'$ne': True}}) is None:
+    for uid, other in ((journal['host_id'], journal['guest_id']), (journal['guest_id'], journal['host_id'])):
+        account = await users.find_one({'id': uid, 'account_deletion_pending': {'$ne': True}})
+        if account is None or other in (account.get('blocked_user_ids') or []):
             return None
     return journal
 
@@ -66,7 +68,7 @@ async def persist_battle_move(states, admissions, users, completion_id, user_id,
     authenticated principal. Conflicting/stale requests are never auto-rebased.
     Unknown acknowledgment propagates: explicit retry reads persisted history.
     Journal and state writes are NOT a transaction. Recheck admission/accounts
-    after writing; a deletion race may leave a non-personal move, but returns
+    after writing; a deletion/block race may leave a non-personal move, but returns
     inactive and never awards. Finalization must independently enforce its gates.
     """
     _validate_identity(user_id, completion_id, 1)

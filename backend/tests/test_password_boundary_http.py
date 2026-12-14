@@ -4671,3 +4671,56 @@ def test_battle_http_revision_rejects_stale_or_invalid_moves(server, monkeypatch
             duplicate = await client.post(url, headers=headers, json={'col': 0, 'expected_revision': 2})
             assert duplicate.status_code == 409 and room['moves'] == 3
     asyncio.run(run())
+
+
+@pytest.mark.parametrize('role', ['host', 'guest'])
+@pytest.mark.parametrize('phase', ['before_admission', 'during_admission', 'before_move', 'during_move'])
+def test_durable_battle_block_fences_admission_and_moves(server, role, phase):
+    from battle_admission import admit_battle
+    from battle_game_state import persist_battle_move, finalize_battle
+    async def run():
+        db, cid = server.db, str(uuid.uuid4())
+        await db.users.insert_many([{'id': uid, 'xp': 0} for uid in ('host', 'guest')])
+        other = 'guest' if role == 'host' else 'host'
+        async def block():
+            await db.users.update_one({'id': role}, {'$addToSet': {'blocked_user_ids': other}})
+        class Admissions:
+            def __getattr__(self, key): return getattr(db.battle_admissions, key)
+            async def update_one(self, query, update, *a, **k):
+                result = await db.battle_admissions.update_one(query, update, *a, **k)
+                if phase == 'during_admission' and update.get('$set', {}).get('status') == 'admitted':
+                    await block()
+                return result
+        class States:
+            def __getattr__(self, key): return getattr(db.battle_game_states, key)
+            async def update_one(self, query, update, *a, **k):
+                result = await db.battle_game_states.update_one(query, update, *a, **k)
+                if phase == 'during_move': await block()
+                return result
+        if phase == 'before_admission': await block()
+        result = await admit_battle(Admissions(), db.users, cid, 'host', 'guest', receipt_limit=1)
+        if 'admission' in phase:
+            assert result['status'] == 'blocked'
+            journal = await db.battle_admissions.find_one({'_id': cid})
+            if phase == 'before_admission':
+                assert journal is None
+                assert await db.users.count_documents({'battle_reward_receipts': {'$exists': True}}) == 0
+            else:
+                assert journal['status'] == 'cancelled'
+                # Unblocking cannot revive a permanently cancelled game identity.
+                await db.users.update_one({'id': role}, {'$set': {'blocked_user_ids': []}})
+                assert (await admit_battle(db.battle_admissions, db.users, cid, 'host', 'guest', receipt_limit=1))['status'] == 'cancelled'
+        else:
+            assert result['status'] == 'admitted'
+            if phase == 'before_move': await block()
+            moved = await persist_battle_move(States(), db.battle_admissions, db.users, cid, 'host', 0, 0)
+            assert moved['status'] == 'inactive'
+            stored = await db.battle_game_states.find_one({'_id': cid})
+            assert stored is None if phase == 'before_move' else stored['moves'] == [0]
+            # No new outcome may be materialized for a blocked relationship.
+            await db.battle_game_states.replace_one({'_id': cid}, {'_id': cid, 'version': 1, 'moves': [0, 1, 0, 1, 0, 1, 0]}, upsert=True)
+            result = await finalize_battle(db.battle_game_states, db.battle_admissions, db.battle_completions, db.users, cid, 'host', server.calculate_battle_reward, receipt_limit=1)
+            assert result['status'] == 'inactive'
+        assert await db.users.count_documents({'xp': 0}) == 2
+        assert await db.battle_completions.count_documents({}) == 0
+    asyncio.run(run())

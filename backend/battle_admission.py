@@ -33,6 +33,9 @@ async def admit_battle(admissions, users, completion_id, host_id, guest_id, *, r
                   for uid in (host_id, guest_id)]
         if not all(active):
             return result
+        if (guest_id in (active[0].get('blocked_user_ids') or [])
+                or host_id in (active[1].get('blocked_user_ids') or [])):
+            return {'status': 'blocked'}
         document = await admissions.find_one({'_id': completion_id})
         if document is None:
             try:
@@ -65,6 +68,15 @@ async def admit_battle(admissions, users, completion_id, host_id, guest_id, *, r
                 await admissions.update_one({'_id': completion_id, role + '_id': uid},
                     {'$set': {role + '_id': None, 'status': 'cancelled'}})
                 result = {'status': 'inactive'}
+        # A block can commit while reserving capacity or admitting the game.
+        # Preserve identities/slots as a replay fence; never silently re-admit.
+        current_players = [await users.find_one({'id': uid}) for uid in (host_id, guest_id)]
+        if all(current_players) and (
+                guest_id in (current_players[0].get('blocked_user_ids') or [])
+                or host_id in (current_players[1].get('blocked_user_ids') or [])):
+            await admissions.update_one({**identity, 'status': {'$in': ['admitting', 'admitted']}},
+                {'$set': {'status': 'cancelled'}})
+            result = {'status': 'blocked'}
     return result
 
 
