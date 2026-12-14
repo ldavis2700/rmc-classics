@@ -1039,6 +1039,8 @@ async def get_battle(room_id: str, user: dict = Depends(get_active_user)):
     room = _battle_rooms.get(room_id.upper())
     if not room:
         raise HTTPException(status_code=404, detail="Battle not found")
+    if user["id"] not in (room["host_id"], room.get("guest_id")):
+        raise HTTPException(status_code=403, detail="Not a player in this battle")
     return _public_room(room)
 
 

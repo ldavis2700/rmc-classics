@@ -4039,3 +4039,36 @@ def test_battle_http_rejects_noninteger_columns_without_mutation(server, monkeyp
             assert room['board'][5][0] == 1 and room['turn'] == 'guest'
             server.broadcast_battle_state.assert_awaited_once()
     asyncio.run(run())
+
+
+@pytest.mark.parametrize('status', ['waiting', 'playing', 'ended'])
+def test_battle_http_read_requires_membership(server, status):
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app), base_url='http://test') as client:
+            accounts = {}
+            for role in ('host', 'guest', 'outsider'):
+                response = await client.post('/api/auth/register', json=payload('private-room-fixture', role + '@example.com'))
+                assert response.status_code == 200
+                accounts[role] = response.json()
+            room = playing_room()
+            room.update(host_id=accounts['host']['user']['id'],
+                        guest_id=None if status == 'waiting' else accounts['guest']['user']['id'], status=status)
+            server._battle_rooms[room['id']] = room
+            before = deepcopy(room)
+            for role in ('host', 'guest', 'outsider'):
+                response = await client.get('/api/battle/' + room['id'].lower(),
+                    headers={'Authorization': 'Bearer ' + accounts[role]['token']})
+                allowed = role == 'host' or (role == 'guest' and status != 'waiting')
+                assert response.status_code == (200 if allowed else 403)
+                if allowed:
+                    assert response.json()['id'] == room['id']
+                else:
+                    assert response.json() == {'detail': 'Not a player in this battle'}
+                assert room == before
+            if status == 'waiting':
+                headers = {'Authorization': 'Bearer ' + accounts['guest']['token']}
+                joined = await client.post('/api/battle/' + room['id'] + '/join', headers=headers)
+                assert joined.status_code == 200
+                polled = await client.get('/api/battle/' + room['id'], headers=headers)
+                assert polled.status_code == 200 and polled.json()['guest_id'] == accounts['guest']['user']['id']
+    asyncio.run(run())
