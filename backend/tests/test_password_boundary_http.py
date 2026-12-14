@@ -4958,3 +4958,78 @@ def test_battle_finalization_rechecks_admission_after_history_read(server, role,
         assert await db.users.count_documents({'xp': 0}) == 2
         assert (await db.battle_admissions.find_one({'_id': cid}))['status'] == 'cancelled'
     asyncio.run(run())
+
+
+@pytest.mark.parametrize('first', ['cancelled', 'completed'])
+@pytest.mark.parametrize('failure', ['none', 'before_write', 'after_write'])
+def test_outcome_decision_orders_concurrency_and_unknown_ack(server, first, failure):
+    from pymongo.errors import AutoReconnect
+    from battle_outcome_decision import cancel_outcome, commit_outcome
+    async def run():
+        collection, cid = server.db.battle_outcome_decisions, str(uuid.uuid4())
+        history = [0, 1, 0, 1, 0, 1, 0]
+        entered, resume = asyncio.Event(), asyncio.Event()
+        class Delayed:
+            def __getattr__(self, key): return getattr(collection, key)
+            async def insert_one(self, document):
+                entered.set()
+                await asyncio.wait_for(resume.wait(), 5)
+                return await collection.insert_one(document)
+        class Interrupted:
+            def __getattr__(self, key): return getattr(collection, key)
+            async def insert_one(self, document):
+                if failure == 'before_write': raise AutoReconnect('synthetic before decision')
+                result = await collection.insert_one(document)
+                if failure == 'after_write': raise AutoReconnect('synthetic unknown decision ack')
+                return result
+        async def invoke(c, status):
+            return await cancel_outcome(c, cid) if status == 'cancelled' else await commit_outcome(c, cid, history)
+        other = 'completed' if first == 'cancelled' else 'cancelled'
+        loser = asyncio.create_task(invoke(Delayed(), other))
+        try:
+            await asyncio.wait_for(entered.wait(), 5)
+            if failure == 'none':
+                assert (await invoke(Interrupted(), first))['status'] == first
+            else:
+                with pytest.raises(AutoReconnect): await invoke(Interrupted(), first)
+        finally:
+            resume.set()
+        expected = other if failure == 'before_write' else first
+        assert (await asyncio.wait_for(loser, 5))['status'] == expected
+        saved = await collection.find_one({'_id': cid})
+        # Fresh collection handles recover only the stored decision. Repeated
+        # opposite requests must never overwrite the winner or change history.
+        for status in (first, other, first):
+            assert (await invoke(server.db['battle_outcome_decisions'], status))['status'] == expected
+            assert await collection.find_one({'_id': cid}) == saved
+        assert await collection.count_documents({}) == 1
+        assert await server.db.users.count_documents({}) == 0
+        assert await server.db.battle_completions.count_documents({}) == 0
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('case', ['conflict', 'corrupt', 'missing', 'unended', 'invalid_move'])
+def test_outcome_decision_rejects_unproven_results(server, case):
+    from battle_outcome_decision import cancel_outcome, commit_outcome
+    from pymongo.errors import DuplicateKeyError
+    async def run():
+        c, cid = server.db.battle_outcome_decisions, str(uuid.uuid4())
+        history = [0, 1, 0, 1, 0, 1, 0]
+        if case in ('unended', 'invalid_move'):
+            with pytest.raises(ValueError):
+                await commit_outcome(c, cid, [0] if case == 'unended' else [True])
+            assert await c.count_documents({}) == 0
+            return
+        if case == 'missing':
+            class Missing:
+                async def insert_one(self, document): raise DuplicateKeyError('synthetic missing receipt')
+                async def find_one(self, query): return None
+            assert (await cancel_outcome(Missing(), cid))['status'] == 'corrupt_decision'
+            return
+        await commit_outcome(c, cid, history)
+        if case == 'corrupt': await c.update_one({'_id': cid}, {'$set': {'winner': 'guest'}})
+        saved = await c.find_one({'_id': cid})
+        result = await commit_outcome(c, cid, [2, 3, 2, 3, 2, 3, 2])
+        assert result['status'] == ('identity_conflict' if case == 'conflict' else 'corrupt_decision')
+        assert await c.find_one({'_id': cid}) == saved
+    asyncio.run(run())

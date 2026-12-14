@@ -13,6 +13,8 @@ import motor.motor_asyncio
 import pytest
 
 from test_password_boundary_http import (
+    test_outcome_decision_orders_concurrency_and_unknown_ack,
+    test_outcome_decision_rejects_unproven_results,
     test_battle_finalization_rechecks_admission_after_history_read,
     test_durable_admission_remembers_block_after_late_insert,
     test_battle_safety_token_private_retry_stable_and_deleted,
@@ -357,3 +359,49 @@ asyncio.run(main())
     assert db.users.count_documents({'battle_reward_receipts': {'$exists': True}}) == 0
     assert db.users.count_documents({'xp': 0}) == 2
     assert db.battle_completions.count_documents({}) == 0
+
+
+@pytest.mark.parametrize('first', ['cancelled', 'completed'])
+def test_outcome_decision_survives_process_exit(server, first):
+    import json
+    import subprocess
+    import sys
+    uri, name = os.environ['RMC_TEST_MONGO_URL'], server.db.name
+    cid = str(uuid.uuid4())
+    child = r'''
+import asyncio, json, os, re, sys
+from motor.motor_asyncio import AsyncIOMotorClient
+from battle_outcome_decision import cancel_outcome, commit_outcome
+uri, name, cid, status, mode = sys.argv[1:]
+assert uri == 'mongodb://127.0.0.1:27017/?serverSelectionTimeoutMS=5000'
+assert re.fullmatch(r'rmc_deletion_test_[0-9a-f]{32}', name)
+async def main():
+    client = AsyncIOMotorClient(uri)
+    c = client[name].battle_outcome_decisions
+    class Interrupted:
+        def __getattr__(self, key): return getattr(c, key)
+        async def insert_one(self, document):
+            await c.insert_one(document)
+            os._exit(73)
+    selected = Interrupted() if mode == 'crash' else c
+    try:
+        result = await cancel_outcome(selected, cid) if status == 'cancelled' else await commit_outcome(selected, cid, [0,1,0,1,0,1,0])
+        print(json.dumps(result))
+    finally:
+        client.close()
+asyncio.run(main())
+'''
+    env = {'PATH': os.environ.get('PATH', ''), 'PYTHONPATH': str(Path(__file__).resolve().parents[1])}
+    def invoke(status, mode):
+        return subprocess.run([sys.executable, '-c', child, uri, name, cid, status, mode],
+            env=env, cwd=Path(__file__).parent, capture_output=True, text=True, timeout=30)
+    crashed = invoke(first, 'crash')
+    assert crashed.returncode == 73, crashed.stderr
+    c = server.db.client.delegate[name].battle_outcome_decisions
+    saved = c.find_one({'_id': cid})
+    for status in ('cancelled', 'completed', first):
+        recovered = invoke(status, 'recover')
+        assert recovered.returncode == 0, recovered.stderr
+        assert json.loads(recovered.stdout)['status'] == first
+        assert c.find_one({'_id': cid}) == saved
+    assert c.count_documents({}) == 1
