@@ -3843,23 +3843,32 @@ def test_completion_command_rejects_unsafe_invocation_before_io(server, monkeypa
     assert exc.value.code == 2
 
 
-def test_completion_command_executes_one_real_helper_batch(server, monkeypatch, capsys):
+def test_completion_command_executes_one_real_helper_batch(server, monkeypatch):
     import completion_cleanup_command as command
     ids = sorted(str(uuid.uuid4()) for _ in range(2))
-    async def seed():
+    owner_loop = []
+    class Client:
+        closed = False
+        def __getitem__(self, name):
+            # Mock Mongo does not enforce Motor's event-loop ownership.
+            assert asyncio.get_running_loop() is owner_loop[0]
+            return server.db
+        def close(self): self.closed = True
+    client = Client()
+    monkeypatch.setattr(command, 'AsyncIOMotorClient', lambda *a, **k: client)
+    async def run():
+        # The fixture's Motor client must remain on one loop for setup,
+        # command I/O and assertions. CLI parsing/exit codes are tested above.
+        owner_loop.append(asyncio.get_running_loop())
         for cid in ids:
             await server.db.battle_completions.insert_one({'_id': cid, 'version': 1,
                 'host_id': 'deleted', 'guest_id': None, 'winner': None})
-    asyncio.run(seed())
-    class Client:
-        def __getitem__(self, name): return server.db
-        def close(self): pass
-    monkeypatch.setattr(command, 'AsyncIOMotorClient', lambda *a, **k: Client())
-    assert command.main(['--execute', '--limit', '1']) == 0
-    async def verify():
+        result = await command.run_batch('mongodb://127.0.0.1:1', 'synthetic', 1)
+        assert result == {'status': 'checkpointed', 'checked': 1,
+                          'invalid': 0, 'pass_complete': False}
+        assert client.closed
         assert (await server.db.battle_completions.find_one({'_id': ids[0]}))['host_id'] is None
         assert (await server.db.battle_completions.find_one({'_id': ids[1]}))['host_id'] == 'deleted'
         state = await server.db.cleanup_checkpoints.find_one({})
         assert state['cursor'] == ids[0] and state['revision'] == 1
-    asyncio.run(verify())
-    assert ids[0] not in capsys.readouterr().out
+    asyncio.run(run())
