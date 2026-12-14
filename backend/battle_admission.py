@@ -1,15 +1,18 @@
 """Staged two-player admission journal; no HTTP route or worker invokes it.
 
 Caller supplies a trusted server-owned game UUID and authorized participants.
-No game starts here. Before live use, wire account deletion and reconciliation
-for this journal, cancellation/replay fencing, and durable gameplay/outcomes.
+No game starts here. Account deletion is wired; bounded reconciliation requires
+explicit authorized execution. Before live use, wire cancellation/replay fencing
+and durable gameplay/outcomes.
 Partial reservations are retained; this module never frees or prunes capacity.
 """
 from pymongo.errors import DuplicateKeyError
 if __package__:
     from .battle_reward_persistence import reserve_battle_reward, _validate_identity
+    from .battle_completion_recovery import _validate, _checkpoint_cleanup
 else:
     from battle_reward_persistence import reserve_battle_reward, _validate_identity
+    from battle_completion_recovery import _validate, _checkpoint_cleanup
 
 
 async def admit_battle(admissions, users, completion_id, host_id, guest_id, *, receipt_limit):
@@ -56,10 +59,69 @@ async def admit_battle(admissions, users, completion_id, host_id, guest_id, *, r
     finally:
         # Covers a late insert after account deletion and unknown insert ack.
         # A failed cleanup propagates; explicit same-ID retry reconciles it.
-        # Separate deletion/periodic reconciliation must be wired before live use.
+        # Account deletion and explicit bounded reconciliation cover later cleanup.
         for role, uid in (('host', host_id), ('guest', guest_id)):
             if await users.find_one({'id': uid, 'account_deletion_pending': {'$ne': True}}) is None:
                 await admissions.update_one({'_id': completion_id, role + '_id': uid},
                     {'$set': {role + '_id': None, 'status': 'cancelled'}})
                 result = {'status': 'inactive'}
     return result
+
+
+async def redact_admission_participant(admissions, user_id):
+    """Remove a deleted account reference and permanently cancel its admission.
+
+    Preserve the game identity, other participant and reservations: deleting a
+    journal or freeing slots without a replay fence could re-admit an old game.
+    """
+    for role in ('host', 'guest'):
+        await admissions.update_many({role + '_id': user_id},
+            {'$set': {role + '_id': None, 'status': 'cancelled'}})
+
+
+async def reconcile_admission_cleanup(admissions, users, *, limit, after_id=None):
+    """One bounded privacy batch, no reservations, awards or gameplay writes.
+
+    Revisit from None after each full pass to catch late random UUID inserts.
+    At most two account reads and two single-record writes per selected record.
+    Exceptions do not return a cursor; malformed records require repair.
+    """
+    if type(limit) is not int or not 1 <= limit <= 100:
+        raise ValueError('Cleanup batch limit must be between 1 and 100')
+    if after_id is not None:
+        _validate(after_id, 'cursor-host', 'cursor-guest', None)
+    query = {'_id': {'$gt': after_id}} if after_id is not None else {}
+    records = await admissions.find(query).sort('_id', 1).limit(limit + 1).to_list(length=limit + 1)
+    batch = records[:limit]
+    checked = invalid = 0
+    for document in batch:
+        _validate(document.get('_id'), 'cursor-host', 'cursor-guest', None)
+        if (set(document) != {'_id', 'version', 'host_id', 'guest_id', 'status'}
+                or type(document.get('version')) is not int or document['version'] != 1
+                or document['status'] not in ('admitting', 'admitted', 'cancelled')):
+            invalid += 1
+            continue
+        try:
+            _validate(document['_id'], document['host_id'], document['guest_id'], None,
+                      allow_redacted=document['status'] == 'cancelled')
+        except ValueError:
+            invalid += 1
+            continue
+        for role in ('host', 'guest'):
+            field = role + '_id'
+            uid = document[field]
+            if uid is not None and await users.find_one({
+                    'id': uid, 'account_deletion_pending': {'$ne': True}}) is None:
+                await admissions.update_one({'_id': document['_id'], field: uid},
+                    {'$set': {field: None, 'status': 'cancelled'}})
+        checked += 1
+    return {'checked': checked, 'invalid': invalid,
+            'next_cursor': batch[-1]['_id'] if len(records) > limit else None,
+            'pass_complete': len(records) <= limit}
+
+
+async def checkpoint_admission_cleanup(admissions, users, checkpoints, *, limit):
+    """Resume an independent, durable admission privacy cursor; no scheduler."""
+    return await _checkpoint_cleanup(admissions, users, checkpoints, limit=limit,
+        key='battle-admission-privacy-v1', reconcile=reconcile_admission_cleanup,
+        checkpoint_name='admission')

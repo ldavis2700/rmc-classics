@@ -13,6 +13,9 @@ import motor.motor_asyncio
 import pytest
 
 from test_password_boundary_http import (
+    test_admission_http_deletion_retry_and_late_insert_cleanup,
+    test_admission_cleanup_resumes_interruption_and_late_insert,
+    test_admission_cleanup_checkpoint_conflict_and_corruption,
     test_battle_admission_resumes_partial_capacity_without_new_identity,
     test_battle_admission_recovers_lost_acknowledgment,
     test_battle_admission_deletion_cancels_and_redacts,
@@ -122,7 +125,8 @@ def server(monkeypatch):
 
 
 @pytest.mark.parametrize('phase', ['cleanup_committed', 'checkpoint_before', 'checkpoint_committed'])
-def test_completion_cleanup_survives_process_exit(server, phase):
+@pytest.mark.parametrize('journal', ['completion', 'admission'])
+def test_completion_cleanup_survives_process_exit(server, phase, journal):
     """Real Mongo survives an exited interpreter; no in-memory substitute."""
     import json
     import subprocess
@@ -133,13 +137,16 @@ def test_completion_cleanup_survives_process_exit(server, phase):
     db = server.db.client.delegate[db_name]
     cid = str(uuid.uuid4())
     db.users.insert_one({'id': 'survivor', 'xp': 7})
-    db.battle_completions.insert_one({'_id': cid, 'version': 1,
-        'host_id': 'deleted', 'guest_id': 'survivor', 'winner': 'guest'})
+    collection = db['battle_' + ('completions' if journal == 'completion' else 'admissions')]
+    collection.insert_one({'_id': cid, 'version': 1,
+        'host_id': 'deleted', 'guest_id': 'survivor',
+        **({'winner': 'guest'} if journal == 'completion' else {'status': 'admitted'})})
     child = r'''
 import asyncio, json, os, re, sys
 from motor.motor_asyncio import AsyncIOMotorClient
 from battle_completion_recovery import checkpoint_completion_cleanup
-uri, name, phase = sys.argv[1:]
+from battle_admission import checkpoint_admission_cleanup
+uri, name, phase, journal = sys.argv[1:]
 assert uri == 'mongodb://127.0.0.1:27017/?serverSelectionTimeoutMS=5000'
 assert re.fullmatch(r'rmc_deletion_test_[0-9a-f]{32}', name)
 async def main():
@@ -153,8 +160,10 @@ async def main():
                 await self.collection.update_one(*args, **kwargs)
             os._exit(73)  # No finally, cached cursor, or graceful shutdown.
     try:
-        result = await checkpoint_completion_cleanup(
-            ExitAtWrite(db.battle_completions) if phase == 'cleanup_committed' else db.battle_completions,
+        cleanup = checkpoint_completion_cleanup if journal == 'completion' else checkpoint_admission_cleanup
+        collection = db['battle_' + ('completions' if journal == 'completion' else 'admissions')]
+        result = await cleanup(
+            ExitAtWrite(collection) if phase == 'cleanup_committed' else collection,
             db.users,
             ExitAtWrite(db.cleanup_checkpoints) if phase.startswith('checkpoint_') else db.cleanup_checkpoints,
             limit=1)
@@ -167,21 +176,23 @@ asyncio.run(main())
     env = {'PATH': os.environ.get('PATH', ''),
            'PYTHONPATH': str(Path(__file__).resolve().parents[1])}
     def invoke(mode):
-        return subprocess.run([sys.executable, '-c', child, uri, db_name, mode],
+        return subprocess.run([sys.executable, '-c', child, uri, db_name, mode, journal],
             env=env, cwd=Path(__file__).parent, capture_output=True, text=True, timeout=30)
     interrupted = invoke(phase)
     assert interrupted.returncode == 73, interrupted.stderr
     checkpoint = db.cleanup_checkpoints.find_one({})
     assert checkpoint['revision'] == (1 if phase == 'checkpoint_committed' else 0)
     assert checkpoint['cursor'] is None
-    doc = db.battle_completions.find_one({'_id': cid})
+    doc = collection.find_one({'_id': cid})
     assert doc['host_id'] is None  # Committed cleanup survives abrupt exit.
     assert doc['guest_id'] == 'survivor'
+    if journal == 'admission':
+        assert doc['status'] == 'cancelled'
     resumed = invoke('resume')
     assert resumed.returncode == 0, resumed.stderr
     result = json.loads(resumed.stdout)
     assert result['status'] == 'checkpointed' and result['pass_complete']
     assert db.cleanup_checkpoints.find_one({})['revision'] == checkpoint['revision'] + 1
-    assert db.battle_completions.find_one({'_id': cid}) == doc
+    assert collection.find_one({'_id': cid}) == doc
     assert db.users.find_one({'id': 'survivor'})['xp'] == 7
     assert db.users.count_documents({}) == 1

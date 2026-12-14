@@ -3843,7 +3843,8 @@ def test_completion_command_rejects_unsafe_invocation_before_io(server, monkeypa
     assert exc.value.code == 2
 
 
-def test_completion_command_executes_one_real_helper_batch(server, monkeypatch):
+@pytest.mark.parametrize('journal', ['completion', 'admission'])
+def test_completion_command_executes_one_real_helper_batch(server, monkeypatch, journal):
     import completion_cleanup_command as command
     ids = sorted(str(uuid.uuid4()) for _ in range(2))
     owner_loop = []
@@ -3860,17 +3861,20 @@ def test_completion_command_executes_one_real_helper_batch(server, monkeypatch):
         # The fixture's Motor client must remain on one loop for setup,
         # command I/O and assertions. CLI parsing/exit codes are tested above.
         owner_loop.append(asyncio.get_running_loop())
+        collection = server.db['battle_' + ('completions' if journal == 'completion' else 'admissions')]
         for cid in ids:
-            await server.db.battle_completions.insert_one({'_id': cid, 'version': 1,
-                'host_id': 'deleted', 'guest_id': None, 'winner': None})
-        result = await command.run_batch('mongodb://127.0.0.1:1', 'synthetic', 1)
+            await collection.insert_one({'_id': cid, 'version': 1,
+                'host_id': 'deleted', 'guest_id': None,
+                **({'winner': None} if journal == 'completion' else {'status': 'cancelled'})})
+        result = await command.run_batch('mongodb://127.0.0.1:1', 'synthetic', 1, journal)
         assert result == {'status': 'checkpointed', 'checked': 1,
                           'invalid': 0, 'pass_complete': False}
         assert client.closed
-        assert (await server.db.battle_completions.find_one({'_id': ids[0]}))['host_id'] is None
-        assert (await server.db.battle_completions.find_one({'_id': ids[1]}))['host_id'] == 'deleted'
+        assert (await collection.find_one({'_id': ids[0]}))['host_id'] is None
+        assert (await collection.find_one({'_id': ids[1]}))['host_id'] == 'deleted'
         state = await server.db.cleanup_checkpoints.find_one({})
         assert state['cursor'] == ids[0] and state['revision'] == 1
+        assert state['_id'] == 'battle-' + journal + '-privacy-v1'
     asyncio.run(run())
 
 
@@ -4264,4 +4268,126 @@ def test_battle_admission_concurrent_identity_conflict(server):
         loser = 'guest-two' if saved['guest_id'] == 'guest-one' else 'guest-one'
         assert 'battle_reward_receipts' not in await users.find_one({'id': loser})
         assert await journal.count_documents({}) == 1
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('role', ['host', 'guest'])
+@pytest.mark.parametrize('lost_ack', [False, True])
+def test_admission_http_deletion_retry_and_late_insert_cleanup(server, monkeypatch, role, lost_ack):
+    from battle_admission import admit_battle, checkpoint_admission_cleanup
+    async def run():
+        await server.startup()
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app), base_url='http://test') as client:
+            response = await client.post('/api/auth/register', json=payload('admission-delete-fixture'))
+            assert response.status_code == 200
+            account, db = response.json(), server.db
+            uid = account['user']['id']
+            await db.users.insert_one({'id': 'survivor', 'xp': 17})
+            host, guest = (uid, 'survivor') if role == 'host' else ('survivor', uid)
+            cid = str(uuid.uuid4())
+            assert (await admit_battle(db.battle_admissions, db.users, cid, host, guest, receipt_limit=2))['status'] == 'admitted'
+            survivor_before = await db.users.find_one({'id': 'survivor'})
+            failed = False
+            class Admissions:
+                def __getattr__(self, name): return getattr(db.battle_admissions, name)
+                async def update_many(self, *args, **kwargs):
+                    nonlocal failed
+                    if not failed and role + '_id' in args[0]:
+                        failed = True
+                        if lost_ack:
+                            await db.battle_admissions.update_many(*args, **kwargs)
+                        raise RuntimeError('synthetic admission cleanup interruption')
+                    return await db.battle_admissions.update_many(*args, **kwargs)
+            class Database:
+                def __getattr__(self, name):
+                    return Admissions() if name == 'battle_admissions' else getattr(db, name)
+            monkeypatch.setattr(server, 'db', Database())
+            async def delete():
+                return await client.request('DELETE', '/api/auth/account',
+                    headers={'Authorization': 'Bearer ' + account['token']},
+                    json={'password': 'admission-delete-fixture'})
+            with pytest.raises(RuntimeError, match='admission cleanup interruption'):
+                await delete()
+            assert (await db.users.find_one({'id': uid}))['account_deletion_pending'] is True
+            assert (await delete()).status_code == 200
+            assert await db.users.find_one({'id': uid}) is None
+            stored = await db.battle_admissions.find_one({'_id': cid})
+            assert stored[role + '_id'] is None and stored['status'] == 'cancelled'
+            survivor_role = 'guest' if role == 'host' else 'host'
+            assert stored[survivor_role + '_id'] == 'survivor'
+            # Simulate a process that exits immediately after a late insert,
+            # bypassing admit_battle's finally. No original request is resumed.
+            late = str(uuid.uuid4())
+            await db.battle_admissions.insert_one({'_id': late, 'version': 1,
+                'host_id': host, 'guest_id': guest, 'status': 'admitting'})
+            result = await checkpoint_admission_cleanup(db.battle_admissions, db.users, db.cleanup_checkpoints, limit=2)
+            assert result['status'] == 'checkpointed' and result['pass_complete']
+            assert await db.battle_admissions.count_documents({role + '_id': uid}) == 0
+            assert await db.battle_admissions.count_documents({'status': 'cancelled'}) == 2
+            assert (await admit_battle(db.battle_admissions, db.users, cid, host, guest, receipt_limit=2))['status'] == 'inactive'
+            assert await db.users.find_one({'id': 'survivor'}) == survivor_before
+            assert await db.users.count_documents({}) == 1
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('failure', ['cleanup_ack', 'before_checkpoint', 'checkpoint_ack'])
+def test_admission_cleanup_resumes_interruption_and_late_insert(server, failure):
+    from battle_admission import checkpoint_admission_cleanup
+    async def run():
+        c, users, states = server.db.battle_admissions, server.db.users, server.db.cleanup_checkpoints
+        ids = sorted(str(uuid.uuid4()) for _ in range(3))
+        survivor = {'id': 'survivor', 'xp': 11, 'battle_reward_receipts': {ids[1]: {
+            'version': 1, 'completion_id': ids[1], 'status': 'reserved'}}}
+        await users.insert_one(survivor.copy())
+        original = await users.find_one({'id': 'survivor'})
+        for cid in ids[1:]:
+            await c.insert_one({'_id': cid, 'version': 1, 'host_id': 'gone',
+                               'guest_id': 'survivor', 'status': 'admitting'})
+        class Interrupted:
+            def __init__(self, collection, phase): self.collection, self.phase = collection, phase
+            def __getattr__(self, name): return getattr(self.collection, name)
+            async def update_one(self, *args, **kwargs):
+                if self.phase != 'before_checkpoint':
+                    await self.collection.update_one(*args, **kwargs)
+                raise RuntimeError('synthetic interruption')
+        with pytest.raises(RuntimeError, match='synthetic interruption'):
+            await checkpoint_admission_cleanup(
+                Interrupted(c, failure) if failure == 'cleanup_ack' else c, users,
+                states if failure == 'cleanup_ack' else Interrupted(states, failure), limit=1)
+        state = await states.find_one({'_id': 'battle-admission-privacy-v1'})
+        assert state['revision'] == (1 if failure == 'checkpoint_ack' else 0)
+        assert (await c.find_one({'_id': ids[2]}))['host_id'] == 'gone'  # look-ahead untouched
+        result = await checkpoint_admission_cleanup(c, users, states, limit=1)
+        if not result['pass_complete']:
+            result = await checkpoint_admission_cleanup(c, users, states, limit=1)
+        assert result['pass_complete']
+        # A late UUID behind the previous cursor is found on the next pass.
+        await c.insert_one({'_id': ids[0], 'version': 1, 'host_id': 'gone',
+                           'guest_id': 'survivor', 'status': 'admitted'})
+        assert (await checkpoint_admission_cleanup(c, users, states, limit=1))['checked'] == 1
+        assert (await c.find_one({'_id': ids[0]}))['status'] == 'cancelled'
+        assert await c.count_documents({'host_id': None, 'status': 'cancelled'}) == 3
+        assert await users.find_one({'id': 'survivor'}) == original
+        assert await states.count_documents({'_id': 'battle-completion-privacy-v1'}) == 0
+    asyncio.run(run())
+
+
+def test_admission_cleanup_checkpoint_conflict_and_corruption(server):
+    from battle_admission import checkpoint_admission_cleanup
+    async def run():
+        c, users, states = server.db.battle_admissions, server.db.users, server.db.cleanup_checkpoints
+        cid = str(uuid.uuid4())
+        await c.insert_one({'_id': cid, 'version': 1, 'host_id': 'gone', 'guest_id': 'gone-too', 'status': 'admitted'})
+        class Competing:
+            def __getattr__(self, name): return getattr(states, name)
+            async def update_one(self, *args, **kwargs):
+                assert (await checkpoint_admission_cleanup(c, users, states, limit=1))['status'] == 'checkpointed'
+                return await states.update_one(*args, **kwargs)
+        assert (await checkpoint_admission_cleanup(c, users, Competing(), limit=1))['status'] == 'checkpoint_conflict'
+        before = await states.find_one({'_id': 'battle-admission-privacy-v1'})
+        assert before['revision'] == 1 and before['cursor'] is None
+        await c.update_one({'_id': cid}, {'$set': {'status': 'unexpected'}})
+        result = await checkpoint_admission_cleanup(c, users, states, limit=1)
+        assert result['status'] == 'blocked_corrupt_records' and result['invalid'] == 1
+        assert await states.find_one({'_id': before['_id']}) == before
     asyncio.run(run())

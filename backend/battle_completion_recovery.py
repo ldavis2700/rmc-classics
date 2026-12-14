@@ -174,7 +174,15 @@ async def checkpoint_completion_cleanup(completions, users, checkpoints, *, limi
     """
     if type(limit) is not int or not 1 <= limit <= 100:
         raise ValueError('Cleanup batch limit must be between 1 and 100')
-    key = 'battle-completion-privacy-v1'
+    return await _checkpoint_cleanup(completions, users, checkpoints, limit=limit,
+        key='battle-completion-privacy-v1', reconcile=reconcile_completion_cleanup,
+        checkpoint_name='completion')
+
+
+async def _checkpoint_cleanup(records, users, checkpoints, *, limit, key, reconcile, checkpoint_name):
+    # Shared revision/CAS protocol; each journal owns an independent cursor.
+    if type(limit) is not int or not 1 <= limit <= 100:
+        raise ValueError('Cleanup batch limit must be between 1 and 100')
     state = await checkpoints.find_one({'_id': key})
     if state is None:
         try:
@@ -187,9 +195,8 @@ async def checkpoint_completion_cleanup(completions, users, checkpoints, *, limi
             or set(state) != {'_id', 'version', 'revision', 'cursor'}
             or type(state['version']) is not int or state['version'] != 1
             or type(state['revision']) is not int or state['revision'] < 0):
-        raise ValueError('Corrupt completion cleanup checkpoint')
-    result = await reconcile_completion_cleanup(
-        completions, users, limit=limit, after_id=state['cursor'])
+        raise ValueError(f'Corrupt {checkpoint_name} cleanup checkpoint')
+    result = await reconcile(records, users, limit=limit, after_id=state['cursor'])
     if result['invalid']:
         # Do not silently move past malformed records requiring repair.
         return {'status': 'blocked_corrupt_records', **result}

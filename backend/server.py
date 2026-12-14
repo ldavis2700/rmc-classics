@@ -26,11 +26,13 @@ from pydantic import BaseModel, EmailStr, Field, ConfigDict, StrictInt
 
 try:
     from .battle_completion_recovery import redact_completion_participant
+    from .battle_admission import redact_admission_participant
     from .block_audit_recovery import retain_block_audit_once
     from .game_tables import mount_table_routes
     from .release_identity import backend_source_fingerprint
 except ImportError:
     from battle_completion_recovery import redact_completion_participant
+    from battle_admission import redact_admission_participant
     from block_audit_recovery import retain_block_audit_once
     from game_tables import mount_table_routes
     from release_identity import backend_source_fingerprint
@@ -521,6 +523,7 @@ async def delete_account(body: AccountDeletionIn, user: dict = Depends(get_curre
     await db.game_events.delete_many({"user_id": uid})
     await db.game_tables.delete_many({"participant_ids": uid})
     await redact_completion_participant(db.battle_completions, uid)
+    await redact_admission_participant(db.battle_admissions, uid)
     await db.safety_reports.update_many(
         {"reporter_user_id": uid},
         {"$set": {
