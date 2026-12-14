@@ -5097,3 +5097,93 @@ def test_finalization_terminal_decision_controls_awards(server, role, phase):
                 if phase != 'cancel_first': assert account['total_plays'] == 1
         assert await db.battle_completions.count_documents({}) == (0 if phase == 'cancel_first' else 1)
     asyncio.run(run())
+
+
+@pytest.mark.parametrize('ack', ['normal', 'before', 'after'])
+def test_durable_room_binding_collision_and_retry(server, ack):
+    from battle_room_identity import bind_battle_room
+    from pymongo.errors import AutoReconnect
+    async def run():
+        bindings = server.db.battle_room_bindings
+        cid = 'abcdef00-0000-4000-8000-000000000001'
+        other = 'abcdef00-0000-4000-8000-000000000002'
+        class Interrupted:
+            async def insert_one(self, doc):
+                if ack == 'before':
+                    raise AutoReconnect('synthetic before write')
+                await bindings.insert_one(doc)
+                raise AutoReconnect('synthetic lost acknowledgment')
+        if ack != 'normal':
+            with pytest.raises(AutoReconnect):
+                await bind_battle_room(Interrupted(), cid)
+        result = await bind_battle_room(bindings, cid)
+        assert result == {'status': 'bound', 'room_id': 'ABCDEF', 'replayed': ack == 'after'}
+        snapshot = await bindings.find_one({'_id': 'ABCDEF'})
+        assert (await bind_battle_room(bindings, cid))['replayed'] is True
+        assert await bind_battle_room(bindings, other) == {'status': 'collision'}
+        assert await bindings.find_one({'_id': 'ABCDEF'}) == snapshot
+        assert await bindings.count_documents({}) == 1
+        assert await server.db.battle_admissions.count_documents({}) == 0
+        assert await server.db.battle_completions.count_documents({}) == 0
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('gate', ['active', 'stranger', 'missing', 'cancelled', 'deleted', 'pending', 'blocked', 'token_changed', 'corrupt'])
+def test_durable_room_resolution_requires_current_membership(server, gate):
+    from battle_room_identity import bind_battle_room, resolve_battle_room
+    from battle_admission import safety_token_key
+    async def run():
+        db = server.db
+        cid = 'abcdef00-0000-4000-8000-000000000001'
+        await bind_battle_room(db.battle_room_bindings, cid)
+        await db.users.insert_many([{'id': 'host'}, {'id': 'guest'}])
+        await db.battle_admissions.insert_one({'_id': cid, 'version': 1, 'host_id': 'host', 'guest_id': 'guest', 'status': 'admitted'})
+        uid = 'stranger' if gate == 'stranger' else 'guest'
+        if gate == 'missing':
+            await db.battle_admissions.delete_one({'_id': cid})
+        elif gate == 'cancelled':
+            await db.battle_admissions.update_one({'_id': cid}, {'$set': {'status': 'cancelled'}})
+        elif gate == 'deleted':
+            await db.users.delete_one({'id': 'host'})
+        elif gate == 'pending':
+            await db.users.update_one({'id': 'host'}, {'$set': {'account_deletion_pending': True}})
+        elif gate == 'blocked':
+            await db.users.update_one({'id': 'host'}, {'$set': {'blocked_user_ids': ['guest']}})
+        elif gate == 'token_changed':
+            await db.users.update_one({'id': 'host'}, {'$set': {'battle_safety_tokens': {safety_token_key('guest'): str(uuid.uuid4())}}})
+        elif gate == 'corrupt':
+            await db.battle_room_bindings.update_one({'_id': 'ABCDEF'}, {'$set': {'version': True}})
+        result = await resolve_battle_room(db.battle_room_bindings, db.battle_admissions, db.users, 'abcdef', uid)
+        assert result == ({'status': 'resolved', 'completion_id': cid} if gate == 'active' else {'status': 'unavailable'})
+        if gate == 'corrupt':
+            assert await bind_battle_room(db.battle_room_bindings, cid) == {'status': 'corrupt_binding'}
+        assert await db.battle_completions.count_documents({}) == 0
+        assert await db.battle_room_bindings.count_documents({}) == 1
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('cid', [None, 1, '', 'ABCDEF00-0000-4000-8000-000000000001', 'abcdef00-0000-1000-8000-000000000001'])
+def test_durable_room_binding_rejects_noncanonical_identity(server, cid):
+    from battle_room_identity import bind_battle_room
+    async def run():
+        with pytest.raises((ValueError, TypeError)):
+            await bind_battle_room(server.db.battle_room_bindings, cid)
+        assert await server.db.battle_room_bindings.count_documents({}) == 0
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('collision', [False, True])
+def test_durable_room_binding_concurrent_allocators(server, collision):
+    from battle_room_identity import bind_battle_room
+    async def run():
+        bindings = server.db.battle_room_bindings
+        first = 'abcdef00-0000-4000-8000-000000000001'
+        second = 'abcdef00-0000-4000-8000-000000000002' if collision else first
+        results = await asyncio.gather(*(bind_battle_room(bindings, cid) for cid in [first, second] * 4))
+        assert sum(r.get('replayed') is False for r in results) == 1
+        assert sum(r['status'] == 'collision' for r in results) == (4 if collision else 0)
+        assert await bindings.count_documents({}) == 1
+        stored = await bindings.find_one({'_id': 'ABCDEF'})
+        assert stored['completion_id'] in (first, second)
+        assert set(stored) == {'_id', 'version', 'completion_id'}
+    asyncio.run(run())

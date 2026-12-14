@@ -13,6 +13,10 @@ import motor.motor_asyncio
 import pytest
 
 from test_password_boundary_http import (
+    test_durable_room_binding_collision_and_retry,
+    test_durable_room_resolution_requires_current_membership,
+    test_durable_room_binding_rejects_noncanonical_identity,
+    test_durable_room_binding_concurrent_allocators,
     test_finalization_terminal_decision_controls_awards,
     test_outcome_decision_orders_concurrency_and_unknown_ack,
     test_outcome_decision_rejects_unproven_results,
