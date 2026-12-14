@@ -4163,3 +4163,105 @@ def test_reward_reservation_rejects_corrupt_slot(server, stored):
         assert (await reserve_battle_reward(server.db.users, 'corrupt-reservation', cid, receipt_limit=1))['status'] == 'corrupt_receipts'
         assert await server.db.users.find_one({'id': 'corrupt-reservation'}) == before
     asyncio.run(run())
+
+
+def test_battle_admission_resumes_partial_capacity_without_new_identity(server):
+    from battle_admission import admit_battle
+    async def run():
+        users, journal, cid = server.db.users, server.db.battle_admissions, str(uuid.uuid4())
+        await users.insert_many([{'id': 'admit-host', 'xp': 0}, {'id': 'admit-guest', 'xp': 0, 'battle_reward_receipts': {str(uuid.uuid4()): {}}}])
+        result = await admit_battle(journal, users, cid, 'admit-host', 'admit-guest', receipt_limit=1)
+        assert result == {'status': 'incomplete', 'reason': 'capacity'}
+        assert (await journal.find_one({'_id': cid}))['status'] == 'admitting'
+        host_before = await users.find_one({'id': 'admit-host'})
+        assert len(host_before['battle_reward_receipts']) == 1 and host_before['xp'] == 0
+        # Explicit capacity increase in synthetic test; no reservation pruning.
+        assert await admit_battle(journal, users, cid, 'admit-host', 'admit-guest', receipt_limit=2) == {'status': 'admitted'}
+        assert await admit_battle(journal, users, cid, 'admit-host', 'admit-guest', receipt_limit=2) == {'status': 'admitted'}
+        assert await users.find_one({'id': 'admit-host'}) == host_before
+        assert await journal.count_documents({}) == 1
+        await users.insert_one({'id': 'different-guest'})
+        assert await admit_battle(journal, users, cid, 'admit-host', 'different-guest', receipt_limit=2) == {'status': 'identity_conflict'}
+        assert 'battle_reward_receipts' not in await users.find_one({'id': 'different-guest'})
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('phase', ['journal_insert', 'guest_reservation', 'admitted_write'])
+def test_battle_admission_recovers_lost_acknowledgment(server, monkeypatch, phase):
+    from battle_admission import admit_battle
+    async def run():
+        users, journal, cid = server.db.users, server.db.battle_admissions, str(uuid.uuid4())
+        await users.insert_many([{'id': 'ack-host', 'xp': 0}, {'id': 'ack-guest', 'xp': 0}])
+        class Journal:
+            async def find_one(self, *a, **k): return await journal.find_one(*a, **k)
+            async def insert_one(self, *a, **k):
+                result = await journal.insert_one(*a, **k)
+                if phase == 'journal_insert': raise RuntimeError('synthetic lost ack')
+                return result
+            async def update_one(self, *a, **k):
+                result = await journal.update_one(*a, **k)
+                if phase == 'admitted_write': raise RuntimeError('synthetic lost ack')
+                return result
+        async def interleave(query, update, *a, **k):
+            result = await users.update_one(query, update, *a, **k)
+            if phase == 'guest_reservation' and query.get('id') == 'ack-guest':
+                raise RuntimeError('synthetic lost ack')
+            return result
+        install_score_update_hook(server, monkeypatch, interleave)
+        with pytest.raises(RuntimeError, match='lost ack'):
+            await admit_battle(Journal(), server.db.users, cid, 'ack-host', 'ack-guest', receipt_limit=1)
+        assert await admit_battle(journal, users, cid, 'ack-host', 'ack-guest', receipt_limit=1) == {'status': 'admitted'}
+        assert await journal.count_documents({}) == 1
+        for uid in ('ack-host', 'ack-guest'):
+            saved = await users.find_one({'id': uid})
+            assert saved['xp'] == 0 and list(saved['battle_reward_receipts']) == [cid]
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('phase', ['insert', 'admitted'])
+def test_battle_admission_deletion_cancels_and_redacts(server, phase):
+    from battle_admission import admit_battle
+    async def run():
+        users, journal, cid = server.db.users, server.db.battle_admissions, str(uuid.uuid4())
+        await users.insert_many([{'id': 'delete-host', 'xp': 0}, {'id': 'keep-guest', 'xp': 0}])
+        class Journal:
+            async def find_one(self, *a, **k): return await journal.find_one(*a, **k)
+            async def insert_one(self, *a, **k):
+                if phase == 'insert': await users.delete_one({'id': 'delete-host'})
+                return await journal.insert_one(*a, **k)
+            async def update_one(self, query, update, *a, **k):
+                if phase == 'admitted' and update.get('$set', {}).get('status') == 'admitted':
+                    await users.delete_one({'id': 'delete-host'})
+                return await journal.update_one(query, update, *a, **k)
+        result = await admit_battle(Journal(), users, cid, 'delete-host', 'keep-guest', receipt_limit=1)
+        assert result['status'] != 'admitted'
+        saved = await journal.find_one({'_id': cid})
+        assert saved['host_id'] is None and saved['guest_id'] == 'keep-guest' and saved['status'] == 'cancelled'
+        assert await users.find_one({'id': 'delete-host'}) is None
+        assert (await users.find_one({'id': 'keep-guest'}))['xp'] == 0
+        assert (await admit_battle(journal, users, cid, 'delete-host', 'keep-guest', receipt_limit=1))['status'] == 'inactive'
+    asyncio.run(run())
+
+
+def test_battle_admission_concurrent_identity_conflict(server):
+    from battle_admission import admit_battle
+    async def run():
+        users, journal, cid = server.db.users, server.db.battle_admissions, str(uuid.uuid4())
+        await users.insert_many([{'id': uid} for uid in ('shared-host', 'guest-one', 'guest-two')])
+        arrivals, release = 0, asyncio.Event()
+        class Journal:
+            async def find_one(self, *a, **k): return await journal.find_one(*a, **k)
+            async def update_one(self, *a, **k): return await journal.update_one(*a, **k)
+            async def insert_one(self, *a, **k):
+                nonlocal arrivals
+                arrivals += 1
+                if arrivals == 2: release.set()
+                await asyncio.wait_for(release.wait(), 2)
+                return await journal.insert_one(*a, **k)
+        results = await asyncio.gather(*[admit_battle(Journal(), users, cid, 'shared-host', uid, receipt_limit=1) for uid in ('guest-one', 'guest-two')])
+        assert sorted(r['status'] for r in results) == ['admitted', 'identity_conflict']
+        saved = await journal.find_one({'_id': cid})
+        loser = 'guest-two' if saved['guest_id'] == 'guest-one' else 'guest-one'
+        assert 'battle_reward_receipts' not in await users.find_one({'id': loser})
+        assert await journal.count_documents({}) == 1
+    asyncio.run(run())

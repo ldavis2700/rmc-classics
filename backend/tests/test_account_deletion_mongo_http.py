@@ -13,6 +13,10 @@ import motor.motor_asyncio
 import pytest
 
 from test_password_boundary_http import (
+    test_battle_admission_resumes_partial_capacity_without_new_identity,
+    test_battle_admission_recovers_lost_acknowledgment,
+    test_battle_admission_deletion_cancels_and_redacts,
+    test_battle_admission_concurrent_identity_conflict,
     test_reward_reservation_preserves_capacity_through_award,
     test_reward_reservation_concurrent_admission_is_bounded,
     test_reward_reservation_interruption_is_safe,
