@@ -202,3 +202,96 @@ asyncio.run(main())
     assert collection.find_one({'_id': cid}) == doc
     assert db.users.find_one({'id': 'survivor'})['xp'] == 7
     assert db.users.count_documents({}) == 1
+
+
+@pytest.mark.parametrize('phase', ['outcome_committed', 'host_committed', 'guest_committed'])
+@pytest.mark.parametrize('delete_host', [False, True])
+def test_battle_finalization_survives_process_exit(server, phase, delete_host):
+    """Abrupt exit after a real committed write, then recover in fresh processes."""
+    import json
+    import subprocess
+    import sys
+
+    uri, name = os.environ['RMC_TEST_MONGO_URL'], server.db.name
+    db = server.db.client.delegate[name]
+    cid = str(uuid.uuid4())
+    reservation = {'version': 1, 'completion_id': cid, 'status': 'reserved'}
+    db.users.insert_many([{'id': uid, 'xp': 0, 'battle_reward_receipts': {cid: reservation}}
+                          for uid in ('host', 'guest')])
+    db.battle_admissions.insert_one({'_id': cid, 'version': 1, 'host_id': 'host',
+                                    'guest_id': 'guest', 'status': 'admitted'})
+    history = {'_id': cid, 'version': 1, 'moves': [0, 1, 0, 1, 0, 1, 0]}
+    db.battle_game_states.insert_one(history.copy())
+    child = r'''
+import asyncio, json, os, re, sys
+import dotenv
+dotenv.load_dotenv = lambda *a, **k: False
+from motor.motor_asyncio import AsyncIOMotorClient
+from battle_game_state import finalize_battle
+from server import calculate_battle_reward
+uri, name, cid, phase = sys.argv[1:]
+assert uri == 'mongodb://127.0.0.1:27017/?serverSelectionTimeoutMS=5000'
+assert re.fullmatch(r'rmc_deletion_test_[0-9a-f]{32}', name)
+async def main():
+    client = AsyncIOMotorClient(uri)
+    db = client[name]
+    class Outcomes:
+        def __getattr__(self, key): return getattr(db.battle_completions, key)
+        async def insert_one(self, document):
+            result = await db.battle_completions.insert_one(document)
+            if phase == 'outcome_committed': os._exit(73)
+            return result
+    class Users:
+        def __getattr__(self, key): return getattr(db.users, key)
+        async def update_one(self, query, update, *a, **k):
+            result = await db.users.update_one(query, update, *a, **k)
+            if 'xp' in update.get('$set', {}) and phase == query.get('id', '') + '_committed':
+                os._exit(73)  # No finally or graceful shutdown after committed award.
+            return result
+    try:
+        result = await finalize_battle(db.battle_game_states, db.battle_admissions,
+            Outcomes(), Users(), cid, 'guest', calculate_battle_reward, receipt_limit=1)
+        print(json.dumps(result))
+    finally:
+        client.close()
+asyncio.run(main())
+'''
+    # Only disposable synthetic connection/configuration enters the interpreter.
+    env = {'PATH': os.environ.get('PATH', ''),
+           'PYTHONPATH': str(Path(__file__).resolve().parents[1]),
+           'MONGO_URL': uri, 'DB_NAME': name,
+           'JWT_SECRET': 'isolated-process-exit-test-not-a-real-secret'}
+    def invoke(mode):
+        return subprocess.run([sys.executable, '-c', child, uri, name, cid, mode],
+            env=env, cwd=Path(__file__).parent, capture_output=True, text=True, timeout=30)
+    exited = invoke(phase)
+    assert exited.returncode == 73, exited.stderr
+    assert db.battle_completions.find_one({'_id': cid})['winner'] == 'host'
+    assert db.users.find_one({'id': 'host'})['xp'] == (0 if phase == 'outcome_committed' else 30)
+    assert db.users.find_one({'id': 'guest'})['xp'] == (5 if phase == 'guest_committed' else 0)
+    if delete_host:
+        # Model already-completed deletion between processes. Actual deletion
+        # route/races are covered by the imported HTTP acceptance scenarios.
+        db.users.delete_one({'id': 'host'})
+        db.battle_completions.update_one({'_id': cid}, {'$set': {'host_id': None}})
+        db.battle_admissions.update_one({'_id': cid}, {'$set': {'host_id': None, 'status': 'cancelled'}})
+    resumed = invoke('resume')
+    assert resumed.returncode == 0, resumed.stderr
+    assert json.loads(resumed.stdout)['status'] == 'resolved'
+    guest = db.users.find_one({'id': 'guest'})
+    assert guest['xp'] == 5 and guest['total_plays'] == 1
+    assert guest['battle_reward_receipts'][cid]['won'] is False
+    host = db.users.find_one({'id': 'host'})
+    if delete_host:
+        assert host is None
+        assert db.battle_completions.find_one({'_id': cid})['host_id'] is None
+    else:
+        assert host['xp'] == 30 and host['total_plays'] == 1 and host['total_wins'] == 1
+        assert host['battle_reward_receipts'][cid]['won'] is True
+    replayed = invoke('resume')
+    assert replayed.returncode == 0, replayed.stderr
+    assert json.loads(replayed.stdout)['status'] == 'resolved'
+    assert db.users.find_one({'id': 'host'}) == host
+    assert db.users.find_one({'id': 'guest'}) == guest
+    assert db.battle_completions.count_documents({}) == 1
+    assert db.battle_game_states.find_one({'_id': cid}) == history
