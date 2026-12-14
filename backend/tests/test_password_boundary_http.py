@@ -4010,3 +4010,32 @@ def test_battle_reward_conflicts_are_bounded(server, monkeypatch):
         stored = await users.find_one({'id': 'contended-player'})
         assert stored['xp'] == 3 and 'stats' not in stored
     asyncio.run(run())
+
+
+@pytest.mark.parametrize('column', [True, False, '1', 1.0, 1.9, None, [], {}, 'invalid'])
+def test_battle_http_rejects_noninteger_columns_without_mutation(server, monkeypatch, column):
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app), base_url='http://test') as client:
+            registered = await client.post('/api/auth/register', json=payload('column-validation-fixture', 'column@example.com'))
+            assert registered.status_code == 200
+            account = registered.json()
+            uid = account['user']['id']
+            room = playing_room()
+            room.update(host_id=uid, guest_id='synthetic-guest')
+            server._battle_rooms[room['id']] = room
+            before_room = deepcopy(room)
+            before_user = await server.db.users.find_one({'id': uid})
+            monkeypatch.setattr(server, 'broadcast_battle_state', AsyncMock())
+            response = await client.post('/api/battle/' + room['id'] + '/move',
+                headers={'Authorization': 'Bearer ' + account['token']}, json={'col': column})
+            assert response.status_code == 422
+            assert room == before_room
+            assert await server.db.users.find_one({'id': uid}) == before_user
+            server.broadcast_battle_state.assert_not_awaited()
+            # Rejection must leave the same player able to make a valid move.
+            valid = await client.post('/api/battle/' + room['id'] + '/move',
+                headers={'Authorization': 'Bearer ' + account['token']}, json={'col': 0})
+            assert valid.status_code == 200 and room['moves'] == before_room['moves'] + 1
+            assert room['board'][5][0] == 1 and room['turn'] == 'guest'
+            server.broadcast_battle_state.assert_awaited_once()
+    asyncio.run(run())

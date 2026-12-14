@@ -22,7 +22,7 @@ from fastapi import FastAPI, APIRouter, HTTPException, Depends, Request, WebSock
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from starlette.middleware.cors import CORSMiddleware
 from motor.motor_asyncio import AsyncIOMotorClient
-from pydantic import BaseModel, EmailStr, Field, ConfigDict
+from pydantic import BaseModel, EmailStr, Field, ConfigDict, StrictInt
 
 try:
     from .battle_completion_recovery import redact_completion_participant
@@ -946,7 +946,8 @@ def _public_room(room: dict) -> dict:
     }
 
 class MoveIn(BaseModel):
-    col: int
+    # Match WebSocket input: JSON integers only, without coercion.
+    col: StrictInt
 
 
 def _new_battle_identity():

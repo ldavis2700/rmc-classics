@@ -13,6 +13,7 @@ import motor.motor_asyncio
 import pytest
 
 from test_password_boundary_http import (
+    test_battle_http_rejects_noninteger_columns_without_mutation,
     test_battle_award_preserves_concurrent_account_change,
     test_battle_reward_conflicts_are_bounded,
     test_battle_identity_collision_never_overwrites_room,
