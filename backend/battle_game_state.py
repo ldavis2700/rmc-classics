@@ -113,3 +113,75 @@ async def persist_battle_move(states, admissions, users, completion_id, user_id,
     if await _active_identity(admissions, users, completion_id, user_id) != journal:
         return {'status': 'inactive'}
     return result
+
+
+async def finalize_battle(states, admissions, completions, users, completion_id, user_id, calculate, *, receipt_limit):
+    """Staged ended-history -> immutable outcome -> duplicate-safe awards.
+
+    Caller authenticates user_id and supplies the trusted reward calculator.
+    No caller outcome/board is accepted. No live route/worker invokes this.
+    Existing completion membership allows a surviving player to finish recovery
+    after the other account's deletion; deleted identities are never restored.
+    Exceptions propagate; retries must use the SAME server-owned game UUID.
+    """
+    if __package__:
+        from .battle_completion_recovery import record_completion, recover_completion
+    else:
+        from battle_completion_recovery import record_completion, recover_completion
+    _validate_identity(user_id, completion_id, receipt_limit)
+    if await users.find_one({'id': user_id, 'account_deletion_pending': {'$ne': True}}) is None:
+        return {'status': 'inactive'}
+    existing = await completions.find_one({'_id': completion_id})
+    journal = None
+    if existing is None:
+        journal = await _active_identity(admissions, users, completion_id, user_id)
+        if journal is None:
+            return {'status': 'inactive'}
+    else:
+        if (set(existing) != {'_id', 'version', 'host_id', 'guest_id', 'winner'}
+                or type(existing.get('version')) is not int or existing['version'] != 1):
+            return {'status': 'corrupt_completion'}
+        try:
+            _validate(completion_id, existing['host_id'], existing['guest_id'], existing['winner'], allow_redacted=True)
+        except ValueError:
+            return {'status': 'corrupt_completion'}
+        if user_id not in (existing['host_id'], existing['guest_id']):
+            return {'status': 'inactive'}
+        journal = await admissions.find_one({'_id': completion_id})
+        if (not isinstance(journal, dict)
+                or set(journal) != {'_id', 'version', 'host_id', 'guest_id', 'status'}
+                or type(journal.get('version')) is not int or journal['version'] != 1
+                or journal['status'] not in ('admitted', 'cancelled')):
+            return {'status': 'inactive'}
+        try:
+            _validate(completion_id, journal['host_id'], journal['guest_id'], None,
+                      allow_redacted=journal['status'] == 'cancelled')
+        except ValueError:
+            return {'status': 'inactive'}
+        if journal['status'] == 'cancelled' and all(journal[f] is not None for f in ('host_id', 'guest_id')):
+            return {'status': 'inactive'}  # Pre-game cancellation cannot authorize an award.
+        for field in ('host_id', 'guest_id'):
+            if existing[field] is not None and journal[field] is not None and existing[field] != journal[field]:
+                return {'status': 'identity_conflict'}
+    document = await states.find_one({'_id': completion_id})
+    if document is None:
+        return {'status': 'missing_state'}
+    if (set(document) != {'_id', 'version', 'moves'}
+            or type(document.get('version')) is not int or document['version'] != 1):
+        return {'status': 'corrupt_state'}
+    try:
+        state = replay_moves(document['moves'])
+    except ValueError:
+        return {'status': 'corrupt_state'}
+    if state['status'] != 'ended':
+        return {'status': 'not_ended'}
+    if existing is not None and existing['winner'] != state['winner']:
+        return {'status': 'identity_conflict'}
+    if existing is None:
+        result = await record_completion(completions, completion_id,
+            journal['host_id'], journal['guest_id'], state['winner'], users=users)
+        if result['status'] != 'recorded':
+            return result
+    # Sequential participant awards have durable receipts. A crash between them
+    # leaves a recoverable partial result, never a reason to repeat live awards.
+    return await recover_completion(completions, users, completion_id, calculate, receipt_limit=receipt_limit)

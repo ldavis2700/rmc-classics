@@ -4558,3 +4558,85 @@ def test_durable_battle_replay_matches_existing_rules(server):
                 winners.add(state['winner'])
                 break
     assert {'host', 'guest'} <= winners
+
+
+@pytest.mark.parametrize('failure', ['none', 'outcome_ack', 'guest_write', 'guest_ack', 'delete_host'])
+def test_durable_battle_finalization_recovers_partial_awards(server, failure):
+    from battle_admission import admit_battle, redact_admission_participant
+    from battle_completion_recovery import redact_completion_participant
+    from battle_game_state import persist_battle_move, finalize_battle
+    async def run():
+        db, cid = server.db, str(uuid.uuid4())
+        await db.users.insert_many([{'id': uid, 'xp': 0} for uid in ('host', 'guest', 'outsider')])
+        await admit_battle(db.battle_admissions, db.users, cid, 'host', 'guest', receipt_limit=1)
+        for revision, col in enumerate([0,1,0,1,0,1,0]):
+            assert (await persist_battle_move(db.battle_game_states, db.battle_admissions, db.users,
+                cid, 'host' if revision % 2 == 0 else 'guest', revision, col))['status'] == 'persisted'
+        class Outcomes:
+            def __getattr__(self, name): return getattr(db.battle_completions, name)
+            async def insert_one(self, document):
+                result = await db.battle_completions.insert_one(document)
+                if failure == 'outcome_ack': raise RuntimeError('synthetic interruption')
+                return result
+        class Users:
+            def __getattr__(self, name): return getattr(db.users, name)
+            async def update_one(self, query, update, *a, **k):
+                if query.get('id') == 'guest' and 'xp' in update.get('$set', {}):
+                    if failure == 'guest_ack':
+                        await db.users.update_one(query, update, *a, **k)
+                    if failure == 'delete_host':
+                        await db.users.delete_one({'id': 'host'})
+                        await redact_completion_participant(db.battle_completions, 'host')
+                        await redact_admission_participant(db.battle_admissions, 'host')
+                    if failure in ('guest_write', 'guest_ack', 'delete_host'):
+                        raise RuntimeError('synthetic interruption')
+                return await db.users.update_one(query, update, *a, **k)
+        args = (db.battle_game_states, db.battle_admissions, Outcomes(), Users(), cid, 'host', server.calculate_battle_reward)
+        if failure != 'none':
+            with pytest.raises(RuntimeError, match='synthetic interruption'):
+                await finalize_battle(*args, receipt_limit=1)
+        else:
+            assert (await finalize_battle(*args, receipt_limit=1))['status'] == 'resolved'
+        # Discard the request/wrappers and recover using stored state only.
+        async def resume(uid):
+            return await finalize_battle(db['battle_game_states'], db['battle_admissions'],
+                db['battle_completions'], db['users'], cid, uid, server.calculate_battle_reward, receipt_limit=1)
+        assert (await resume('outsider'))['status'] == 'inactive'
+        assert (await resume('guest'))['status'] == 'resolved'
+        first = [await db.users.find_one({'id': uid}) for uid in ('host', 'guest')]
+        assert first[1]['xp'] == 5 and first[1]['total_plays'] == 1
+        if failure == 'delete_host':
+            assert first[0] is None
+            assert (await db.battle_completions.find_one({'_id': cid}))['host_id'] is None
+        else:
+            assert first[0]['xp'] == 30 and first[0]['total_wins'] == 1 and first[0]['total_plays'] == 1
+        assert (await resume('guest'))['status'] == 'resolved'
+        assert [await db.users.find_one({'id': uid}) for uid in ('host', 'guest')] == first
+        assert await db.battle_completions.count_documents({}) == 1
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('case', ['not_ended', 'corrupt_state', 'missing_state', 'cancelled', 'conflict', 'participant_conflict'])
+def test_durable_battle_finalization_rejects_unproven_outcomes(server, case):
+    from battle_admission import admit_battle
+    from battle_game_state import finalize_battle
+    async def run():
+        db, cid = server.db, str(uuid.uuid4())
+        await db.users.insert_many([{'id': uid, 'xp': 0} for uid in ('host', 'guest')])
+        await admit_battle(db.battle_admissions, db.users, cid, 'host', 'guest', receipt_limit=1)
+        if case != 'missing_state':
+            await db.battle_game_states.insert_one({'_id': cid, 'version': 1,
+                'moves': [] if case == 'not_ended' else [True] if case == 'corrupt_state' else [0,1,0,1,0,1,0]})
+        if case == 'cancelled':
+            await db.battle_admissions.update_one({'_id': cid}, {'$set': {'status': 'cancelled'}})
+        if case in ('conflict', 'participant_conflict'):
+            await db.battle_completions.insert_one({'_id': cid, 'version': 1, 'host_id': 'host',
+                'guest_id': 'wrong-guest' if case == 'participant_conflict' else 'guest',
+                'winner': 'host' if case == 'participant_conflict' else 'guest'})
+        before = [await db.users.find_one({'id': uid}) for uid in ('host', 'guest')]
+        result = await finalize_battle(db.battle_game_states, db.battle_admissions, db.battle_completions,
+            db.users, cid, 'host', server.calculate_battle_reward, receipt_limit=1)
+        assert result['status'] == {'cancelled': 'inactive', 'conflict': 'identity_conflict', 'participant_conflict': 'identity_conflict'}.get(case, case)
+        assert [await db.users.find_one({'id': uid}) for uid in ('host', 'guest')] == before
+        assert await db.battle_completions.count_documents({}) == (1 if case in ('conflict', 'participant_conflict') else 0)
+    asyncio.run(run())
