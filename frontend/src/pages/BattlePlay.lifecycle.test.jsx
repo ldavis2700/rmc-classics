@@ -291,3 +291,22 @@ test('late HTTP move response cannot rewind a newer socket board', async () => {
   await click('battle-drop-1');
   expect(JSON.parse(sockets[0].send.mock.calls[0][0])).toEqual({ type: 'move', col: 1, expected_revision: 2 });
 });
+
+test.each(['success', 'failure'])('successful HTTP move supersedes pending poll %s without stopping future polling', async (outcome) => {
+  const pending = deferred();
+  api.post.mockResolvedValueOnce({ data: room('A') });
+  api.get.mockReturnValueOnce(pending.promise);
+  await render();
+  await act(async () => { sockets[0].onclose(); jest.advanceTimersByTime(3000); });
+  expect(api.get).toHaveBeenCalledTimes(1);
+  api.post.mockResolvedValueOnce({ data: room('A', { moves: 1, turn: 'guest' }) });
+  await click('battle-drop-2');
+  if (outcome === 'success') await settle(pending, room('A'));
+  else await reject(pending);
+  expect(container.textContent).toContain('Moves: 1');
+  expect(container.textContent).not.toContain('Old room unavailable');
+  api.get.mockResolvedValue({ data: room('A', { moves: 2 }) });
+  await act(async () => jest.advanceTimersByTime(3000));
+  expect(api.get).toHaveBeenCalledTimes(2);
+  expect(container.textContent).toContain('Moves: 2');
+});

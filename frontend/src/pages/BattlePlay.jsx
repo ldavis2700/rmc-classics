@@ -164,6 +164,9 @@ function BattleSession({ roomId, user }) {
     try {
       const { data } = await api.post(`/battle/${roomId}/move`, { col, expected_revision: room.moves });
       if (!active.current) return;
+      // Polls started before this accepted move must not replace its board or
+      // surface an obsolete error. Future polls still refresh normally.
+      pollRevision.current += 1;
       // A socket state may have advanced while this HTTP response was in flight.
       setRoom(current => current && current.moves > data.moves ? current : data);
     } catch (e) {
