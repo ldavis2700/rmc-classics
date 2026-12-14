@@ -3886,7 +3886,12 @@ def test_battle_identity_collision_never_overwrites_room(server, monkeypatch, re
     collision = uuid.UUID('abcdef00-0000-4000-8000-000000000000')
     available = uuid.UUID('12345600-0000-4000-8000-000000000000')
     allocator = Mock(side_effect=[collision] * 8 if exhausted else [collision, available])
-    monkeypatch.setattr(server.uuid, 'uuid4', allocator)
+    original_uuid4 = uuid.uuid4
+    # Patch the app's reference only. PyMongo also uses uuid.uuid4 for sessions,
+    # including fixture cleanup after this finite allocator has been exhausted.
+    from types import SimpleNamespace
+    monkeypatch.setattr(server, 'uuid', SimpleNamespace(uuid4=allocator))
+    assert uuid.uuid4 is original_uuid4, 'Battle mocks must not replace database-driver UUID generation'
     monkeypatch.setattr(server, 'broadcast_battle_state', AsyncMock())
     before = deepcopy(server._battle_rooms)
     async def run():
