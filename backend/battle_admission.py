@@ -125,3 +125,47 @@ async def checkpoint_admission_cleanup(admissions, users, checkpoints, *, limit)
     return await _checkpoint_cleanup(admissions, users, checkpoints, limit=limit,
         key='battle-admission-privacy-v1', reconcile=reconcile_admission_cleanup,
         checkpoint_name='admission')
+
+
+async def cancel_battle_admission(admissions, users, completion_id, host_id, guest_id):
+    """Fence a trusted pre-game cancellation, including an insert in flight.
+
+    Not an authorization endpoint. Caller must supply the server-owned identity
+    and authorized participants. Never cancel an admitted game: its gameplay or
+    outcome may already exist. No reservation is released, even after success;
+    an in-flight reserver can still write a slot after cancellation. Retain this
+    tombstone indefinitely until a separately proven retention policy exists.
+    Unknown acknowledgments propagate; explicitly retry the SAME identity.
+    """
+    _validate(completion_id, host_id, guest_id, None)
+    identity = {'_id': completion_id, 'version': 1, 'host_id': host_id, 'guest_id': guest_id}
+    try:
+        try:
+            await admissions.insert_one({**identity, 'status': 'cancelled'})
+        except DuplicateKeyError:
+            pass
+        for _ in range(3):
+            document = await admissions.find_one({'_id': completion_id})
+            if (not isinstance(document, dict) or set(document) != set(identity) | {'status'}
+                    or type(document.get('version')) is not int or document['version'] != 1
+                    or document['status'] not in ('admitting', 'admitted', 'cancelled')):
+                return {'status': 'corrupt_admission'}
+            for field in ('host_id', 'guest_id'):
+                if document[field] != identity[field] and not (
+                        document['status'] == 'cancelled' and document[field] is None):
+                    return {'status': 'identity_conflict'}
+            if document['status'] == 'cancelled':
+                return {'status': 'cancelled'}
+            if document['status'] == 'admitted':
+                return {'status': 'already_admitted'}
+            saved = await admissions.update_one(document, {'$set': {'status': 'cancelled'}})
+            if saved.matched_count == 1:
+                return {'status': 'cancelled'}
+        return {'status': 'contended'}
+    finally:
+        # A tombstone insert may finish after account deletion's own scan.
+        # Keep the fence but remove inactive participant references.
+        for role, uid in (('host', host_id), ('guest', guest_id)):
+            if await users.find_one({'id': uid, 'account_deletion_pending': {'$ne': True}}) is None:
+                await admissions.update_one({'_id': completion_id, role + '_id': uid},
+                    {'$set': {role + '_id': None, 'status': 'cancelled'}})

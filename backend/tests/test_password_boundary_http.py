@@ -4391,3 +4391,80 @@ def test_admission_cleanup_checkpoint_conflict_and_corruption(server):
         assert result['status'] == 'blocked_corrupt_records' and result['invalid'] == 1
         assert await states.find_one({'_id': before['_id']}) == before
     asyncio.run(run())
+
+
+@pytest.mark.parametrize('phase', ['before_insert', 'before_reservation', 'before_admitted'])
+def test_admission_cancellation_fences_inflight_start(server, phase):
+    from battle_admission import admit_battle, cancel_battle_admission
+    async def run():
+        c, users, cid = server.db.battle_admissions, server.db.users, str(uuid.uuid4())
+        await users.insert_many([{'id': uid, 'xp': 7} for uid in ('host', 'guest')])
+        cancelled = False
+        async def cancel():
+            nonlocal cancelled
+            if not cancelled:
+                cancelled = True
+                assert (await cancel_battle_admission(c, users, cid, 'host', 'guest'))['status'] == 'cancelled'
+        class Journal:
+            def __getattr__(self, name): return getattr(c, name)
+            async def insert_one(self, doc):
+                if phase == 'before_insert': await cancel()
+                return await c.insert_one(doc)
+            async def update_one(self, query, update, *a, **k):
+                if phase == 'before_admitted' and update.get('$set', {}).get('status') == 'admitted':
+                    await cancel()
+                return await c.update_one(query, update, *a, **k)
+        class Users:
+            def __getattr__(self, name): return getattr(users, name)
+            async def update_one(self, *a, **k):
+                if phase == 'before_reservation': await cancel()
+                return await users.update_one(*a, **k)
+        assert (await admit_battle(Journal(), Users(), cid, 'host', 'guest', receipt_limit=1))['status'] != 'admitted'
+        assert cancelled and (await c.find_one({'_id': cid}))['status'] == 'cancelled'
+        before = [await users.find_one({'id': uid}) for uid in ('host', 'guest')]
+        for _ in range(2):
+            assert (await admit_battle(c, users, cid, 'host', 'guest', receipt_limit=1))['status'] == 'cancelled'
+            assert (await cancel_battle_admission(c, users, cid, 'host', 'guest'))['status'] == 'cancelled'
+        assert [await users.find_one({'id': uid}) for uid in ('host', 'guest')] == before
+        assert all(u['xp'] == 7 for u in before)
+        assert await c.count_documents({}) == 1
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('phase', ['insert_ack', 'update_ack', 'admitted_race', 'deleted'])
+def test_admission_cancellation_recovers_without_releasing_capacity(server, phase):
+    from battle_admission import admit_battle, cancel_battle_admission
+    async def run():
+        c, users, cid = server.db.battle_admissions, server.db.users, str(uuid.uuid4())
+        await users.insert_many([{'id': uid, 'xp': 9} for uid in ('host', 'guest')])
+        if phase != 'insert_ack':
+            await c.insert_one({'_id': cid, 'version': 1, 'host_id': 'host', 'guest_id': 'guest', 'status': 'admitting'})
+        if phase == 'deleted':
+            await users.delete_one({'id': 'host'})
+        class Journal:
+            def __getattr__(self, name): return getattr(c, name)
+            async def insert_one(self, doc):
+                result = await c.insert_one(doc)
+                if phase == 'insert_ack': raise RuntimeError('synthetic lost acknowledgment')
+                return result
+            async def update_one(self, query, update, *a, **k):
+                if phase == 'admitted_race':
+                    assert (await admit_battle(c, users, cid, 'host', 'guest', receipt_limit=1))['status'] == 'admitted'
+                result = await c.update_one(query, update, *a, **k)
+                if phase == 'update_ack': raise RuntimeError('synthetic lost acknowledgment')
+                return result
+        if phase.endswith('_ack'):
+            with pytest.raises(RuntimeError, match='lost acknowledgment'):
+                await cancel_battle_admission(Journal(), users, cid, 'host', 'guest')
+        else:
+            result = await cancel_battle_admission(Journal(), users, cid, 'host', 'guest')
+            assert result['status'] == ('already_admitted' if phase == 'admitted_race' else 'cancelled')
+        expected = 'already_admitted' if phase == 'admitted_race' else 'cancelled'
+        before = [await users.find_one({'id': uid}) for uid in ('host', 'guest')]
+        assert (await cancel_battle_admission(c, users, cid, 'host', 'guest'))['status'] == expected
+        assert [await users.find_one({'id': uid}) for uid in ('host', 'guest')] == before
+        doc = await c.find_one({'_id': cid})
+        assert doc['status'] == ('admitted' if phase == 'admitted_race' else 'cancelled')
+        if phase == 'deleted': assert doc['host_id'] is None
+        assert (await cancel_battle_admission(c, users, cid, 'host', 'wrong-guest'))['status'] == 'identity_conflict'
+    asyncio.run(run())
