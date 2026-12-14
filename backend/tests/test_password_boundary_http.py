@@ -4072,3 +4072,94 @@ def test_battle_http_read_requires_membership(server, status):
                 polled = await client.get('/api/battle/' + room['id'], headers=headers)
                 assert polled.status_code == 200 and polled.json()['guest_id'] == accounts['guest']['user']['id']
     asyncio.run(run())
+
+
+def test_reward_reservation_preserves_capacity_through_award(server):
+    from battle_reward_persistence import reserve_battle_reward, commit_battle_reward
+    async def run():
+        users, uid, cid = server.db.users, 'reservation-player', str(uuid.uuid4())
+        await users.insert_one({'id': uid, 'xp': 0})
+        assert await reserve_battle_reward(users, uid, cid, receipt_limit=1) == {'status': 'reserved', 'replayed': False}
+        before = await users.find_one({'id': uid})
+        assert before['xp'] == 0 and 'stats' not in before
+        assert await reserve_battle_reward(users, uid, cid, receipt_limit=1) == {'status': 'reserved', 'replayed': True}
+        assert (await reserve_battle_reward(users, uid, str(uuid.uuid4()), receipt_limit=1))['status'] == 'capacity'
+        award = await commit_battle_reward(users, uid, cid, True, server.calculate_battle_reward, receipt_limit=1)
+        assert award['status'] == 'awarded'
+        after = await users.find_one({'id': uid})
+        assert after['xp'] == 30 and len(after['battle_reward_receipts']) == 1
+        assert (await reserve_battle_reward(users, uid, cid, receipt_limit=1))['status'] == 'awarded'
+        assert (await commit_battle_reward(users, uid, cid, True, server.calculate_battle_reward, receipt_limit=1))['status'] == 'replayed'
+        assert await users.find_one({'id': uid}) == after
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('same_id', [False, True])
+def test_reward_reservation_concurrent_admission_is_bounded(server, monkeypatch, same_id):
+    from battle_reward_persistence import reserve_battle_reward
+    async def run():
+        users, uid = server.db.users, 'reservation-race'
+        await users.insert_one({'id': uid, 'xp': 7})
+        first = str(uuid.uuid4())
+        second = first if same_id else str(uuid.uuid4())
+        arrivals, released = 0, asyncio.Event()
+        async def interleave(query, update, *args, **kwargs):
+            nonlocal arrivals
+            arrivals += 1
+            if arrivals <= 2:
+                if arrivals == 2:
+                    released.set()
+                await asyncio.wait_for(released.wait(), 2)
+            return await users.update_one(query, update, *args, **kwargs)
+        install_score_update_hook(server, monkeypatch, interleave)
+        results = await asyncio.gather(*[reserve_battle_reward(server.db.users, uid, cid, receipt_limit=1) for cid in (first, second)])
+        assert sorted(r['status'] for r in results) == (['reserved', 'reserved'] if same_id else ['capacity', 'reserved'])
+        saved = await users.find_one({'id': uid})
+        assert len(saved['battle_reward_receipts']) == 1 and saved['xp'] == 7
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('interruption', ['unknown_ack', 'pending_deletion', 'deleted'])
+def test_reward_reservation_interruption_is_safe(server, monkeypatch, interruption):
+    from battle_reward_persistence import reserve_battle_reward
+    async def run():
+        users, uid, cid = server.db.users, 'reservation-interrupted', str(uuid.uuid4())
+        await users.insert_one({'id': uid, 'xp': 7})
+        calls = 0
+        async def interleave(query, update, *args, **kwargs):
+            nonlocal calls
+            calls += 1
+            if interruption == 'pending_deletion':
+                await users.update_one({'id': uid}, {'$set': {'account_deletion_pending': True}})
+            elif interruption == 'deleted':
+                await users.delete_one({'id': uid})
+            result = await users.update_one(query, update, *args, **kwargs)
+            if interruption == 'unknown_ack':
+                raise RuntimeError('synthetic lost reservation acknowledgment')
+            return result
+        install_score_update_hook(server, monkeypatch, interleave)
+        if interruption == 'unknown_ack':
+            with pytest.raises(RuntimeError, match='lost reservation'):
+                await reserve_battle_reward(server.db.users, uid, cid, receipt_limit=1)
+            assert calls == 1
+            retry = await reserve_battle_reward(server.db.users, uid, cid, receipt_limit=1)
+            assert retry == {'status': 'reserved', 'replayed': True} and calls == 1
+            saved = await users.find_one({'id': uid})
+            assert saved['xp'] == 7 and len(saved['battle_reward_receipts']) == 1
+        else:
+            assert (await reserve_battle_reward(server.db.users, uid, cid, receipt_limit=1))['status'] == 'inactive'
+            saved = await users.find_one({'id': uid})
+            assert saved is None if interruption == 'deleted' else 'battle_reward_receipts' not in saved
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('stored', [None, [], {'version': True, 'status': 'reserved'}, {'status': 'reserved'}])
+def test_reward_reservation_rejects_corrupt_slot(server, stored):
+    from battle_reward_persistence import reserve_battle_reward
+    async def run():
+        cid = str(uuid.uuid4())
+        await server.db.users.insert_one({'id': 'corrupt-reservation', 'battle_reward_receipts': {cid: stored}, 'xp': 7})
+        before = await server.db.users.find_one({'id': 'corrupt-reservation'})
+        assert (await reserve_battle_reward(server.db.users, 'corrupt-reservation', cid, receipt_limit=1))['status'] == 'corrupt_receipts'
+        assert await server.db.users.find_one({'id': 'corrupt-reservation'}) == before
+    asyncio.run(run())
