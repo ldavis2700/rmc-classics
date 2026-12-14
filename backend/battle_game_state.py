@@ -183,6 +183,12 @@ async def finalize_battle(states, admissions, completions, users, completion_id,
     if existing is not None and existing['winner'] != state['winner']:
         return {'status': 'identity_conflict'}
     if existing is None:
+        # Reading durable history yields to concurrent block/deletion cleanup.
+        # Do not turn that stale entry-gate snapshot into a NEW completion.
+        # This is a pre-write revalidation, not a cross-collection transaction;
+        # atomic authorization/insert fencing remains required before live use.
+        if await _active_identity(admissions, users, completion_id, user_id) != journal:
+            return {'status': 'inactive'}
         result = await record_completion(completions, completion_id,
             journal['host_id'], journal['guest_id'], state['winner'], users=users)
         if result['status'] != 'recorded':

@@ -4926,3 +4926,35 @@ def test_durable_move_checks_safety_binding_independently_of_cleanup(server, rol
         assert await db.battle_completions.count_documents({}) == 0
         assert await db.users.count_documents({'xp': 0}) == 2
     asyncio.run(run())
+
+
+@pytest.mark.parametrize('role', ['host', 'guest'])
+@pytest.mark.parametrize('unblock', [False, True])
+def test_battle_finalization_rechecks_admission_after_history_read(server, role, unblock):
+    from battle_admission import admit_battle
+    from battle_game_state import finalize_battle
+    async def run():
+        db, cid = server.db, str(uuid.uuid4())
+        await db.users.insert_many([{'id': uid, 'xp': 0} for uid in ('host', 'guest')])
+        await admit_battle(db.battle_admissions, db.users, cid, 'host', 'guest', receipt_limit=1)
+        await db.battle_game_states.insert_one({'_id': cid, 'version': 1, 'moves': [0, 1, 0, 1, 0, 1, 0]})
+        other = 'guest' if role == 'host' else 'host'
+        class States:
+            async def find_one(self, query):
+                document = await db.battle_game_states.find_one(query)
+                # Cancellation completes after the entry gate, before history
+                # returns. It must not authorize a new immutable outcome.
+                await server.block_user(other, await db.users.find_one({'id': role}))
+                if unblock:
+                    await server.unblock_user(other, await db.users.find_one({'id': role}))
+                return document
+        result = await finalize_battle(States(), db.battle_admissions, db.battle_completions, db.users,
+            cid, 'host', server.calculate_battle_reward, receipt_limit=1)
+        assert result['status'] == 'inactive'
+        assert await db.battle_completions.count_documents({}) == 0
+        for _ in range(2):
+            assert (await finalize_battle(db.battle_game_states, db.battle_admissions, db.battle_completions,
+                db.users, cid, 'host', server.calculate_battle_reward, receipt_limit=1))['status'] == 'inactive'
+        assert await db.users.count_documents({'xp': 0}) == 2
+        assert (await db.battle_admissions.find_one({'_id': cid}))['status'] == 'cancelled'
+    asyncio.run(run())
