@@ -254,3 +254,40 @@ test("a valid recovered socket state clears a fallback error", async () => {
   expect(container.textContent).toContain("Moves: 4");
   expect(container.textContent).not.toContain("Old room unavailable");
 });
+
+
+test.each(['http', 'socket'])('move on %s carries the displayed board revision', async (transport) => {
+  api.post.mockResolvedValueOnce({ data: room('A', { moves: 4 }) });
+  await render();
+  if (transport === 'socket') {
+    await act(async () => {
+      sockets[0].readyState = WebSocket.OPEN;
+      sockets[0].onopen();
+    });
+  } else {
+    api.post.mockResolvedValueOnce({ data: room('A', { moves: 5, turn: 'guest' }) });
+  }
+  await click('battle-drop-2');
+  if (transport === 'socket') {
+    expect(JSON.parse(sockets[0].send.mock.calls[0][0])).toEqual({ type: 'move', col: 2, expected_revision: 4 });
+    expect(api.post).toHaveBeenCalledTimes(1);
+  } else {
+    expect(api.post).toHaveBeenLastCalledWith('/battle/A/move', { col: 2, expected_revision: 4 });
+  }
+});
+
+test('late HTTP move response cannot rewind a newer socket board', async () => {
+  const pending = deferred();
+  api.post.mockResolvedValueOnce({ data: room('A') }).mockReturnValueOnce(pending.promise);
+  await render();
+  await click('battle-drop-0');
+  await act(async () => {
+    sockets[0].readyState = WebSocket.OPEN;
+    sockets[0].onopen();
+    sockets[0].onmessage({ data: JSON.stringify({ type: 'state', room: room('A', { moves: 2 }) }) });
+  });
+  await settle(pending, room('A', { moves: 1, turn: 'guest' }));
+  expect(container.textContent).toContain('Moves: 2');
+  await click('battle-drop-1');
+  expect(JSON.parse(sockets[0].send.mock.calls[0][0])).toEqual({ type: 'move', col: 1, expected_revision: 2 });
+});

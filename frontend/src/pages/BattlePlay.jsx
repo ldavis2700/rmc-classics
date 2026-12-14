@@ -158,13 +158,14 @@ function BattleSession({ roomId, user }) {
     sfx.drop();
     // Prefer WS
     if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
-      wsRef.current.send(JSON.stringify({ type: "move", col }));
+      wsRef.current.send(JSON.stringify({ type: "move", col, expected_revision: room.moves }));
       return;
     }
     try {
-      const { data } = await api.post(`/battle/${roomId}/move`, { col });
+      const { data } = await api.post(`/battle/${roomId}/move`, { col, expected_revision: room.moves });
       if (!active.current) return;
-      setRoom(data);
+      // A socket state may have advanced while this HTTP response was in flight.
+      setRoom(current => current && current.moves > data.moves ? current : data);
     } catch (e) {
       if (!active.current) return;
       toast.error(formatApiErrorDetail(e.response?.data?.detail));
@@ -372,4 +373,5 @@ function PlayerCard({ label, name, color, active, you }) {
     </div>
   );
 }
+
 

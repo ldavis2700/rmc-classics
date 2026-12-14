@@ -4640,3 +4640,34 @@ def test_durable_battle_finalization_rejects_unproven_outcomes(server, case):
         assert [await db.users.find_one({'id': uid}) for uid in ('host', 'guest')] == before
         assert await db.battle_completions.count_documents({}) == (1 if case in ('conflict', 'participant_conflict') else 0)
     asyncio.run(run())
+
+
+@pytest.mark.parametrize('revision, status', [(0, 409), (3, 409), (True, 422), ('2', 422), (2.0, 422), (None, 422), (-1, 422), (42, 422)])
+def test_battle_http_revision_rejects_stale_or_invalid_moves(server, monkeypatch, revision, status):
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app), base_url='http://test') as client:
+            registered = await client.post('/api/auth/register', json=payload('revision-fixture', 'revision@example.com'))
+            account = registered.json()
+            uid = account['user']['id']
+            room = playing_room()
+            room.update(host_id=uid, guest_id='synthetic-guest', moves=2)
+            room['board'][5][:2] = [1, 2]
+            server._battle_rooms[room['id']] = room
+            before = deepcopy(room)
+            before_user = await server.db.users.find_one({'id': uid})
+            monkeypatch.setattr(server, 'broadcast_battle_state', AsyncMock())
+            monkeypatch.setattr(server, '_award_battle_result', AsyncMock())
+            url = '/api/battle/' + room['id'] + '/move'
+            headers = {'Authorization': 'Bearer ' + account['token']}
+            response = await client.post(url, headers=headers, json={'col': 0, 'expected_revision': revision})
+            assert response.status_code == status
+            assert room == before
+            assert await server.db.users.find_one({'id': uid}) == before_user
+            server.broadcast_battle_state.assert_not_awaited()
+            server._award_battle_result.assert_not_awaited()
+            valid = await client.post(url, headers=headers, json={'col': 0, 'expected_revision': 2})
+            assert valid.status_code == 200 and room['moves'] == 3
+            assert room['board'][4][0] == 1
+            duplicate = await client.post(url, headers=headers, json={'col': 0, 'expected_revision': 2})
+            assert duplicate.status_code == 409 and room['moves'] == 3
+    asyncio.run(run())

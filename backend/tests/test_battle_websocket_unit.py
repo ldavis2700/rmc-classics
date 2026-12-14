@@ -188,3 +188,37 @@ class BattleWebSocketTests(unittest.TestCase):
 
     def test_valid_move_after_bad_input_is_applied_once(self):
         check_valid_move_after_bad_input_is_applied_once()
+
+
+class BattleRevisionTests(unittest.TestCase):
+    def test_stale_and_invalid_revisions_leave_socket_usable(self):
+        for revision in (0, 3, True, '2', 2.0, None, -1, 42):
+            with self.subTest(revision=revision):
+                async def scenario():
+                    room = playing_room()
+                    room['moves'] = 2
+                    room['board'][5][:2] = [1, 2]
+                    before = deepcopy(room)
+                    handler, _, broadcast, award, logger = load_handler(room)
+                    socket = Socket([{'type': 'move', 'col': 0, 'expected_revision': revision}, {'type': 'ping'}])
+                    await handler(socket, 'ABC123', 'test-token')
+                    self.assertEqual(room, before)
+                    self.assertEqual(socket.sent[1]['type'], 'error')
+                    self.assertEqual(socket.sent[-1], {'type': 'pong'})
+                    award.assert_not_awaited()
+                    broadcast.assert_not_awaited()
+                    logger.warning.assert_not_called()
+                asyncio.run(scenario())
+
+    def test_matching_revision_moves_once(self):
+        async def scenario():
+            room = playing_room()
+            handler, _, broadcast, award, logger = load_handler(room)
+            socket = Socket([{'type': 'move', 'col': 0, 'expected_revision': 0}] * 2)
+            await handler(socket, 'ABC123', 'test-token')
+            self.assertEqual(room['moves'], 1)
+            self.assertEqual(socket.sent[-1]['detail'], 'Battle changed; refresh before moving')
+            broadcast.assert_awaited_once()
+            award.assert_not_awaited()
+            logger.warning.assert_not_called()
+        asyncio.run(scenario())

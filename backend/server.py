@@ -951,6 +951,9 @@ def _public_room(room: dict) -> dict:
 class MoveIn(BaseModel):
     # Match WebSocket input: JSON integers only, without coercion.
     col: StrictInt
+    # Omission supports existing native clients during synchronized rollout.
+    # Explicit values must be integers; null must not bypass the guard.
+    expected_revision: StrictInt = Field(default=None, ge=0, le=41)
 
 
 def _new_battle_identity():
@@ -1058,6 +1061,8 @@ async def battle_move(room_id: str, body: MoveIn, user: dict = Depends(get_activ
     is_guest = user["id"] == room.get("guest_id")
     if not (is_host or is_guest):
         raise HTTPException(status_code=403, detail="Not a player in this battle")
+    if body.expected_revision is not None and body.expected_revision != room["moves"]:
+        raise HTTPException(status_code=409, detail="Battle changed; refresh before moving")
     my_turn = (is_host and room["turn"] == "host") or (is_guest and room["turn"] == "guest")
     if not my_turn:
         raise HTTPException(status_code=400, detail="Not your turn")
@@ -1190,6 +1195,14 @@ async def ws_battle(websocket: WebSocket, room_id: str, token: str = Query(None)
                 await websocket.send_json({"type": "error", "detail": "Invalid message"})
                 continue
             if data.get("type") == "move":
+                if "expected_revision" in data:
+                    revision = data["expected_revision"]
+                    if type(revision) is not int or revision < 0 or revision > 41:
+                        await websocket.send_json({"type": "error", "detail": "Invalid move revision"})
+                        continue
+                    if revision != room["moves"]:
+                        await websocket.send_json({"type": "error", "detail": "Battle changed; refresh before moving"})
+                        continue
                 col = data.get("col")
                 # JSON integer columns only: bool is an int subclass, and int()
                 # silently truncates floats or throws on malformed client input.
