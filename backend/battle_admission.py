@@ -6,6 +6,8 @@ explicit authorized execution. Before live use, wire cancellation/replay fencing
 and durable gameplay/outcomes.
 Partial reservations are retained; this module never frees or prunes capacity.
 """
+import hashlib
+import uuid
 from pymongo.errors import DuplicateKeyError
 if __package__:
     from .battle_reward_persistence import reserve_battle_reward, _validate_identity
@@ -15,9 +17,55 @@ else:
     from battle_completion_recovery import _validate, _checkpoint_cleanup
 
 
+def safety_token_key(user_id):
+    """Mongo-safe private relationship key; removed from peers on deletion."""
+    return hashlib.sha256(('battle-safety:' + user_id).encode()).hexdigest()
+
+
+def safety_token(account, other_id):
+    tokens = account.get('battle_safety_tokens', {})
+    if type(tokens) is not dict:
+        raise ValueError('Invalid safety tokens')
+    token = tokens.get(safety_token_key(other_id))
+    if token is not None and (type(token) is not str or str(uuid.UUID(token)) != token):
+        raise ValueError('Invalid safety token')
+    return token
+
+
+def admission_schema_valid(document):
+    if not isinstance(document, dict) or type(document.get('version')) is not int:
+        return False
+    fields = {'_id', 'version', 'host_id', 'guest_id', 'status'}
+    if document['version'] == 2:
+        fields |= {'host_safety_token', 'guest_safety_token'}
+        try:
+            for role in ('host', 'guest'):
+                token = document[role + '_safety_token']
+                if token is not None and (type(token) is not str or str(uuid.UUID(token)) != token):
+                    return False
+        except (ValueError, KeyError):
+            return False
+    elif document['version'] != 1:
+        return False
+    return set(document) == fields and document['status'] in ('admitting', 'admitted', 'cancelled')
+
+
+def safety_tokens_match(document, accounts):
+    """Legacy admissions bind to the original (absent) tokens, never upgraded."""
+    try:
+        return all(account and safety_token(account, document[other + '_id']) == document.get(role + '_safety_token')
+                   for role, other, account in zip(('host', 'guest'), ('guest', 'host'), accounts))
+    except (ValueError, TypeError):
+        return False
+
+
 async def admit_battle(admissions, users, completion_id, host_id, guest_id, *, receipt_limit):
     """Persist identity before reserving slots; explicitly retry the SAME ID.
 
+    V2 journals permanently bind each participant's pair-specific safety token.
+    Blocking changes that token in the same account write as the block; unblock
+    never resets it. A late insert or fresh-process retry cannot adopt new tokens.
+    V1 journals remain bound to absent tokens and are never silently upgraded.
     Individually atomic writes, not a multi-document transaction. Exceptions,
     including unknown acknowledgment, propagate. Incomplete admission cannot
     authorize gameplay. Admitted is an admission receipt, not a reward receipt.
@@ -28,6 +76,7 @@ async def admit_battle(admissions, users, completion_id, host_id, guest_id, *, r
         raise ValueError('Distinct participants required')
     identity = {'_id': completion_id, 'version': 1, 'host_id': host_id, 'guest_id': guest_id}
     result = {'status': 'inactive'}
+    binding = None
     try:
         active = [await users.find_one({'id': uid, 'account_deletion_pending': {'$ne': True}})
                   for uid in (host_id, guest_id)]
@@ -36,21 +85,29 @@ async def admit_battle(admissions, users, completion_id, host_id, guest_id, *, r
         if (guest_id in (active[0].get('blocked_user_ids') or [])
                 or host_id in (active[1].get('blocked_user_ids') or [])):
             return {'status': 'blocked'}
+        try:
+            binding = {**identity, 'version': 2,
+                       'host_safety_token': safety_token(active[0], guest_id),
+                       'guest_safety_token': safety_token(active[1], host_id)}
+        except ValueError:
+            return {'status': 'corrupt_safety'}
         document = await admissions.find_one({'_id': completion_id})
         if document is None:
             try:
-                await admissions.insert_one({**identity, 'status': 'admitting'})
+                await admissions.insert_one({**binding, 'status': 'admitting'})
             except DuplicateKeyError:
                 pass
             document = await admissions.find_one({'_id': completion_id})
-        if (not isinstance(document, dict) or set(document) != set(identity) | {'status'}
-                or type(document.get('version')) is not int or document['version'] != 1
-                or document['status'] not in ('admitting', 'admitted', 'cancelled')):
+        if not admission_schema_valid(document):
             return {'status': 'corrupt_admission'}
         if document['status'] == 'cancelled':
             return {'status': 'cancelled'}
-        if any(document[key] != value for key, value in identity.items()):
+        if any(document[key] != identity[key] for key in ('_id', 'host_id', 'guest_id')):
             return {'status': 'identity_conflict'}
+        binding = document
+        if not safety_tokens_match(binding, active):
+            await admissions.update_one(document, {'$set': {'status': 'cancelled'}})
+            return {'status': 'blocked'}
         for uid in (host_id, guest_id):
             reservation = await reserve_battle_reward(users, uid, completion_id, receipt_limit=receipt_limit)
             if reservation['status'] != 'reserved':
@@ -58,7 +115,7 @@ async def admit_battle(admissions, users, completion_id, host_id, guest_id, *, r
         if document['status'] == 'admitting':
             await admissions.update_one(document, {'$set': {'status': 'admitted'}})
         current = await admissions.find_one({'_id': completion_id})
-        result = {'status': 'admitted' if current == {**identity, 'status': 'admitted'} else 'incomplete'}
+        result = {'status': 'admitted' if current == {**binding, 'status': 'admitted'} else 'incomplete'}
     finally:
         # Covers a late insert after account deletion and unknown insert ack.
         # A failed cleanup propagates; explicit same-ID retry reconciles it.
@@ -73,8 +130,10 @@ async def admit_battle(admissions, users, completion_id, host_id, guest_id, *, r
         current_players = [await users.find_one({'id': uid}) for uid in (host_id, guest_id)]
         if all(current_players) and (
                 guest_id in (current_players[0].get('blocked_user_ids') or [])
-                or host_id in (current_players[1].get('blocked_user_ids') or [])):
-            await admissions.update_one({**identity, 'status': {'$in': ['admitting', 'admitted']}},
+                or host_id in (current_players[1].get('blocked_user_ids') or [])
+                or (binding is not None and not safety_tokens_match(binding, current_players))):
+            await admissions.update_one({'_id': completion_id, 'host_id': host_id, 'guest_id': guest_id,
+                                         'status': {'$in': ['admitting', 'admitted']}},
                 {'$set': {'status': 'cancelled'}})
             result = {'status': 'blocked'}
     return result
@@ -108,9 +167,7 @@ async def reconcile_admission_cleanup(admissions, users, *, limit, after_id=None
     checked = invalid = 0
     for document in batch:
         _validate(document.get('_id'), 'cursor-host', 'cursor-guest', None)
-        if (set(document) != {'_id', 'version', 'host_id', 'guest_id', 'status'}
-                or type(document.get('version')) is not int or document['version'] != 1
-                or document['status'] not in ('admitting', 'admitted', 'cancelled')):
+        if not admission_schema_valid(document):
             invalid += 1
             continue
         try:
@@ -158,9 +215,7 @@ async def cancel_battle_admission(admissions, users, completion_id, host_id, gue
             pass
         for _ in range(3):
             document = await admissions.find_one({'_id': completion_id})
-            if (not isinstance(document, dict) or set(document) != set(identity) | {'status'}
-                    or type(document.get('version')) is not int or document['version'] != 1
-                    or document['status'] not in ('admitting', 'admitted', 'cancelled')):
+            if not admission_schema_valid(document):
                 return {'status': 'corrupt_admission'}
             for field in ('host_id', 'guest_id'):
                 if document[field] != identity[field] and not (

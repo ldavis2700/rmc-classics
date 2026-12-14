@@ -10,9 +10,11 @@ from pymongo.errors import DuplicateKeyError
 if __package__:
     from .battle_completion_recovery import _validate
     from .battle_reward_persistence import _validate_identity
+    from .battle_admission import admission_schema_valid, safety_tokens_match
 else:
     from battle_completion_recovery import _validate
     from battle_reward_persistence import _validate_identity
+    from battle_admission import admission_schema_valid, safety_tokens_match
 
 
 def replay_moves(moves):
@@ -43,10 +45,7 @@ def replay_moves(moves):
 
 async def _active_identity(admissions, users, completion_id, user_id):
     journal = await admissions.find_one({'_id': completion_id})
-    if (not isinstance(journal, dict)
-            or set(journal) != {'_id', 'version', 'host_id', 'guest_id', 'status'}
-            or type(journal.get('version')) is not int or journal['version'] != 1
-            or journal['status'] != 'admitted'):
+    if not admission_schema_valid(journal) or journal['status'] != 'admitted':
         return None
     try:
         _validate(completion_id, journal['host_id'], journal['guest_id'], None)
@@ -54,10 +53,14 @@ async def _active_identity(admissions, users, completion_id, user_id):
         return None
     if user_id not in (journal['host_id'], journal['guest_id']):
         return None
+    accounts = []
     for uid, other in ((journal['host_id'], journal['guest_id']), (journal['guest_id'], journal['host_id'])):
         account = await users.find_one({'id': uid, 'account_deletion_pending': {'$ne': True}})
         if account is None or other in (account.get('blocked_user_ids') or []):
             return None
+        accounts.append(account)
+    if not safety_tokens_match(journal, accounts):
+        return None
     return journal
 
 
@@ -150,10 +153,7 @@ async def finalize_battle(states, admissions, completions, users, completion_id,
         if user_id not in (existing['host_id'], existing['guest_id']):
             return {'status': 'inactive'}
         journal = await admissions.find_one({'_id': completion_id})
-        if (not isinstance(journal, dict)
-                or set(journal) != {'_id', 'version', 'host_id', 'guest_id', 'status'}
-                or type(journal.get('version')) is not int or journal['version'] != 1
-                or journal['status'] not in ('admitted', 'cancelled')):
+        if not admission_schema_valid(journal) or journal['status'] not in ('admitted', 'cancelled'):
             return {'status': 'inactive'}
         try:
             _validate(completion_id, journal['host_id'], journal['guest_id'], None,

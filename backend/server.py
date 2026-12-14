@@ -26,13 +26,13 @@ from pydantic import BaseModel, EmailStr, Field, ConfigDict, StrictInt
 
 try:
     from .battle_completion_recovery import redact_completion_participant
-    from .battle_admission import redact_admission_participant
+    from .battle_admission import redact_admission_participant, safety_token_key
     from .block_audit_recovery import retain_block_audit_once
     from .game_tables import mount_table_routes
     from .release_identity import backend_source_fingerprint
 except ImportError:
     from battle_completion_recovery import redact_completion_participant
-    from battle_admission import redact_admission_participant
+    from battle_admission import redact_admission_participant, safety_token_key
     from block_audit_recovery import retain_block_audit_once
     from game_tables import mount_table_routes
     from release_identity import backend_source_fingerprint
@@ -519,7 +519,8 @@ async def delete_account(body: AccountDeletionIn, user: dict = Depends(get_curre
     # still be retried through this password-confirmed endpoint.
     await db.users.update_one({"id": uid}, {"$set": {"account_deletion_pending": True}})
     await db.users.update_many({}, {"$pull": {"friend_ids": uid, "blocked_user_ids": uid,
-        "block_audit_intents": {"target_ref": deleted_ref}}})
+        "block_audit_intents": {"target_ref": deleted_ref}},
+        "$unset": {"battle_safety_tokens." + safety_token_key(uid): ""}})
     await db.game_events.delete_many({"user_id": uid})
     await db.game_tables.delete_many({"participant_ids": uid})
     await redact_completion_participant(db.battle_completions, uid)
@@ -1620,7 +1621,7 @@ async def cancel_pair_battle_admissions(actor_id: str, target_id: str):
     # Retain identities and reserved reward slots as a permanent replay fence.
     # Bulk cancellation is idempotent, including after an unknown write ack.
     await db.battle_admissions.update_many(
-        {"version": 1, "status": {"$in": ["admitting", "admitted"]}, "$or": [
+        {"version": {"$in": [1, 2]}, "status": {"$in": ["admitting", "admitted"]}, "$or": [
             {"host_id": actor_id, "guest_id": target_id},
             {"host_id": target_id, "guest_id": actor_id},
         ]},
@@ -1670,6 +1671,9 @@ async def block_user(target_user_id: str, user: dict = Depends(get_current_user)
             {"id": user["id"], "account_deletion_pending": {"$ne": True},
              "block_audit_intents": {"$elemMatch": {"id": intent["id"], "target_ref": target_ref}}},
             {"$addToSet": {"blocked_user_ids": target_user_id},
+             # Same atomic write as the block; survives unblock and unknown ack.
+             # Stable attempt identity prevents retries from advancing the fence.
+             "$set": {"battle_safety_tokens." + safety_token_key(target_user_id): intent["id"]},
              "$pull": {"friend_ids": target_user_id, "block_audit_intents": {"id": intent["id"]}}},
         )
     # A delayed block write must not restore a reference after deletion's sweep.
@@ -1680,7 +1684,8 @@ async def block_user(target_user_id: str, user: dict = Depends(get_current_user)
     if actor_gone or target_gone:
         await db.users.update_one({"id": user["id"]},
             {"$pull": {"blocked_user_ids": target_user_id,
-                       "block_audit_intents": {"target_ref": target_ref}}})
+                       "block_audit_intents": {"target_ref": target_ref}},
+             "$unset": {"battle_safety_tokens." + safety_token_key(target_user_id): ""}})
         if report:
             await retain_block_audit_once(db, report, _deleted_account_ref)
         raise HTTPException(status_code=401 if actor_gone else 404,

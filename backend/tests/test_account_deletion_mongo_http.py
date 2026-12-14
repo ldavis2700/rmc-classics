@@ -13,6 +13,10 @@ import motor.motor_asyncio
 import pytest
 
 from test_password_boundary_http import (
+    test_durable_admission_remembers_block_after_late_insert,
+    test_battle_safety_token_private_retry_stable_and_deleted,
+    test_durable_admission_safety_corruption_fails_closed,
+    test_durable_move_checks_safety_binding_independently_of_cleanup,
     test_http_block_cancels_durable_battles_before_unblock,
     test_durable_battle_block_fences_admission_and_moves,
     test_battle_http_revision_rejects_stale_or_invalid_moves,
@@ -298,3 +302,57 @@ asyncio.run(main())
     assert db.users.find_one({'id': 'guest'}) == guest
     assert db.battle_completions.count_documents({}) == 1
     assert db.battle_game_states.find_one({'_id': cid}) == history
+
+
+@pytest.mark.parametrize('role', ['host', 'guest'])
+def test_admission_safety_binding_survives_process_exit(server, role):
+    """No finally executes after late insert; a fresh process must fence replay."""
+    import json
+    import subprocess
+    import sys
+    uri, name = os.environ['RMC_TEST_MONGO_URL'], server.db.name
+    db = server.db.client.delegate[name]
+    cid = str(uuid.uuid4())
+    db.users.insert_many([{'id': uid, 'xp': 0} for uid in ('host', 'guest')])
+    child = r'''
+import asyncio, json, os, re, sys
+import dotenv
+dotenv.load_dotenv = lambda *a, **k: False
+import server
+from battle_admission import admit_battle
+uri, name, cid, role, mode = sys.argv[1:]
+assert uri == 'mongodb://127.0.0.1:27017/?serverSelectionTimeoutMS=5000'
+assert re.fullmatch(r'rmc_deletion_test_[0-9a-f]{32}', name)
+async def main():
+    db = server.db
+    other = 'guest' if role == 'host' else 'host'
+    class Admissions:
+        def __getattr__(self, key): return getattr(db.battle_admissions, key)
+        async def insert_one(self, document):
+            await server.block_user(other, await db.users.find_one({'id': role}))
+            await server.unblock_user(other, await db.users.find_one({'id': role}))
+            await db.battle_admissions.insert_one(document)
+            os._exit(73)
+    result = await admit_battle(Admissions() if mode == 'crash' else db.battle_admissions,
+        db.users, cid, 'host', 'guest', receipt_limit=1)
+    print(json.dumps(result))
+asyncio.run(main())
+'''
+    env = {'PATH': os.environ.get('PATH', ''),
+           'PYTHONPATH': str(Path(__file__).resolve().parents[1]),
+           'MONGO_URL': uri, 'DB_NAME': name,
+           'JWT_SECRET': 'isolated-process-exit-test-not-a-real-secret'}
+    def invoke(mode):
+        return subprocess.run([sys.executable, '-c', child, uri, name, cid, role, mode],
+            env=env, cwd=Path(__file__).parent, capture_output=True, text=True, timeout=30)
+    crashed = invoke('crash')
+    assert crashed.returncode == 73, crashed.stderr
+    assert db.battle_admissions.find_one({'_id': cid})['status'] == 'admitting'
+    for expected in ('blocked', 'cancelled'):
+        resumed = invoke('resume')
+        assert resumed.returncode == 0, resumed.stderr
+        assert json.loads(resumed.stdout)['status'] == expected
+    assert db.battle_admissions.find_one({'_id': cid})['status'] == 'cancelled'
+    assert db.users.count_documents({'battle_reward_receipts': {'$exists': True}}) == 0
+    assert db.users.count_documents({'xp': 0}) == 2
+    assert db.battle_completions.count_documents({}) == 0

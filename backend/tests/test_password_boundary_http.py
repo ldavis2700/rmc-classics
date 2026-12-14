@@ -1380,6 +1380,7 @@ def test_block_write_racing_deletion_cannot_restore_reference(
                 assert audit[field] == server._deleted_account_ref(ids[deleted_index])
                 assert 'requested a block' in audit['reason']
                 assert not actor or actor.get('block_audit_intents', []) == []
+                assert not actor or server.safety_token_key(ids[1]) not in actor.get('battle_safety_tokens', {})
             else:
                 assert response.status_code == 200
                 assert ids[1] in actor["blocked_user_ids"]
@@ -2494,7 +2495,9 @@ def test_block_retry_recovers_uncertain_writes(server, monkeypatch, phase, after
             assert user['blocked_user_ids'].count(target) == 1
             assert user.get('block_audit_intents', []) == []
             assert 'block_audit_intents' not in server.public_user(user)
+            assert user['battle_safety_tokens'][server.safety_token_key(target)] == retained['id']
             assert (await client.delete('/api/safety/block/' + target, headers=headers)).status_code == 200
+            assert (await original.users.find_one({'id': actor}))['battle_safety_tokens'] == user['battle_safety_tokens']
             assert (await client.post('/api/safety/block/' + target, headers=headers)).status_code == 200
             assert await original.safety_reports.count_documents({'context': 'block'}) == 2
     asyncio.run(run())
@@ -4790,4 +4793,136 @@ def test_http_block_cancels_durable_battles_before_unblock(server, monkeypatch, 
             assert account['battle_reward_receipts'] == receipt
             assert await original.battle_completions.count_documents({}) == 0
             if action == 'block': assert await original.safety_reports.count_documents({'context': 'block'}) == 1
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('role', ['host', 'guest'])
+@pytest.mark.parametrize('lost_ack', [False, True])
+@pytest.mark.parametrize('legacy', [False, True])
+def test_durable_admission_remembers_block_after_late_insert(server, role, lost_ack, legacy):
+    from pymongo.errors import AutoReconnect
+    from battle_admission import admit_battle
+    from battle_game_state import persist_battle_move, finalize_battle
+    async def run():
+        db, cid = server.db, str(uuid.uuid4())
+        await db.users.insert_many([{'id': uid, 'xp': 0} for uid in ('host', 'guest', 'other')])
+        other = 'guest' if role == 'host' else 'host'
+        unrelated = str(uuid.uuid4())
+        assert (await admit_battle(db.battle_admissions, db.users, unrelated, role, 'other', receipt_limit=4))['status'] == 'admitted'
+        unavailable = False
+        class Users:
+            def __getattr__(self, key): return getattr(db.users, key)
+            async def find_one(self, *a, **k):
+                if unavailable: raise AutoReconnect('synthetic process unavailable during cleanup')
+                return await db.users.find_one(*a, **k)
+        class Admissions:
+            def __getattr__(self, key): return getattr(db.battle_admissions, key)
+            async def insert_one(self, document, *a, **k):
+                nonlocal unavailable
+                # Both cancellation scans miss this not-yet-inserted identity.
+                await server.block_user(other, await db.users.find_one({'id': role}))
+                await server.unblock_user(other, await db.users.find_one({'id': role}))
+                if legacy:
+                    document = {key: value for key, value in document.items() if not key.endswith('_safety_token')}
+                    document['version'] = 1
+                result = await db.battle_admissions.insert_one(document, *a, **k)
+                if lost_ack:
+                    unavailable = True
+                    raise AutoReconnect('synthetic unknown insert acknowledgment')
+                return result
+        if lost_ack:
+            with pytest.raises(AutoReconnect):
+                await admit_battle(Admissions(), Users(), cid, 'host', 'guest', receipt_limit=4)
+        else:
+            assert (await admit_battle(Admissions(), Users(), cid, 'host', 'guest', receipt_limit=4))['status'] == 'blocked'
+        # Fresh collection handles model restart: no in-memory snapshot survives.
+        for _ in range(2):
+            assert (await admit_battle(db['battle_admissions'], db['users'], cid, 'host', 'guest', receipt_limit=4))['status'] in ('blocked', 'cancelled')
+        assert (await db.battle_admissions.find_one({'_id': cid}))['status'] == 'cancelled'
+        assert (await persist_battle_move(db.battle_game_states, db.battle_admissions, db.users, cid, 'host', 0, 0))['status'] == 'inactive'
+        await db.battle_game_states.insert_one({'_id': cid, 'version': 1, 'moves': [0, 1, 0, 1, 0, 1, 0]})
+        assert (await finalize_battle(db.battle_game_states, db.battle_admissions, db.battle_completions, db.users, cid, 'host', server.calculate_battle_reward, receipt_limit=4))['status'] == 'inactive'
+        assert await db.battle_completions.count_documents({}) == 0
+        assert await db.users.count_documents({'xp': 0}) == 3
+        # The fence is pair-specific, and new server-owned games remain possible.
+        assert (await persist_battle_move(db.battle_game_states, db.battle_admissions, db.users, unrelated, role, 0, 0))['status'] == 'persisted'
+        fresh = str(uuid.uuid4())
+        assert (await admit_battle(db.battle_admissions, db.users, fresh, 'host', 'guest', receipt_limit=4))['status'] == 'admitted'
+        assert (await persist_battle_move(db.battle_game_states, db.battle_admissions, db.users, fresh, 'host', 0, 0))['status'] == 'persisted'
+    asyncio.run(run())
+
+
+def test_battle_safety_token_private_retry_stable_and_deleted(server):
+    from battle_admission import safety_token_key
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app), base_url='http://test') as client:
+            accounts = [(await client.post('/api/auth/register', json=payload('safety-token', f'token-{i}@example.com'))).json() for i in range(3)]
+            actor, target, other = [a['user']['id'] for a in accounts]
+            headers = {'Authorization': 'Bearer ' + accounts[0]['token']}
+            url = '/api/safety/block/' + target
+            assert (await client.post(url, headers=headers)).status_code == 200
+            tokens = (await server.db.users.find_one({'id': actor}))['battle_safety_tokens']
+            first = tokens[safety_token_key(target)]
+            assert (await client.post(url, headers=headers)).status_code == 200
+            assert (await client.delete(url, headers=headers)).status_code == 200
+            assert (await server.db.users.find_one({'id': actor}))['battle_safety_tokens'] == tokens
+            profile = await client.get('/api/auth/me', headers=headers)
+            assert profile.status_code == 200
+            assert 'battle_safety_tokens' not in profile.text and first not in profile.text
+            assert (await client.post(url, headers=headers)).status_code == 200
+            assert (await server.db.users.find_one({'id': actor}))['battle_safety_tokens'][safety_token_key(target)] != first
+            assert (await client.post('/api/safety/block/' + other, headers=headers)).status_code == 200
+            other_token = (await server.db.users.find_one({'id': actor}))['battle_safety_tokens'][safety_token_key(other)]
+            response = await client.request('DELETE', '/api/auth/account',
+                headers={'Authorization': 'Bearer ' + accounts[1]['token']},
+                json={'password': 'safety-token'})
+            assert response.status_code == 200
+            assert (await server.db.users.find_one({'id': actor}))['battle_safety_tokens'] == {safety_token_key(other): other_token}
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('case', ['account_map', 'account_token', 'missing_token', 'invalid_token', 'extra_field', 'legacy_extra'])
+def test_durable_admission_safety_corruption_fails_closed(server, case):
+    from battle_admission import admit_battle, safety_token_key
+    from battle_game_state import persist_battle_move
+    async def run():
+        db, cid = server.db, str(uuid.uuid4())
+        await db.users.insert_many([{'id': uid, 'xp': 0} for uid in ('host', 'guest')])
+        assert (await admit_battle(db.battle_admissions, db.users, cid, 'host', 'guest', receipt_limit=1))['status'] == 'admitted'
+        if case.startswith('account_'):
+            tokens = [] if case == 'account_map' else {safety_token_key('guest'): 'invalid'}
+            await db.users.update_one({'id': 'host'}, {'$set': {'battle_safety_tokens': tokens}})
+        else:
+            update = {'missing_token': {'$unset': {'host_safety_token': ''}},
+                      'invalid_token': {'$set': {'host_safety_token': 7}},
+                      'extra_field': {'$set': {'unexpected': True}},
+                      'legacy_extra': {'$set': {'version': 1}}}[case]
+            await db.battle_admissions.update_one({'_id': cid}, update)
+        assert (await admit_battle(db.battle_admissions, db.users, cid, 'host', 'guest', receipt_limit=1))['status'] == ('corrupt_safety' if case.startswith('account_') else 'corrupt_admission')
+        assert (await persist_battle_move(db.battle_game_states, db.battle_admissions, db.users, cid, 'host', 0, 0))['status'] == 'inactive'
+        assert await db.battle_game_states.count_documents({}) == 0
+        assert await db.users.count_documents({'xp': 0}) == 2
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('role', ['host', 'guest'])
+def test_durable_move_checks_safety_binding_independently_of_cleanup(server, role):
+    from battle_admission import admit_battle
+    from battle_game_state import persist_battle_move, finalize_battle
+    async def run():
+        db, cid = server.db, str(uuid.uuid4())
+        await db.users.insert_many([{'id': uid, 'xp': 0} for uid in ('host', 'guest')])
+        await admit_battle(db.battle_admissions, db.users, cid, 'host', 'guest', receipt_limit=1)
+        old = await db.battle_admissions.find_one({'_id': cid})
+        other = 'guest' if role == 'host' else 'host'
+        await server.block_user(other, await db.users.find_one({'id': role}))
+        await server.unblock_user(other, await db.users.find_one({'id': role}))
+        # Model an admitted record arriving after the bulk scans, without retrying
+        # admission first. Each gameplay/finalization gate must inspect the token.
+        await db.battle_admissions.replace_one({'_id': cid}, old)
+        assert (await persist_battle_move(db.battle_game_states, db.battle_admissions, db.users, cid, 'host', 0, 0))['status'] == 'inactive'
+        await db.battle_game_states.insert_one({'_id': cid, 'version': 1, 'moves': [0, 1, 0, 1, 0, 1, 0]})
+        assert (await finalize_battle(db.battle_game_states, db.battle_admissions, db.battle_completions, db.users, cid, 'host', server.calculate_battle_reward, receipt_limit=1))['status'] == 'inactive'
+        assert await db.battle_completions.count_documents({}) == 0
+        assert await db.users.count_documents({'xp': 0}) == 2
     asyncio.run(run())
