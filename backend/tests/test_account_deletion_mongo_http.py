@@ -13,6 +13,7 @@ import motor.motor_asyncio
 import pytest
 
 from test_password_boundary_http import (
+    test_finalization_terminal_decision_controls_awards,
     test_outcome_decision_orders_concurrency_and_unknown_ack,
     test_outcome_decision_rejects_unproven_results,
     test_battle_finalization_rechecks_admission_after_history_read,
@@ -214,7 +215,7 @@ asyncio.run(main())
     assert db.users.count_documents({}) == 1
 
 
-@pytest.mark.parametrize('phase', ['outcome_committed', 'host_committed', 'guest_committed'])
+@pytest.mark.parametrize('phase', ['decision_committed', 'outcome_committed', 'host_committed', 'guest_committed'])
 @pytest.mark.parametrize('delete_host', [False, True])
 def test_battle_finalization_survives_process_exit(server, phase, delete_host):
     """Abrupt exit after a real committed write, then recover in fresh processes."""
@@ -238,13 +239,21 @@ import dotenv
 dotenv.load_dotenv = lambda *a, **k: False
 from motor.motor_asyncio import AsyncIOMotorClient
 from battle_game_state import finalize_battle
-from server import calculate_battle_reward
+from server import calculate_battle_reward, block_user
 uri, name, cid, phase = sys.argv[1:]
 assert uri == 'mongodb://127.0.0.1:27017/?serverSelectionTimeoutMS=5000'
 assert re.fullmatch(r'rmc_deletion_test_[0-9a-f]{32}', name)
 async def main():
     client = AsyncIOMotorClient(uri)
     db = client[name]
+    class Decisions:
+        def __getattr__(self, key): return getattr(db.battle_outcome_decisions, key)
+        async def insert_one(self, document):
+            result = await db.battle_outcome_decisions.insert_one(document)
+            if phase == 'decision_committed':
+                await block_user('guest', await db.users.find_one({'id': 'host'}))
+                os._exit(73)
+            return result
     class Outcomes:
         def __getattr__(self, key): return getattr(db.battle_completions, key)
         async def insert_one(self, document):
@@ -260,7 +269,7 @@ async def main():
             return result
     try:
         result = await finalize_battle(db.battle_game_states, db.battle_admissions,
-            Outcomes(), Users(), cid, 'guest', calculate_battle_reward, receipt_limit=1)
+            Outcomes(), Users(), cid, 'guest', calculate_battle_reward, receipt_limit=1, decisions=Decisions())
         print(json.dumps(result))
     finally:
         client.close()
@@ -276,8 +285,12 @@ asyncio.run(main())
             env=env, cwd=Path(__file__).parent, capture_output=True, text=True, timeout=30)
     exited = invoke(phase)
     assert exited.returncode == 73, exited.stderr
-    assert db.battle_completions.find_one({'_id': cid})['winner'] == 'host'
-    assert db.users.find_one({'id': 'host'})['xp'] == (0 if phase == 'outcome_committed' else 30)
+    if phase == 'decision_committed':
+        assert db.battle_completions.find_one({'_id': cid}) is None
+        assert db.battle_outcome_decisions.find_one({'_id': cid})['status'] == 'completed'
+    else:
+        assert db.battle_completions.find_one({'_id': cid})['winner'] == 'host'
+    assert db.users.find_one({'id': 'host'})['xp'] == (0 if phase in ('decision_committed', 'outcome_committed') else 30)
     assert db.users.find_one({'id': 'guest'})['xp'] == (5 if phase == 'guest_committed' else 0)
     if delete_host:
         # Model already-completed deletion between processes. Actual deletion

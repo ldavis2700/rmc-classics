@@ -97,13 +97,17 @@ def test_disabled_accounts_cannot_login_or_reuse_existing_tokens():
     assert "user.get('disabled')" in source["get_current_user"]
 
 
-def test_repeated_block_does_not_flood_moderation_queue():
+def test_repeated_block_does_not_flood_moderation_queue(monkeypatch):
     """Execute the route without importing FastAPI or connecting to Mongo."""
     import asyncio
     from datetime import datetime, timezone
     from types import SimpleNamespace
     from unittest.mock import AsyncMock
     import uuid
+    monkeypatch.syspath_prepend(str(SERVER.parent))
+    async def no_admissions():
+        if False:
+            yield None
 
     tree = ast.parse(SERVER.read_text())
     node = next(node for node in tree.body
@@ -128,7 +132,7 @@ def test_repeated_block_does_not_flood_moderation_queue():
     namespace = {
         "db": SimpleNamespace(users=users, safety_reports=reports,
                               game_tables=SimpleNamespace(update_many=AsyncMock()),
-                              battle_admissions=SimpleNamespace(update_many=AsyncMock())),
+                              battle_admissions=SimpleNamespace(update_many=AsyncMock(), find=lambda query: no_admissions())),
         "uuid": uuid, "datetime": datetime, "timezone": timezone,
         "_deleted_account_ref": lambda uid: "deleted:" + uid,
         "HTTPException": FakeHTTPException, "_battle_rooms": {},

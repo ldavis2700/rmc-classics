@@ -120,7 +120,7 @@ async def persist_battle_move(states, admissions, users, completion_id, user_id,
     return result
 
 
-async def finalize_battle(states, admissions, completions, users, completion_id, user_id, calculate, *, receipt_limit):
+async def finalize_battle(states, admissions, completions, users, completion_id, user_id, calculate, *, receipt_limit, decisions):
     """Staged ended-history -> immutable outcome -> duplicate-safe awards.
 
     Caller authenticates user_id and supplies the trusted reward calculator.
@@ -128,15 +128,35 @@ async def finalize_battle(states, admissions, completions, users, completion_id,
     Existing completion membership allows a surviving player to finish recovery
     after the other account's deletion; deleted identities are never restored.
     Exceptions propagate; retries must use the SAME server-owned game UUID.
+    The mandatory decisions collection orders block cancellation against new
+    outcomes. A committed decision survives interruption before materialization;
+    cancelled games stay closed while earned XP can settle after block/deletion.
     """
     if __package__:
         from .battle_completion_recovery import record_completion, recover_completion
+        from .battle_outcome_decision import commit_outcome, _valid
     else:
         from battle_completion_recovery import record_completion, recover_completion
+        from battle_outcome_decision import commit_outcome, _valid
     _validate_identity(user_id, completion_id, receipt_limit)
     if await users.find_one({'id': user_id, 'account_deletion_pending': {'$ne': True}}) is None:
         return {'status': 'inactive'}
     existing = await completions.find_one({'_id': completion_id})
+    needs_record = existing is None
+    decision = await decisions.find_one({'_id': completion_id})
+    if decision is not None and (not _valid(decision) or decision['_id'] != completion_id):
+        return {'status': 'corrupt_decision'}
+    committed = decision is not None and decision['status'] == 'completed'
+    if needs_record and decision is not None and not committed:
+        return {'status': 'inactive'}
+    if needs_record and committed:
+        # The terminal decision may survive a crash before materialization and
+        # subsequent blocking. It is earned XP, not permission to resume play.
+        proof = await admissions.find_one({'_id': completion_id})
+        if not admission_schema_valid(proof) or proof['status'] not in ('admitted', 'cancelled'):
+            return {'status': 'inactive'}
+        existing = {'_id': completion_id, 'version': 1, 'host_id': proof['host_id'],
+                    'guest_id': proof['guest_id'], 'winner': decision['winner']}
     journal = None
     if existing is None:
         journal = await _active_identity(admissions, users, completion_id, user_id)
@@ -182,15 +202,17 @@ async def finalize_battle(states, admissions, completions, users, completion_id,
         return {'status': 'not_ended'}
     if existing is not None and existing['winner'] != state['winner']:
         return {'status': 'identity_conflict'}
-    if existing is None:
-        # Reading durable history yields to concurrent block/deletion cleanup.
-        # Do not turn that stale entry-gate snapshot into a NEW completion.
-        # This is a pre-write revalidation, not a cross-collection transaction;
-        # atomic authorization/insert fencing remains required before live use.
-        if await _active_identity(admissions, users, completion_id, user_id) != journal:
+    if committed and decision['moves'] != document['moves']:
+        return {'status': 'identity_conflict'}
+    if needs_record:
+        if not committed and await _active_identity(admissions, users, completion_id, user_id) != journal:
             return {'status': 'inactive'}
+        terminal = await commit_outcome(decisions, completion_id, document['moves'])
+        if terminal['status'] != 'completed':
+            return {'status': 'inactive'} if terminal['status'] == 'cancelled' else terminal
         result = await record_completion(completions, completion_id,
-            journal['host_id'], journal['guest_id'], state['winner'], users=users)
+            journal['host_id'], journal['guest_id'], state['winner'], users=users,
+            allow_redacted=committed)
         if result['status'] != 'recorded':
             return result
     # Sequential participant awards have durable receipts. A crash between them

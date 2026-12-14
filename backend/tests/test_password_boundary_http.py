@@ -4601,16 +4601,16 @@ def test_durable_battle_finalization_recovers_partial_awards(server, failure):
         args = (db.battle_game_states, db.battle_admissions, Outcomes(), Users(), cid, 'host', server.calculate_battle_reward)
         if failure != 'none':
             with pytest.raises(RuntimeError, match='synthetic interruption'):
-                await finalize_battle(*args, receipt_limit=1)
+                await finalize_battle(*args, receipt_limit=1, decisions=db.battle_outcome_decisions)
         else:
-            assert (await finalize_battle(*args, receipt_limit=1))['status'] == 'resolved'
+            assert (await finalize_battle(*args, receipt_limit=1, decisions=db.battle_outcome_decisions))['status'] == 'resolved'
         if failure in ('block_host', 'block_guest'):
             assert (await db.battle_admissions.find_one({'_id': cid}))['status'] == 'cancelled'
             assert (await persist_battle_move(db.battle_game_states, db.battle_admissions, db.users, cid, 'host', 0, 0))['status'] == 'inactive'
         # Discard the request/wrappers and recover using stored state only.
         async def resume(uid):
             return await finalize_battle(db['battle_game_states'], db['battle_admissions'],
-                db['battle_completions'], db['users'], cid, uid, server.calculate_battle_reward, receipt_limit=1)
+                db['battle_completions'], db['users'], cid, uid, server.calculate_battle_reward, receipt_limit=1, decisions=db.battle_outcome_decisions)
         assert (await resume('outsider'))['status'] == 'inactive'
         assert (await resume('guest'))['status'] == 'resolved'
         first = [await db.users.find_one({'id': uid}) for uid in ('host', 'guest')]
@@ -4651,7 +4651,7 @@ def test_durable_battle_finalization_rejects_unproven_outcomes(server, case):
                 'winner': 'host' if case == 'participant_conflict' else 'guest'})
         before = [await db.users.find_one({'id': uid}) for uid in ('host', 'guest')]
         result = await finalize_battle(db.battle_game_states, db.battle_admissions, db.battle_completions,
-            db.users, cid, 'host', server.calculate_battle_reward, receipt_limit=1)
+            db.users, cid, 'host', server.calculate_battle_reward, receipt_limit=1, decisions=db.battle_outcome_decisions)
         assert result['status'] == {'cancelled': 'inactive', 'conflict': 'identity_conflict', 'participant_conflict': 'identity_conflict'}.get(case, case)
         assert [await db.users.find_one({'id': uid}) for uid in ('host', 'guest')] == before
         assert await db.battle_completions.count_documents({}) == (1 if case in ('conflict', 'participant_conflict') else 0)
@@ -4735,7 +4735,7 @@ def test_durable_battle_block_fences_admission_and_moves(server, role, phase):
             assert stored is None if phase == 'before_move' else stored['moves'] == [0]
             # No new outcome may be materialized for a blocked relationship.
             await db.battle_game_states.replace_one({'_id': cid}, {'_id': cid, 'version': 1, 'moves': [0, 1, 0, 1, 0, 1, 0]}, upsert=True)
-            result = await finalize_battle(db.battle_game_states, db.battle_admissions, db.battle_completions, db.users, cid, 'host', server.calculate_battle_reward, receipt_limit=1)
+            result = await finalize_battle(db.battle_game_states, db.battle_admissions, db.battle_completions, db.users, cid, 'host', server.calculate_battle_reward, receipt_limit=1, decisions=db.battle_outcome_decisions)
             assert result['status'] == 'inactive'
         assert await db.users.count_documents({'xp': 0}) == 2
         assert await db.battle_completions.count_documents({}) == 0
@@ -4745,7 +4745,8 @@ def test_durable_battle_block_fences_admission_and_moves(server, role, phase):
 @pytest.mark.parametrize('action', ['block', 'unblock'])
 @pytest.mark.parametrize('after_write', [False, True])
 @pytest.mark.parametrize('reverse', [False, True])
-def test_http_block_cancels_durable_battles_before_unblock(server, monkeypatch, action, after_write, reverse):
+@pytest.mark.parametrize('fault_stage', ['bulk', 'decision'])
+def test_http_block_cancels_durable_battles_before_unblock(server, monkeypatch, action, after_write, reverse, fault_stage):
     from pymongo.errors import AutoReconnect
     async def run():
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app, raise_app_exceptions=False), base_url='http://test') as client:
@@ -4767,13 +4768,23 @@ def test_http_block_cancels_durable_battles_before_unblock(server, monkeypatch, 
                 def __getattr__(self, key): return getattr(original.battle_admissions, key)
                 async def update_many(self, query, update, *a, **k):
                     nonlocal failed
-                    if not failed:
+                    if fault_stage == 'bulk' and not failed:
                         failed = True
                         if after_write: await original.battle_admissions.update_many(query, update, *a, **k)
                         raise AutoReconnect('synthetic cancellation acknowledgment failure')
                     return await original.battle_admissions.update_many(query, update, *a, **k)
+            class Decisions:
+                def __getattr__(self, key): return getattr(original.battle_outcome_decisions, key)
+                async def insert_one(self, document):
+                    nonlocal failed
+                    if fault_stage == 'decision' and not failed:
+                        failed = True
+                        if after_write: await original.battle_outcome_decisions.insert_one(document)
+                        raise AutoReconnect('synthetic terminal cancellation acknowledgment failure')
+                    return await original.battle_outcome_decisions.insert_one(document)
             class Database:
                 battle_admissions = Admissions()
+                battle_outcome_decisions = Decisions()
                 def __getattr__(self, key): return getattr(original, key)
             monkeypatch.setattr(server, 'db', Database())
             server._battle_rooms['CANCEL'] = {'host_id': host, 'guest_id': guest}
@@ -4787,7 +4798,9 @@ def test_http_block_cancels_durable_battles_before_unblock(server, monkeypatch, 
             assert (await client.delete('/api/safety/block/' + target, headers=headers)).status_code == 200
             for i in range(2):
                 assert await original.battle_admissions.find_one({'_id': ids[i]}) == {**docs[i], 'status': 'cancelled'}
+                assert (await original.battle_outcome_decisions.find_one({'_id': ids[i]}))['status'] == 'cancelled'
             assert await original.battle_admissions.find_one({'_id': ids[2]}) == docs[2]
+            assert await original.battle_outcome_decisions.count_documents({}) == 2
             account = await original.users.find_one({'id': actor})
             assert target not in account.get('blocked_user_ids', [])
             assert account['battle_reward_receipts'] == receipt
@@ -4841,7 +4854,7 @@ def test_durable_admission_remembers_block_after_late_insert(server, role, lost_
         assert (await db.battle_admissions.find_one({'_id': cid}))['status'] == 'cancelled'
         assert (await persist_battle_move(db.battle_game_states, db.battle_admissions, db.users, cid, 'host', 0, 0))['status'] == 'inactive'
         await db.battle_game_states.insert_one({'_id': cid, 'version': 1, 'moves': [0, 1, 0, 1, 0, 1, 0]})
-        assert (await finalize_battle(db.battle_game_states, db.battle_admissions, db.battle_completions, db.users, cid, 'host', server.calculate_battle_reward, receipt_limit=4))['status'] == 'inactive'
+        assert (await finalize_battle(db.battle_game_states, db.battle_admissions, db.battle_completions, db.users, cid, 'host', server.calculate_battle_reward, receipt_limit=4, decisions=db.battle_outcome_decisions))['status'] == 'inactive'
         assert await db.battle_completions.count_documents({}) == 0
         assert await db.users.count_documents({'xp': 0}) == 3
         # The fence is pair-specific, and new server-owned games remain possible.
@@ -4922,7 +4935,7 @@ def test_durable_move_checks_safety_binding_independently_of_cleanup(server, rol
         await db.battle_admissions.replace_one({'_id': cid}, old)
         assert (await persist_battle_move(db.battle_game_states, db.battle_admissions, db.users, cid, 'host', 0, 0))['status'] == 'inactive'
         await db.battle_game_states.insert_one({'_id': cid, 'version': 1, 'moves': [0, 1, 0, 1, 0, 1, 0]})
-        assert (await finalize_battle(db.battle_game_states, db.battle_admissions, db.battle_completions, db.users, cid, 'host', server.calculate_battle_reward, receipt_limit=1))['status'] == 'inactive'
+        assert (await finalize_battle(db.battle_game_states, db.battle_admissions, db.battle_completions, db.users, cid, 'host', server.calculate_battle_reward, receipt_limit=1, decisions=db.battle_outcome_decisions))['status'] == 'inactive'
         assert await db.battle_completions.count_documents({}) == 0
         assert await db.users.count_documents({'xp': 0}) == 2
     asyncio.run(run())
@@ -4949,12 +4962,12 @@ def test_battle_finalization_rechecks_admission_after_history_read(server, role,
                     await server.unblock_user(other, await db.users.find_one({'id': role}))
                 return document
         result = await finalize_battle(States(), db.battle_admissions, db.battle_completions, db.users,
-            cid, 'host', server.calculate_battle_reward, receipt_limit=1)
+            cid, 'host', server.calculate_battle_reward, receipt_limit=1, decisions=db.battle_outcome_decisions)
         assert result['status'] == 'inactive'
         assert await db.battle_completions.count_documents({}) == 0
         for _ in range(2):
             assert (await finalize_battle(db.battle_game_states, db.battle_admissions, db.battle_completions,
-                db.users, cid, 'host', server.calculate_battle_reward, receipt_limit=1))['status'] == 'inactive'
+                db.users, cid, 'host', server.calculate_battle_reward, receipt_limit=1, decisions=db.battle_outcome_decisions))['status'] == 'inactive'
         assert await db.users.count_documents({'xp': 0}) == 2
         assert (await db.battle_admissions.find_one({'_id': cid}))['status'] == 'cancelled'
     asyncio.run(run())
@@ -5032,4 +5045,55 @@ def test_outcome_decision_rejects_unproven_results(server, case):
         result = await commit_outcome(c, cid, [2, 3, 2, 3, 2, 3, 2])
         assert result['status'] == ('identity_conflict' if case == 'conflict' else 'corrupt_decision')
         assert await c.find_one({'_id': cid}) == saved
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('role', ['host', 'guest'])
+@pytest.mark.parametrize('phase', ['cancel_first', 'complete_first', 'unknown_ack', 'delete_after_decision'])
+def test_finalization_terminal_decision_controls_awards(server, role, phase):
+    from battle_admission import admit_battle
+    from battle_game_state import finalize_battle
+    from pymongo.errors import AutoReconnect
+    async def run():
+        db, cid = server.db, str(uuid.uuid4())
+        password = 'decision-deletion-fixture'
+        await db.users.insert_many([{'id': uid, 'xp': 0, 'password_hash': server.hash_password(password)} for uid in ('host', 'guest')])
+        await admit_battle(db.battle_admissions, db.users, cid, 'host', 'guest', receipt_limit=1)
+        await db.battle_game_states.insert_one({'_id': cid, 'version': 1, 'moves': [0,1,0,1,0,1,0]})
+        other = 'guest' if role == 'host' else 'host'
+        async def block():
+            await server.block_user(other, await db.users.find_one({'id': role}))
+            await server.unblock_user(other, await db.users.find_one({'id': role}))
+        class Decisions:
+            def __getattr__(self, key): return getattr(db.battle_outcome_decisions, key)
+            async def insert_one(self, document):
+                if phase == 'cancel_first': await block()
+                result = await db.battle_outcome_decisions.insert_one(document)
+                if phase in ('complete_first', 'unknown_ack'): await block()
+                if phase == 'delete_after_decision':
+                    await server.delete_account(server.AccountDeletionIn(password=password), await db.users.find_one({'id': role}))
+                if phase in ('unknown_ack', 'delete_after_decision'):
+                    raise AutoReconnect('synthetic decision committed before materialization')
+                return result
+        async def finish(decisions, requester='host'):
+            return await finalize_battle(db.battle_game_states, db.battle_admissions, db.battle_completions,
+                db.users, cid, requester, server.calculate_battle_reward, receipt_limit=1, decisions=decisions)
+        if phase in ('unknown_ack', 'delete_after_decision'):
+            with pytest.raises(AutoReconnect): await finish(Decisions())
+            assert await db.battle_completions.count_documents({}) == 0
+        else:
+            assert (await finish(Decisions()))['status'] == ('inactive' if phase == 'cancel_first' else 'resolved')
+        requester = other if phase == 'delete_after_decision' else 'host'
+        for _ in range(2):
+            result = await finish(db['battle_outcome_decisions'], requester)
+            assert result['status'] == ('inactive' if phase == 'cancel_first' else 'resolved')
+        for uid, xp in (('host', 30), ('guest', 5)):
+            account = await db.users.find_one({'id': uid})
+            if phase == 'delete_after_decision' and uid == role:
+                assert account is None
+                assert (await db.battle_completions.find_one({'_id': cid}))[role + '_id'] is None
+            else:
+                assert account['xp'] == (0 if phase == 'cancel_first' else xp)
+                if phase != 'cancel_first': assert account['total_plays'] == 1
+        assert await db.battle_completions.count_documents({}) == (0 if phase == 'cancel_first' else 1)
     asyncio.run(run())

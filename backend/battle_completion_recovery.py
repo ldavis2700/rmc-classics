@@ -43,19 +43,23 @@ async def redact_completion_participant(completions, user_id):
 async def _redact_inactive(completions, users, participant_ids):
     inactive = False
     for uid in participant_ids:
+        if uid is None:
+            continue
         if await users.find_one({'id': uid, 'account_deletion_pending': {'$ne': True}}) is None:
             inactive = True
             await redact_completion_participant(completions, uid)
     return inactive
 
 
-async def record_completion(completions, completion_id, host_id, guest_id, winner, *, users):
+async def record_completion(completions, completion_id, host_id, guest_id, winner, *, users, allow_redacted=False):
     """Insert immutable outcome before awards; fence concurrent deletion.
 
     Unknown acknowledgments propagate after the post-write deletion check.
     Retry the SAME ID. No new identity, upsert, or automatic retry is permitted.
+    allow_redacted is only for trusted finalization recovering an already
+    committed terminal decision after deletion; it never authorizes gameplay.
     """
-    _validate(completion_id, host_id, guest_id, winner)
+    _validate(completion_id, host_id, guest_id, winner, allow_redacted=allow_redacted)
     participants = (host_id, guest_id)
     if await _redact_inactive(completions, users, participants):
         return {'status': 'inactive'}

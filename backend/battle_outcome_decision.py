@@ -1,11 +1,12 @@
-"""Staged first-write-wins terminal decision; no route invokes this module.
+"""First-write-wins terminal decision for block cleanup/staged finalization.
 
 Trusted callers must authenticate membership and check admission/safety tokens.
 This collection orders cancellation versus completion for one server-owned UUID;
 it does NOT atomically authorize against users/admissions in other collections.
-Before live use, BOTH cancellation and finalization must enforce this decision,
-and recovery must verify it before materializing/awarding a completion. Existing
-completion compatibility, late admission fences and rollback remain gates.
+Block cleanup and the staged finalizer use this same collection. Live battle
+routes still use the legacy path and must not be enabled for durable recovery
+until identity mapping, capacity and rollback are verified. Existing immutable
+completions remain earned evidence even when predating terminal decisions.
 No participant IDs, credentials, timestamps, TTL, deletion or pruning are stored.
 """
 from pymongo.errors import DuplicateKeyError

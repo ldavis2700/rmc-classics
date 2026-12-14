@@ -1613,6 +1613,10 @@ async def resolve_safety_report(
 
 
 async def cancel_pair_battle_admissions(actor_id: str, target_id: str):
+    if __package__:
+        from .battle_outcome_decision import cancel_outcome
+    else:
+        from battle_outcome_decision import cancel_outcome
     # Close in-process interaction even if the durable cancellation later fails.
     for room_id, room in list(_battle_rooms.items()):
         participants = {room.get("host_id"), room.get("guest_id")}
@@ -1620,6 +1624,16 @@ async def cancel_pair_battle_admissions(actor_id: str, target_id: str):
             _battle_rooms.pop(room_id, None)
     # Retain identities and reserved reward slots as a permanent replay fence.
     # Bulk cancellation is idempotent, including after an unknown write ack.
+    pair = {"version": {"$in": [1, 2]}, "status": {"$in": ["admitting", "admitted"]}, "$or": [
+        {"host_id": actor_id, "guest_id": target_id},
+        {"host_id": target_id, "guest_id": actor_id}]}
+    # Finish all terminal inserts before bulk cancellation; an interrupted sweep
+    # remains eligible on retry. Skip already-cancelled historical journals.
+    # Each terminal insert competes with finalization on the SAME unique ID.
+    async for admission in db.battle_admissions.find(pair):
+        terminal = await cancel_outcome(db.battle_outcome_decisions, admission['_id'])
+        if terminal['status'] not in ('cancelled', 'completed'):
+            raise HTTPException(status_code=503, detail="Battle cancellation requires recovery")
     await db.battle_admissions.update_many(
         {"version": {"$in": [1, 2]}, "status": {"$in": ["admitting", "admitted"]}, "$or": [
             {"host_id": actor_id, "guest_id": target_id},
