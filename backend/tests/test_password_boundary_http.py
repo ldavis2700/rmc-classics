@@ -4724,3 +4724,57 @@ def test_durable_battle_block_fences_admission_and_moves(server, role, phase):
         assert await db.users.count_documents({'xp': 0}) == 2
         assert await db.battle_completions.count_documents({}) == 0
     asyncio.run(run())
+
+
+@pytest.mark.parametrize('action', ['block', 'unblock'])
+@pytest.mark.parametrize('after_write', [False, True])
+@pytest.mark.parametrize('reverse', [False, True])
+def test_http_block_cancels_durable_battles_before_unblock(server, monkeypatch, action, after_write, reverse):
+    from pymongo.errors import AutoReconnect
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app, raise_app_exceptions=False), base_url='http://test') as client:
+            accounts = [(await client.post('/api/auth/register', json=payload('cancel-fixture', f'cancel-{i}@example.com'))).json() for i in range(2)]
+            actor, target = [a['user']['id'] for a in accounts]
+            headers = {'Authorization': 'Bearer ' + accounts[0]['token']}
+            original = server.db
+            host, guest = (target, actor) if reverse else (actor, target)
+            ids = [str(uuid.uuid4()) for _ in range(3)]
+            docs = [{'_id': ids[i], 'version': 1, 'host_id': host, 'guest_id': guest if i < 2 else 'other', 'status': status}
+                    for i, status in enumerate(['admitting', 'admitted', 'admitted'])]
+            await original.battle_admissions.insert_many(deepcopy(docs))
+            receipt = {ids[0]: {'version': 1, 'completion_id': ids[0], 'status': 'reserved'}}
+            await original.users.update_one({'id': actor}, {'$set': {'battle_reward_receipts': receipt}})
+            if action == 'unblock':
+                await original.users.update_one({'id': actor}, {'$addToSet': {'blocked_user_ids': target}})
+            failed = False
+            class Admissions:
+                def __getattr__(self, key): return getattr(original.battle_admissions, key)
+                async def update_many(self, query, update, *a, **k):
+                    nonlocal failed
+                    if not failed:
+                        failed = True
+                        if after_write: await original.battle_admissions.update_many(query, update, *a, **k)
+                        raise AutoReconnect('synthetic cancellation acknowledgment failure')
+                    return await original.battle_admissions.update_many(query, update, *a, **k)
+            class Database:
+                battle_admissions = Admissions()
+                def __getattr__(self, key): return getattr(original, key)
+            monkeypatch.setattr(server, 'db', Database())
+            server._battle_rooms['CANCEL'] = {'host_id': host, 'guest_id': guest}
+            request = client.post if action == 'block' else client.delete
+            response = await request('/api/safety/block/' + target, headers=headers)
+            assert response.status_code == 500 and failed
+            assert 'CANCEL' not in server._battle_rooms
+            assert target in (await original.users.find_one({'id': actor}))['blocked_user_ids']
+            response = await request('/api/safety/block/' + target, headers=headers)
+            assert response.status_code == 200
+            assert (await client.delete('/api/safety/block/' + target, headers=headers)).status_code == 200
+            for i in range(2):
+                assert await original.battle_admissions.find_one({'_id': ids[i]}) == {**docs[i], 'status': 'cancelled'}
+            assert await original.battle_admissions.find_one({'_id': ids[2]}) == docs[2]
+            account = await original.users.find_one({'id': actor})
+            assert target not in account.get('blocked_user_ids', [])
+            assert account['battle_reward_receipts'] == receipt
+            assert await original.battle_completions.count_documents({}) == 0
+            if action == 'block': assert await original.safety_reports.count_documents({'context': 'block'}) == 1
+    asyncio.run(run())

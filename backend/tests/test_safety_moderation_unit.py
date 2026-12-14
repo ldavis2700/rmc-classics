@@ -110,7 +110,8 @@ def test_repeated_block_does_not_flood_moderation_queue():
                 if isinstance(node, ast.AsyncFunctionDef) and node.name == "block_user")
     node.decorator_list = []
     node.args.defaults = []
-    module = ast.Module(body=[node], type_ignores=[])
+    helper = next(n for n in tree.body if isinstance(n, ast.AsyncFunctionDef) and n.name == "cancel_pair_battle_admissions")
+    module = ast.Module(body=[helper, node], type_ignores=[])
     ast.fix_missing_locations(module)
     actor = {"id": "actor", "blocked_user_ids": ["target"],
              "block_audit_intents": []}
@@ -126,7 +127,8 @@ def test_repeated_block_does_not_flood_moderation_queue():
     reports = SimpleNamespace(insert_one=AsyncMock(), update_one=AsyncMock())
     namespace = {
         "db": SimpleNamespace(users=users, safety_reports=reports,
-                              game_tables=SimpleNamespace(update_many=AsyncMock())),
+                              game_tables=SimpleNamespace(update_many=AsyncMock()),
+                              battle_admissions=SimpleNamespace(update_many=AsyncMock())),
         "uuid": uuid, "datetime": datetime, "timezone": timezone,
         "_deleted_account_ref": lambda uid: "deleted:" + uid,
         "HTTPException": FakeHTTPException, "_battle_rooms": {},
@@ -139,9 +141,11 @@ def test_repeated_block_does_not_flood_moderation_queue():
         for _ in range(3):
             response = await namespace["block_user"]("target", dict(actor))
             assert response == {"ok": True, "blocked_user_id": "target", "already_blocked": True}
+        assert namespace["db"].battle_admissions.update_many.await_count == 3
         audit.assert_not_awaited()
         legacy_audit.assert_not_awaited()
         reports.insert_one.assert_not_awaited()
         reports.update_one.assert_not_awaited()
 
     asyncio.run(run())
+

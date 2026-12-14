@@ -1611,6 +1611,23 @@ async def resolve_safety_report(
     return {"ok": True, "report_id": report_id, "status": status, "resolved_at": resolved_at}
 
 
+async def cancel_pair_battle_admissions(actor_id: str, target_id: str):
+    # Close in-process interaction even if the durable cancellation later fails.
+    for room_id, room in list(_battle_rooms.items()):
+        participants = {room.get("host_id"), room.get("guest_id")}
+        if actor_id in participants and target_id in participants:
+            _battle_rooms.pop(room_id, None)
+    # Retain identities and reserved reward slots as a permanent replay fence.
+    # Bulk cancellation is idempotent, including after an unknown write ack.
+    await db.battle_admissions.update_many(
+        {"version": 1, "status": {"$in": ["admitting", "admitted"]}, "$or": [
+            {"host_id": actor_id, "guest_id": target_id},
+            {"host_id": target_id, "guest_id": actor_id},
+        ]},
+        {"$set": {"status": "cancelled"}},
+    )
+
+
 @api.post("/safety/block/{target_user_id}")
 async def block_user(target_user_id: str, user: dict = Depends(get_current_user)):
     if user.get("account_deletion_pending"):
@@ -1672,14 +1689,11 @@ async def block_user(target_user_id: str, user: dict = Depends(get_current_user)
         raise HTTPException(status_code=409, detail="Block request was cancelled; try again")
     await db.users.update_one({"id": target_user_id}, {"$pull": {"friend_ids": user["id"]}})
     # Blocking ends any live direct interaction between the two accounts immediately.
+    await cancel_pair_battle_admissions(user["id"], target_user_id)
     await db.game_tables.update_many(
         {"participant_ids": {"$all": [user["id"], target_user_id]}, "active": True},
         {"$set": {"active": False, "status": "cancelled"}, "$inc": {"version": 1}},
     )
-    for room_id, room in list(_battle_rooms.items()):
-        participants = {room.get("host_id"), room.get("guest_id")}
-        if user["id"] in participants and target_user_id in participants:
-            _battle_rooms.pop(room_id, None)
     if already_blocked:
         return {"ok": True, "blocked_user_id": target_user_id, "already_blocked": True}
     logger.warning("SAFETY BLOCK %s queued for moderation", report["id"])
@@ -1688,6 +1702,10 @@ async def block_user(target_user_id: str, user: dict = Depends(get_current_user)
 
 @api.delete("/safety/block/{target_user_id}")
 async def unblock_user(target_user_id: str, user: dict = Depends(get_current_user)):
+    # Do not remove the safety gate after an interrupted block until its existing
+    # durable games are cancelled. A failed cleanup leaves the block retryable.
+    if target_user_id in (user.get("blocked_user_ids") or []):
+        await cancel_pair_battle_admissions(user["id"], target_user_id)
     await db.users.update_one({"id": user["id"]}, {"$pull": {
         "blocked_user_ids": target_user_id,
         "block_audit_intents": {"target_ref": _deleted_account_ref(target_user_id)}}})
