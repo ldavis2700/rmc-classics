@@ -160,8 +160,11 @@ async def finalize_battle(states, admissions, completions, users, completion_id,
                       allow_redacted=journal['status'] == 'cancelled')
         except ValueError:
             return {'status': 'inactive'}
-        if journal['status'] == 'cancelled' and all(journal[f] is not None for f in ('host_id', 'guest_id')):
-            return {'status': 'inactive'}  # Pre-game cancellation cannot authorize an award.
+        # Cancellation stops gameplay and creation of NEW outcomes. An existing
+        # immutable completion may still settle accrued XP exactly once after a
+        # block; it cannot reopen the admission. Membership, participant binding
+        # and the ended history/winner are still verified below. Without an
+        # existing completion the active-admission gate above remains mandatory.
         for field in ('host_id', 'guest_id'):
             if existing[field] is not None and journal[field] is not None and existing[field] != journal[field]:
                 return {'status': 'identity_conflict'}
