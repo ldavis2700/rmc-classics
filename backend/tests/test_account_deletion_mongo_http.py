@@ -610,3 +610,5 @@ asyncio.run(main())
         assert db.battle_admissions.count_documents({}) == db.battle_completions.count_documents({}) == 0
 
 from test_battle_waiting_room import test_waiting_join_selects_one_durable_pair
+
+from test_battle_room_controller import test_room_controller_reconnect_and_move
