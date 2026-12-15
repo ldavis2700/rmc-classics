@@ -5,6 +5,8 @@ Never reads .env or accepts a remote database URI.
 """
 import importlib.util
 import os
+import re
+from pymongo import MongoClient
 from pathlib import Path
 import uuid
 
@@ -112,6 +114,16 @@ from test_password_boundary_http import (
 )
 
 
+def drop_disposable_database(uri, db_name):
+    """Own cleanup connection: ASGI shutdown may already close the app client."""
+    if uri != "mongodb://127.0.0.1:27017/?serverSelectionTimeoutMS=5000":
+        raise RuntimeError("Cleanup requires the exact disposable loopback URI")
+    if not isinstance(db_name, str) or not re.fullmatch(r"rmc_deletion_test_[0-9a-f]{32}", db_name):
+        raise RuntimeError("Cleanup requires a generated test database name")
+    with MongoClient(uri, serverSelectionTimeoutMS=5000) as cleanup:
+        cleanup.drop_database(db_name)
+
+
 @pytest.fixture
 def server(monkeypatch):
     uri = os.environ.get("RMC_TEST_MONGO_URL")
@@ -136,10 +148,10 @@ def server(monkeypatch):
         spec.loader.exec_module(module)
         yield module
     finally:
-        # The test's asyncio.run loop has closed. Use the same client's synchronous
-        # delegate to remove only this fixture's generated database, then close.
+        # ASGI shutdown closes the application's client before fixture teardown.
+        # A separate bounded connection removes only this generated database.
         try:
-            mongo.delegate.drop_database(db_name)
+            drop_disposable_database(uri, db_name)
         finally:
             mongo.close()
 
