@@ -9,12 +9,12 @@ from pydantic import BaseModel, ConfigDict, Field
 if __package__:
     from .battle_game_state import finalize_battle
     from .battle_room_identity import _valid as valid_binding
-    from .battle_waiting_room import join_waiting_room
+    from .battle_waiting_room import join_waiting_room, cancel_waiting_room, _valid as valid_waiting_room
     from .battle_room_identity import read_battle_room, move_in_battle_room
 else:
     from battle_game_state import finalize_battle
     from battle_room_identity import _valid as valid_binding
-    from battle_waiting_room import join_waiting_room
+    from battle_waiting_room import join_waiting_room, cancel_waiting_room, _valid as valid_waiting_room
     from battle_room_identity import read_battle_room, move_in_battle_room
 
 
@@ -64,6 +64,25 @@ def recovery_router(db, require_active_user, *, receipt_limit, calculate_reward)
         result = await read_battle_room(db.battle_room_bindings, db.battle_game_states,
             db.battle_admissions, db.users, code, user['id'])
         return response(result, ('available',))
+
+    @router.post('/{code}/cancel')
+    async def cancel(body: JoinRequest, code: str = Path(pattern=r'^[0-9A-Fa-f]{6}$'),
+                     user: dict = Depends(require_active_user)):
+        binding = await db.battle_room_bindings.find_one({'_id': code.upper()})
+        if not valid_binding(binding) or binding['_id'] != code.upper():
+            raise HTTPException(404, 'Room unavailable')
+        room = await db.battle_waiting_rooms.find_one({'_id': binding['completion_id']})
+        # A code alone grants no cancellation authority. In particular, a
+        # binding without persisted ownership must not let a stranger plant a
+        # tombstone while the real host's create operation is in flight.
+        if not valid_waiting_room(room) or room['host_id'] != user['id']:
+            raise HTTPException(404, 'Room unavailable')
+        result = await cancel_waiting_room(db.battle_waiting_rooms, db.users,
+                                         binding['completion_id'], user['id'])
+        # The helper's CAS arbitrates with join. Claimed/admitted games require
+        # a separate outcome-aware cancellation protocol; never revert them.
+        response(result, ('cancelled',))
+        return {'status': 'cancelled'}
 
     @router.post('/{code}/moves')
     async def move(body: MoveRequest, code: str = Path(pattern=r'^[0-9A-Fa-f]{6}$'),

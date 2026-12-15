@@ -5381,3 +5381,124 @@ def test_recovery_http_completion_is_private_and_idempotent(server, monkeypatch,
             assert await server.db.battle_completions.count_documents({}) == 1
             assert (await client.post(path+'/complete',headers=headers(stranger),json={})).status_code == 404
     asyncio.run(run())
+
+
+@pytest.mark.parametrize('case', ['normal', 'stranger', 'forged', 'unauthenticated',
+    'pending', 'binding_only', 'claimed', 'admitted', 'lost_response', 'join_wins',
+    'claim_interrupted', 'concurrent'])
+def test_recovery_http_waiting_cancellation_and_claim_recovery(server, monkeypatch, case):
+    import battle_recovery_routes as routes
+    import battle_room_identity as identity
+    from battle_waiting_room import create_waiting_room
+    from pymongo.errors import AutoReconnect
+    async def run():
+        db = server.db
+        assert not any('/battle/recovery/' in r.path for r in server.app.routes)
+        server.app.include_router(routes.recovery_router(db, server.get_active_user,
+            receipt_limit=2, calculate_reward=server.calculate_battle_reward), prefix='/api')
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app), base_url='http://test') as client:
+            accounts = []
+            for role in ('host', 'guest', 'stranger'):
+                response = await client.post('/api/auth/register', json=payload('cancel-http-fixture', role+'@example.com'))
+                assert response.status_code == 200
+                accounts.append(response.json())
+            host, guest, stranger = accounts
+            headers = lambda a: {'Authorization': 'Bearer '+a['token']}
+            cid = 'abcdef00-0000-4000-8000-000000000001'
+            path = '/api/battle/recovery/abcdef'
+            if case == 'binding_only':
+                await identity.bind_battle_room(db.battle_room_bindings, cid)
+            else:
+                assert (await create_waiting_room(db.battle_room_bindings, db.battle_waiting_rooms,
+                    db.users, cid, host['user']['id']))['status'] == 'waiting'
+            async def join(actor=guest):
+                return await client.post(path+'/join', headers=headers(actor), json={})
+            async def cancel():
+                actor = stranger if case in ('stranger', 'binding_only') else host
+                hdr = {} if case == 'unauthenticated' else headers(actor)
+                body = {'host_id': 'forged-host'} if case == 'forged' else {}
+                return await client.post(path+'/cancel', headers=hdr, json=body)
+            if case == 'pending':
+                await db.users.update_one({'id':host['user']['id']}, {'$set':{'account_deletion_pending':True}})
+            if case == 'claimed':
+                await db.battle_waiting_rooms.update_one({'_id':cid}, {'$set':{'status':'claimed'}})
+            if case == 'admitted':
+                assert (await join()).status_code == 200
+            if case == 'claim_interrupted':
+                original = identity.admit_bound_battle
+                interrupted = False
+                async def admission(*args, **kwargs):
+                    nonlocal interrupted
+                    if not interrupted:
+                        interrupted = True
+                        raise AutoReconnect('synthetic interruption after claim before admission')
+                    return await original(*args, **kwargs)
+                monkeypatch.setattr(identity, 'admit_bound_battle', admission)
+                with pytest.raises(AutoReconnect):
+                    await join()
+                assert (await db.battle_waiting_rooms.find_one({'_id':cid}))['status'] == 'claimed'
+                assert await db.battle_admissions.count_documents({}) == 0
+                assert (await cancel()).status_code == 409
+                assert (await join()).status_code == 200
+                saved = await db.battle_admissions.find_one({'_id':cid})
+                assert saved['guest_id'] == guest['user']['id'] and saved['status'] == 'admitted'
+                users_before = [await db.users.find_one({'id':a['user']['id']}) for a in accounts]
+                assert (await join()).status_code == 200
+                assert (await join(stranger)).status_code == 409
+                assert await db.battle_admissions.find_one({'_id':cid}) == saved
+                assert [await db.users.find_one({'id':a['user']['id']}) for a in accounts] == users_before
+                assert await db.battle_completions.count_documents({}) == 0
+                return
+            if case in ('join_wins', 'lost_response'):
+                original = routes.cancel_waiting_room
+                intercepted = False
+                async def cancellation(*args, **kwargs):
+                    nonlocal intercepted
+                    if not intercepted:
+                        intercepted = True
+                        if case == 'join_wins':
+                            assert (await join()).status_code == 200
+                        else:
+                            assert (await original(*args, **kwargs))['status'] == 'cancelled'
+                            raise AutoReconnect('synthetic lost cancellation response')
+                    return await original(*args, **kwargs)
+                monkeypatch.setattr(routes, 'cancel_waiting_room', cancellation)
+                if case == 'lost_response':
+                    with pytest.raises(AutoReconnect):
+                        await cancel()
+            if case == 'concurrent':
+                cancelled, joined = await asyncio.gather(cancel(), join())
+                if cancelled.status_code == 200:
+                    assert joined.status_code == 404
+                    assert await db.battle_admissions.count_documents({}) == 0
+                    assert (await db.battle_waiting_rooms.find_one({'_id':cid}))['status'] == 'cancelled'
+                else:
+                    assert cancelled.status_code == 409 and joined.status_code == 200
+                    assert (await db.battle_waiting_rooms.find_one({'_id':cid}))['status'] == 'claimed'
+                    assert (await db.battle_admissions.find_one({'_id':cid}))['status'] == 'admitted'
+                assert await db.battle_completions.count_documents({}) == 0
+                return
+            before = await db.battle_waiting_rooms.find_one({'_id':cid})
+            admission_before = await db.battle_admissions.find_one({'_id':cid})
+            response = await cancel()
+            expected = 404 if case in ('stranger','binding_only') else 422 if case == 'forged' else 401 if case in ('unauthenticated','pending') else 409 if case in ('claimed','admitted','join_wins') else 200
+            assert response.status_code == expected
+            assert all(value not in response.text for value in [cid]+[a['user']['id'] for a in accounts])
+            if expected == 200:
+                assert response.json() == {'status':'cancelled'}
+                assert (await cancel()).json() == {'status':'cancelled'}
+                assert (await join()).status_code == 404
+                assert (await create_waiting_room(db.battle_room_bindings,db.battle_waiting_rooms,
+                    db.users,cid,host['user']['id'])) == {'status':'cancelled'}
+                assert (await db.battle_waiting_rooms.find_one({'_id':cid}))['status'] == 'cancelled'
+                assert await db.battle_admissions.count_documents({}) == 0
+            elif case == 'join_wins':
+                assert (await db.battle_waiting_rooms.find_one({'_id':cid}))['status'] == 'claimed'
+                assert (await db.battle_admissions.find_one({'_id':cid}))['status'] == 'admitted'
+            else:
+                assert await db.battle_waiting_rooms.find_one({'_id':cid}) == before
+                assert await db.battle_admissions.find_one({'_id':cid}) == admission_before
+            assert await db.battle_game_states.count_documents({}) == 0
+            assert await db.battle_completions.count_documents({}) == 0
+            assert await db.battle_room_bindings.count_documents({}) == 1
+    asyncio.run(run())
