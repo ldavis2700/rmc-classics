@@ -422,3 +422,84 @@ asyncio.run(main())
         assert json.loads(recovered.stdout)['status'] == first
         assert c.find_one({'_id': cid}) == saved
     assert c.count_documents({}) == 1
+
+
+@pytest.mark.parametrize('gate', ['active', 'unadmitted', 'cancelled', 'deleted', 'token_changed'])
+@pytest.mark.parametrize('reader', ['host', 'guest'])
+def test_room_binding_survives_process_exit(server, gate, reader):
+    """Commit the code binding, exit without finally, then recover in new processes."""
+    import json
+    import subprocess
+    import sys
+    from battle_admission import safety_token_key
+
+    uri, name = os.environ['RMC_TEST_MONGO_URL'], server.db.name
+    db = server.db.client.delegate[name]
+    cid = 'abcdef00-0000-4000-8000-000000000001'
+    code = 'ABCDEF'
+    db.users.insert_many([{'id': uid, 'xp': 0} for uid in ('host', 'guest')])
+    if gate != 'unadmitted':
+        db.battle_admissions.insert_one({'_id': cid, 'version': 1,
+            'host_id': 'host', 'guest_id': 'guest', 'status': 'admitted'})
+    child = r'''
+import asyncio, json, os, re, sys
+from motor.motor_asyncio import AsyncIOMotorClient
+from battle_room_identity import bind_battle_room, resolve_battle_room
+uri, name, cid, reader, mode = sys.argv[1:]
+assert uri == 'mongodb://127.0.0.1:27017/?serverSelectionTimeoutMS=5000'
+assert re.fullmatch(r'rmc_deletion_test_[0-9a-f]{32}', name)
+async def main():
+    client = AsyncIOMotorClient(uri)
+    db = client[name]
+    class Interrupted:
+        async def insert_one(self, document):
+            await db.battle_room_bindings.insert_one(document)
+            os._exit(73)  # No return, acknowledgment, finally or graceful shutdown.
+    try:
+        if mode == 'crash':
+            await bind_battle_room(Interrupted(), cid)
+            raise AssertionError('Expected abrupt exit')
+        bound = await bind_battle_room(db.battle_room_bindings, cid)
+        competing = 'abcdef00-0000-4000-8000-000000000002'
+        collision = await bind_battle_room(db.battle_room_bindings, competing)
+        resolved = await resolve_battle_room(db.battle_room_bindings,
+            db.battle_admissions, db.users, bound['room_id'], reader)
+        print(json.dumps({'bound': bound, 'collision': collision, 'resolved': resolved}))
+    finally:
+        client.close()
+asyncio.run(main())
+'''
+    # Exact disposable URI/name guards above; no inherited credentials or .env.
+    env = {'PATH': os.environ.get('PATH', ''),
+           'PYTHONPATH': str(Path(__file__).resolve().parents[1])}
+    def invoke(mode):
+        return subprocess.run([sys.executable, '-c', child, uri, name, cid, reader, mode],
+            env=env, cwd=Path(__file__).parent, capture_output=True, text=True, timeout=30)
+    crashed = invoke('crash')
+    assert crashed.returncode == 73, crashed.stderr
+    saved = db.battle_room_bindings.find_one({'_id': code})
+    assert saved == {'_id': code, 'version': 1, 'completion_id': cid}
+    if gate == 'cancelled':
+        db.battle_admissions.update_one({'_id': cid}, {'$set': {'status': 'cancelled'}})
+    elif gate == 'deleted':
+        # Completed deletion fixture; actual deletion route races are covered above.
+        db.users.delete_one({'id': 'host'})
+        db.battle_admissions.update_one({'_id': cid}, {'$set': {'host_id': None, 'status': 'cancelled'}})
+    elif gate == 'token_changed':
+        # Represents a block followed by unblock; old admission must stay invalid.
+        db.users.update_one({'id': 'host'}, {'$set': {
+            'battle_safety_tokens': {safety_token_key('guest'): str(uuid.uuid4())}}})
+    users_before = list(db.users.find({}).sort('id', 1))
+    for _ in range(2):
+        resumed = invoke('resume')
+        assert resumed.returncode == 0, resumed.stderr
+        result = json.loads(resumed.stdout)
+        assert result['bound'] == {'status': 'bound', 'room_id': code, 'replayed': True}
+        assert result['collision'] == {'status': 'collision'}
+        assert result['resolved'] == ({'status': 'resolved', 'completion_id': cid}
+                                      if gate == 'active' else {'status': 'unavailable'})
+        assert db.battle_room_bindings.find_one({'_id': code}) == saved
+        assert db.battle_room_bindings.count_documents({}) == 1
+        assert list(db.users.find({}).sort('id', 1)) == users_before
+        assert db.battle_completions.count_documents({}) == 0
+        assert db.battle_game_states.count_documents({}) == 0
