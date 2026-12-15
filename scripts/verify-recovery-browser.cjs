@@ -12,8 +12,13 @@ if (process.argv.includes('--build')) {
     import {createRoot} from 'react-dom/client';
     import Entry from './src/pages/BattleRecoveryEntry.jsx';
     import {battleRecoveryClient} from './src/lib/battleRecovery.mjs';
+    import {clearDeletedBattleRequest} from './src/lib/battleCreateRequest.mjs';
     const root=createRoot(document.getElementById('root'));
     let generation=0,client;
+    window.clearDeletedRecovery=async(accountId,acknowledgment)=>{
+      client?.dispose();generation++;root.unmount();
+      await clearDeletedBattleRequest(localStorage,navigator.locks,accountId,acknowledgment);
+    };
     window.mountRecovery=account=>{
       client?.dispose(); const session=++generation;
       const request=async(method,url,body)=>{
@@ -109,9 +114,11 @@ async function main() {
     assert.notEqual(await room(h),code);assert.equal(await room(g),await room(h));
     await text(h,'Moves: 0');await text(g,'Moves: 0');
     // Completed account deletion invalidates the rendered session; no stale move is accepted.
-    await api('/auth/account',host,{password},'DELETE');
+    const deletion=await api('/auth/account',host,{password},'DELETE');
     await click(h,'Refresh battle');await h.getByRole('alert').waitFor();
     assert.equal(await h.getByRole('button',{name:'Drop in column 1',exact:true}).isEnabled(),false);
+    await h.evaluate(({id,ack})=>window.clearDeletedRecovery(id,ack),{id:host.user.id,ack:deletion});
+    assert.equal(await saved(h,host),null);
     assert.deepEqual(errors,[]);
     console.log('PASS: real browser/HTTP recovery: lost create, reload, two-tab lock, cancellation/retirement, legal game, reward replay, bilateral rematch and deletion fence');
   } finally {for(const context of contexts)await context.close();await browser.close();}

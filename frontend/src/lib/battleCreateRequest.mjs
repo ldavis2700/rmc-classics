@@ -40,3 +40,21 @@ export async function retireBattleRequest(storage, locks, accountId, client) {
     if (storage.getItem(key) !== null) throw new Error('Battle request could not be cleared');
   });
 }
+
+/** Call only after the authenticated account-deletion response is validated and
+ * its session has been invalidated. Logout/401/timeout are not deletion proof.
+ * Serialize behind earlier local allocation/retirement, clear only this account,
+ * and surface storage failure so the caller can retry local cleanup without
+ * resending account deletion. No server journal or unrelated storage is removed.
+ */
+export async function clearDeletedBattleRequest(storage, locks, accountId, acknowledgment) {
+  if (!acknowledgment || typeof acknowledgment !== 'object' || Array.isArray(acknowledgment) || acknowledgment.deleted !== true) throw new Error('Confirmed deletion required');
+  if (typeof accountId !== 'string' || !accountId || accountId.trim() !== accountId || accountId.length > 128) throw new Error('Deleted account required');
+  if (!storage?.getItem || !storage?.removeItem || !locks?.request) throw new Error('Durable battle storage required');
+  const key = 'rmc.battle-create.v1.' + encodeURIComponent(accountId);
+  return locks.request(key, {mode:'exclusive'}, async () => {
+    // Missing or malformed pending UUIDs are also safe to forget after deletion.
+    if (storage.getItem(key) !== null) storage.removeItem(key);
+    if (storage.getItem(key) !== null) throw new Error('Deleted battle request could not be cleared');
+  });
+}

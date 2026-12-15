@@ -202,8 +202,17 @@ jobs:
           node --test tests/test_table_portrait_capture.cjs
           # Exercise the full runtime requirements, not the test dependency subset.
           # Staged recovery fixture stays outside the production bundle and routes.
-          python -m pytest -q backend/tests/test_recovery_browser_http.py
+          python -m pytest -q backend/tests/test_recovery_browser_http.py --junitxml="$RUNNER_TEMP/rmc-recovery-browser.xml"
           "$RUNNER_TEMP/rmc-runtime/bin/python" scripts/run_table_browser_test.py
+
+      - name: Retain staged recovery browser diagnostics
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: rmc-recovery-browser-${{ github.event.pull_request.head.sha || github.sha }}
+          path: ${{ runner.temp }}/rmc-recovery-browser.xml
+          if-no-files-found: warn
+          retention-days: 7
 
       - name: Retain isolated native-configured login evidence
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02

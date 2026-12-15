@@ -45,3 +45,28 @@ for(const outcome of ['retirable','pending','unavailable','changed','remove_fail
    assert.equal(f.data.get(key),outcome==='changed'?other:id);
  }
 });
+
+import { clearDeletedBattleRequest } from '../frontend/src/lib/battleCreateRequest.mjs';
+for(const proof of [null,{},'<html>',[],{deleted:false},{deleted:'true'},{ok:true}]) test('unconfirmed deletion never clears local battle identity: '+JSON.stringify(proof),async()=>{
+ const f=fixture(),key='rmc.battle-create.v1.owner';f.data.set(key,id);f.storage.removeItem=k=>f.data.delete(k);
+ await assert.rejects(clearDeletedBattleRequest(f.storage,f.locks,'owner',proof));assert.equal(f.data.get(key),id);
+});
+test('confirmed deletion clears only the original account and cleanup retries are idempotent',async()=>{
+ const f=fixture();f.storage.removeItem=k=>f.data.delete(k);
+ f.data.set('rmc.battle-create.v1.deleted%2Fowner','corrupt');f.data.set('rmc.battle-create.v1.other',other);f.data.set('rmc_token','new-session');
+ await clearDeletedBattleRequest(f.storage,f.locks,'deleted/owner',{deleted:true});
+ await clearDeletedBattleRequest(f.storage,f.locks,'deleted/owner',{deleted:true});
+ assert.deepEqual([...f.data],[['rmc.battle-create.v1.other',other],['rmc_token','new-session']]);
+});
+test('deletion cleanup waits for an earlier allocation under the same exclusive lock',async()=>{
+ const f=fixture();f.storage.removeItem=k=>f.data.delete(k);
+ const allocation=persistedBattleRequest(f.storage,f.locks,'owner',()=>id);
+ const cleanup=clearDeletedBattleRequest(f.storage,f.locks,'owner',{deleted:true});
+ assert.equal(await allocation,id);await cleanup;assert.equal(f.data.size,0);
+});
+for(const failure of ['lock','remove','readback'])test('deletion cleanup reports '+failure+' failure for local-only retry',async()=>{
+ const f=fixture(),key='rmc.battle-create.v1.owner';f.data.set(key,id);
+ f.storage.removeItem=k=>{if(failure==='remove')throw Error('blocked');if(failure!=='readback')f.data.delete(k);};
+ if(failure==='lock')f.locks.request=()=>Promise.reject(Error('blocked'));
+ await assert.rejects(clearDeletedBattleRequest(f.storage,f.locks,'owner',{deleted:true}));assert.equal(f.data.get(key),id);
+});
