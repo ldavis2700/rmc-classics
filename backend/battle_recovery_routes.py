@@ -8,11 +8,17 @@ from fastapi import APIRouter, Depends, HTTPException, Path
 from pydantic import BaseModel, ConfigDict, Field
 if __package__:
     from .battle_game_state import finalize_battle
+    from .battle_identity_allocation import allocate_battle_identity
+    from .battle_waiting_room import create_waiting_room
+    from .battle_room_identity import room_code
     from .battle_room_identity import _valid as valid_binding
     from .battle_waiting_room import join_waiting_room, cancel_waiting_room, _valid as valid_waiting_room
     from .battle_room_identity import read_battle_room, move_in_battle_room
 else:
     from battle_game_state import finalize_battle
+    from battle_identity_allocation import allocate_battle_identity
+    from battle_waiting_room import create_waiting_room
+    from battle_room_identity import room_code
     from battle_room_identity import _valid as valid_binding
     from battle_waiting_room import join_waiting_room, cancel_waiting_room, _valid as valid_waiting_room
     from battle_room_identity import read_battle_room, move_in_battle_room
@@ -22,13 +28,18 @@ class JoinRequest(BaseModel):
     model_config = ConfigDict(extra='forbid')
 
 
+class CreateRequest(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    request_id: str = Field(strict=True, pattern=r'^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$')
+
+
 class MoveRequest(BaseModel):
     model_config = ConfigDict(extra='forbid')
     revision: int = Field(strict=True, ge=0, le=41)
     col: int = Field(strict=True, ge=0, le=6)
 
 
-def recovery_router(db, require_active_user, *, receipt_limit, calculate_reward):
+def recovery_router(db, require_active_user, *, receipt_limit, allocation_limit, calculate_reward):
     """Explicit dependency injection; principal is never accepted from JSON.
 
     Pass the application's active-user dependency (including pending-deletion
@@ -37,6 +48,8 @@ def recovery_router(db, require_active_user, *, receipt_limit, calculate_reward)
     """
     if type(receipt_limit) is not int or receipt_limit < 1:
         raise ValueError('Explicit positive receipt capacity required')
+    if type(allocation_limit) is not int or allocation_limit < 1:
+        raise ValueError('Explicit positive allocation capacity required')
     if not callable(calculate_reward):
         raise ValueError('Trusted reward calculator required')
     router = APIRouter(prefix='/battle/recovery', tags=['battle-recovery'])
@@ -50,6 +63,19 @@ def recovery_router(db, require_active_user, *, receipt_limit, calculate_reward)
         if status.startswith('corrupt'):
             raise HTTPException(503, 'Room recovery unavailable')
         raise HTTPException(409, 'Room state changed; refresh before retrying')
+
+    @router.post('/create')
+    async def create(body: CreateRequest, user: dict = Depends(require_active_user)):
+        allocated = await allocate_battle_identity(db.users, user['id'], body.request_id,
+                                                  allocation_limit=allocation_limit)
+        response(allocated, ('allocated',))
+        cid = allocated['completion_id']
+        result = await create_waiting_room(db.battle_room_bindings, db.battle_waiting_rooms,
+                                          db.users, cid, user['id'])
+        response(result, ('waiting', 'claimed'))
+        # A retry after a guest joined must still return the original public
+        # code. Never expose retry journal or completion UUID to a client.
+        return {'status': result['status'], 'room_id': room_code(cid)}
 
     @router.post('/{code}/join')
     async def join(body: JoinRequest, code: str = Path(pattern=r'^[0-9A-Fa-f]{6}$'),

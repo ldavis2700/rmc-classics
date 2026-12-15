@@ -715,3 +715,5 @@ asyncio.run(main())
         assert all(user['xp'] == 0 for user in users_before)
 
 from test_password_boundary_http import test_server_owned_game_identity_allocation
+
+from test_password_boundary_http import test_recovery_http_create_retry_and_private_journal

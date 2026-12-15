@@ -5261,7 +5261,7 @@ def test_recovery_router_authenticated_boundary(server, case):
     async def run():
         # Factory is test-mounted only: production server must not expose it yet.
         assert not any('/battle/recovery/' in r.path for r in server.app.routes)
-        server.app.include_router(recovery_router(server.db, server.get_active_user, receipt_limit=2, calculate_reward=server.calculate_battle_reward), prefix='/api')
+        server.app.include_router(recovery_router(server.db, server.get_active_user, receipt_limit=2, allocation_limit=2, calculate_reward=server.calculate_battle_reward), prefix='/api')
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app), base_url='http://test') as client:
             accounts = []
             for role in ('host','guest','stranger'):
@@ -5322,7 +5322,7 @@ def test_recovery_http_completion_is_private_and_idempotent(server, monkeypatch,
     from pymongo.errors import AutoReconnect
     async def run():
         server.app.include_router(routes.recovery_router(server.db, server.get_active_user,
-            receipt_limit=2, calculate_reward=server.calculate_battle_reward), prefix='/api')
+            receipt_limit=2, allocation_limit=2, calculate_reward=server.calculate_battle_reward), prefix='/api')
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app), base_url='http://test') as client:
             accounts = []
             for role in ('host','guest','stranger'):
@@ -5395,7 +5395,7 @@ def test_recovery_http_waiting_cancellation_and_claim_recovery(server, monkeypat
         db = server.db
         assert not any('/battle/recovery/' in r.path for r in server.app.routes)
         server.app.include_router(routes.recovery_router(db, server.get_active_user,
-            receipt_limit=2, calculate_reward=server.calculate_battle_reward), prefix='/api')
+            receipt_limit=2, allocation_limit=2, calculate_reward=server.calculate_battle_reward), prefix='/api')
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app), base_url='http://test') as client:
             accounts = []
             for role in ('host', 'guest', 'stranger'):
@@ -5571,4 +5571,81 @@ def test_server_owned_game_identity_allocation(server, monkeypatch, case):
         await users.delete_one({'id':'host'})
         assert await allocate() == {'status':'inactive'}
         assert await users.find_one({'id':'host'}) is None
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('case', ['normal', 'forged', 'invalid_key', 'unauthenticated',
+    'pending', 'binding_lost', 'room_lost', 'claimed', 'cancelled'])
+def test_recovery_http_create_retry_and_private_journal(server, monkeypatch, case):
+    import battle_recovery_routes as routes
+    import battle_waiting_room as waiting
+    from pymongo.errors import AutoReconnect
+    async def run():
+        db = server.db
+        server.app.include_router(routes.recovery_router(db, server.get_active_user,
+            receipt_limit=2, allocation_limit=1, calculate_reward=server.calculate_battle_reward), prefix='/api')
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app), base_url='http://test') as client:
+            accounts = []
+            for role in ('host', 'guest'):
+                r = await client.post('/api/auth/register',json=payload('create-http-password',role+'@example.com'))
+                assert r.status_code == 200
+                accounts.append(r.json())
+            host, guest = accounts
+            headers = lambda a: {'Authorization':'Bearer '+a['token']}
+            key = 'abcdef00-0000-4000-8000-000000000001'
+            body = {'request_id': key}
+            if case == 'forged': body['completion_id'] = key
+            if case == 'invalid_key': body['request_id'] = 'not-a-uuid'
+            if case == 'pending': await db.users.update_one({'id':host['user']['id']},{'$set':{'account_deletion_pending':True}})
+            async def create(data=body):
+                return await client.post('/api/battle/recovery/create',json=data,
+                    headers={} if case == 'unauthenticated' else headers(host))
+            if case in ('binding_lost','room_lost'):
+                module = waiting if case == 'binding_lost' else routes
+                name = 'bind_battle_room' if case == 'binding_lost' else 'create_waiting_room'
+                original = getattr(module,name)
+                interrupted = False
+                async def interrupt(*args,**kwargs):
+                    nonlocal interrupted
+                    result = await original(*args,**kwargs)
+                    if not interrupted:
+                        interrupted = True
+                        raise AutoReconnect('synthetic lost create acknowledgment')
+                    return result
+                monkeypatch.setattr(module,name,interrupt)
+                with pytest.raises(AutoReconnect): await create()
+            response = await create()
+            expected = 422 if case in ('forged','invalid_key') else 401 if case in ('unauthenticated','pending') else 200
+            assert response.status_code == expected
+            if expected != 200:
+                assert await db.battle_room_bindings.count_documents({}) == 0
+                assert 'battle_create_requests' not in (await db.users.find_one({'id':host['user']['id']}))
+                return
+            code = response.json()['room_id']
+            saved = await db.users.find_one({'id':host['user']['id']})
+            cid = saved['battle_create_requests'][key]['completion_id']
+            assert response.json() == {'status':'waiting','room_id':code}
+            assert (await create()).json() == response.json()
+            assert (await create({'request_id':str(uuid.uuid4())})).status_code == 409
+            if case == 'claimed':
+                assert (await client.post('/api/battle/recovery/'+code+'/join',headers=headers(guest),json={})).status_code == 200
+                assert (await create()).json() == {'status':'claimed','room_id':code}
+            if case == 'cancelled':
+                assert (await client.post('/api/battle/recovery/'+code+'/cancel',headers=headers(host),json={})).status_code == 200
+                assert (await create()).status_code == 409
+            # Exercise both owner and other-player responses with real journal data.
+            responses = [response, await client.get('/api/auth/me',headers=headers(host)),
+                await client.post('/api/auth/login',json={'email':'host@example.com','password':'create-http-password','accepted_terms':True}),
+                await client.get('/api/games/leaderboard'),
+                await client.post('/api/friends/add',headers=headers(guest),json={'email':'host@example.com'}),
+                await client.get('/api/friends',headers=headers(guest))]
+            for r in responses:
+                assert r.status_code == 200
+                assert all(private not in r.text for private in (key,cid,'battle_create_requests','completion_id'))
+            assert await db.battle_room_bindings.count_documents({}) == 1
+            assert await db.battle_waiting_rooms.count_documents({}) == 1
+            deleted = await client.request('DELETE','/api/auth/account',headers=headers(host),json={'password':'create-http-password'})
+            assert deleted.status_code == 200
+            assert await db.users.find_one({'id':host['user']['id']}) is None
+            assert (await create()).status_code == 401
     asyncio.run(run())
