@@ -192,14 +192,17 @@ jobs:
           RMC_TEST_MONGO_URL: mongodb://127.0.0.1:27017/?serverSelectionTimeoutMS=5000
           RMC_VERIFY_CONFIGURED_ANALYTICS: '1'
           RMC_PLAYWRIGHT_MODULE: ${{ runner.temp }}/rmc-browser/node_modules/playwright
+          RMC_ESBUILD_MODULE: ${{ runner.temp }}/rmc-browser/node_modules/esbuild
         run: |
-          npm install --prefix "$RUNNER_TEMP/rmc-browser" --no-save --no-audit --no-fund playwright@1.58.2
+          npm install --prefix "$RUNNER_TEMP/rmc-browser" --no-save --no-audit --no-fund playwright@1.58.2 esbuild@0.25.0
           python tests/test_browser_acceptance.py
           python tests/test_browser_apt_sources.py
           sudo "$(command -v python)" scripts/install_browser_deps.py "$(command -v node)" "$RMC_PLAYWRIGHT_MODULE/cli.js"
           node "$RMC_PLAYWRIGHT_MODULE/cli.js" install chromium
           node --test tests/test_table_portrait_capture.cjs
           # Exercise the full runtime requirements, not the test dependency subset.
+          # Staged recovery fixture stays outside the production bundle and routes.
+          python -m pytest -q backend/tests/test_recovery_browser_http.py
           "$RUNNER_TEMP/rmc-runtime/bin/python" scripts/run_table_browser_test.py
 
       - name: Retain isolated native-configured login evidence
