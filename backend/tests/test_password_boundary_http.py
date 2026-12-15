@@ -5250,3 +5250,65 @@ from test_battle_waiting_room import test_waiting_cleanup_is_bounded_and_resumes
 from test_battle_waiting_room import test_waiting_join_selects_one_durable_pair
 
 from test_battle_room_controller import test_room_controller_reconnect_and_move
+
+
+
+@pytest.mark.parametrize('case', ['normal', 'unauthenticated', 'forged_join', 'forged_move',
+    'bool_column', 'string_revision', 'pending', 'stranger', 'blocked', 'malformed_code'])
+def test_recovery_router_authenticated_boundary(server, case):
+    from battle_recovery_routes import recovery_router
+    from battle_waiting_room import create_waiting_room
+    async def run():
+        # Factory is test-mounted only: production server must not expose it yet.
+        assert not any('/battle/recovery/' in r.path for r in server.app.routes)
+        server.app.include_router(recovery_router(server.db, server.get_active_user, receipt_limit=2), prefix='/api')
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app), base_url='http://test') as client:
+            accounts = []
+            for role in ('host','guest','stranger'):
+                registered = await client.post('/api/auth/register', json=payload('recovery-http-fixture', role+'@example.com'))
+                assert registered.status_code == 200
+                accounts.append(registered.json())
+            host, guest, stranger = accounts
+            headers = lambda a: {'Authorization': 'Bearer '+a['token']}
+            cid = 'abcdef00-0000-4000-8000-000000000001'
+            await create_waiting_room(server.db.battle_room_bindings, server.db.battle_waiting_rooms,
+                server.db.users, cid, host['user']['id'])
+            path = '/api/battle/recovery/abcdef'
+            if case == 'unauthenticated':
+                for method, suffix, body in [('GET','',None),('POST','/join',{}),('POST','/moves',{'revision':0,'col':3})]:
+                    assert (await client.request(method,path+suffix,json=body)).status_code == 401
+                assert await server.db.battle_admissions.count_documents({}) == 0
+                return
+            if case == 'forged_join':
+                assert (await client.post(path+'/join',headers=headers(stranger),json={'user_id':guest['user']['id']})).status_code == 422
+                assert await server.db.battle_admissions.count_documents({}) == 0
+                return
+            assert (await client.post(path+'/join',headers=headers(guest),json={})).status_code == 200
+            if case == 'pending':
+                await server.db.users.update_one({'id':host['user']['id']},{'$set':{'account_deletion_pending':True}})
+            if case == 'blocked':
+                await server.db.users.update_one({'id':host['user']['id']},{'$set':{'blocked_user_ids':[guest['user']['id']]}})
+            body = {'revision':0,'col':3}
+            if case == 'forged_move': body['user_id'] = host['user']['id']
+            if case == 'bool_column': body['col'] = True
+            if case == 'string_revision': body['revision'] = '0'
+            if case == 'malformed_code': path = '/api/battle/recovery/not-a-code'
+            actor = stranger if case == 'stranger' else host
+            moved = await client.post(path+'/moves',headers=headers(actor),json=body)
+            expected = 200 if case == 'normal' else 401 if case == 'pending' else 404 if case in ('stranger','blocked') else 422
+            assert moved.status_code == expected
+            if case != 'normal':
+                assert await server.db.battle_game_states.count_documents({}) == 0
+                return
+            assert moved.json() == {'status':'persisted'}
+            assert (await client.post(path+'/moves',headers=headers(host),json=body)).json() == {'status':'replayed'}
+            assert (await client.post(path+'/moves',headers=headers(host),json={'revision':0,'col':2})).status_code == 409
+            resumed = await client.get(path,headers=headers(guest))
+            assert resumed.status_code == 200
+            data = resumed.json()
+            assert data['role'] == 'guest' and data['state']['revision'] == 1
+            assert data['state']['board'][5][3] == 1
+            assert all(identity not in resumed.text for identity in [cid,host['user']['id'],guest['user']['id']])
+            assert (await client.get(path,headers=headers(stranger))).status_code == 404
+            assert await server.db.battle_completions.count_documents({}) == 0
+    asyncio.run(run())

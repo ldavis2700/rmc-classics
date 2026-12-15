@@ -612,3 +612,6 @@ asyncio.run(main())
 from test_battle_waiting_room import test_waiting_join_selects_one_durable_pair
 
 from test_battle_room_controller import test_room_controller_reconnect_and_move
+
+
+from test_password_boundary_http import test_recovery_router_authenticated_boundary
