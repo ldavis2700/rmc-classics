@@ -5193,3 +5193,9 @@ from test_battle_bound_admission import (
     test_bound_admission_failures_preserve_identity,
     test_bound_admission_concurrent_start,
 )
+
+from test_battle_waiting_room import (
+    test_waiting_room_recovery_and_cancellation,
+    test_waiting_room_identity_is_not_reassigned,
+    test_waiting_cancellation_does_not_retain_deleted_host,
+)
