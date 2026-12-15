@@ -1,0 +1,27 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { persistedBattleRequest } from '../frontend/src/lib/battleCreateRequest.mjs';
+const id='abcdef00-0000-4000-8000-000000000001', other='abcdef00-0000-4000-8000-000000000002';
+function fixture(){const data=new Map();let chain=Promise.resolve();return {data,
+ storage:{getItem:key=>data.get(key)??null,setItem:(key,value)=>data.set(key,value)},
+ locks:{request:(key,options,fn)=>{assert.equal(options.mode,'exclusive');const result=chain.then(fn);chain=result.catch(()=>{});return result;}}};}
+test('concurrent/restarted creates reuse one saved identity',async()=>{
+ const f=fixture();let allocations=0;const allocate=()=>{allocations++;return id;};
+ const results=await Promise.all(Array.from({length:8},()=>persistedBattleRequest(f.storage,f.locks,'owner',allocate)));
+ assert.deepEqual(new Set(results),new Set([id]));assert.equal(allocations,1);
+ assert.equal(await persistedBattleRequest(f.storage,f.locks,'owner',()=>other),id);
+});
+test('accounts cannot reuse one another’s pending requests',async()=>{
+ const f=fixture();assert.equal(await persistedBattleRequest(f.storage,f.locks,'first',()=>id),id);
+ assert.equal(await persistedBattleRequest(f.storage,f.locks,'second',()=>other),other);assert.equal(f.data.size,2);
+});
+for(const failure of ['read','write','readback','lock','corrupt','uuid']) test(`fails closed on ${failure}`,async()=>{
+ const f=fixture();
+ if(failure==='read')f.storage.getItem=()=>{throw Error('unavailable');};
+ if(failure==='write')f.storage.setItem=()=>{throw Error('quota');};
+ if(failure==='readback')f.storage.setItem=()=>{};
+ if(failure==='lock')f.locks.request=()=>Promise.reject(Error('locked'));
+ if(failure==='corrupt')f.data.set('rmc.battle-create.v1.owner','broken');
+ await assert.rejects(persistedBattleRequest(f.storage,f.locks,'owner',()=>failure==='uuid'?'bad':id));
+ if(failure==='corrupt')assert.equal(f.data.get('rmc.battle-create.v1.owner'),'broken');
+});
