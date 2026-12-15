@@ -76,3 +76,17 @@ scenario('unverified cancellation proof keeps the existing request and view',asy
  await t.render();await t.click('Create or recover battle');await t.click('Cancel invitation');await t.click('Return to new battle');
  assert.deepEqual([...t.data.values()],[id]);assert.equal(t.button('Create or recover battle'),undefined);assert.match(t.container.textContent,/could not be confirmed/);
 });
+scenario('return-to-entry waits for delayed server retirement proof and local removal',async t=>{
+ let finish;
+ t.props.storage.removeItem=key=>t.data.delete(key);
+ t.client.requestStatus=()=>new Promise(resolve=>{finish=resolve;});
+ t.client.cancel=async()=>({status:'cancelled'});
+ await t.render();await t.click('Create or recover battle');await t.click('Cancel invitation');
+ await t.click('Return to new battle');
+ assert.equal(t.button('Create or recover battle'),undefined);
+ assert.equal(t.button('Return to new battle').disabled,true);
+ assert.deepEqual([...t.data.values()],[id]);
+ await act(async()=>finish({status:'retirable'}));
+ assert.ok(t.button('Create or recover battle'));
+ assert.equal(t.data.size,0);
+});

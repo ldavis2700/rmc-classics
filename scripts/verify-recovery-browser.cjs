@@ -84,7 +84,11 @@ async function main() {
     await text(second,'Waiting for your opponent…');assert.equal(await room(second),firstRoom);
     assert.equal(await saved(second,host),first);
     await click(h,'Cancel invitation');await text(h,'Battle cancelled');
-    await click(h,'Return to new battle');assert.equal(await saved(h,host),null);
+    await click(h,'Return to new battle');
+    // A browser click does not await the async server proof/storage lock. The
+    // entry screen returns only after retirement has verified local removal.
+    await h.getByRole('button',{name:'Create or recover battle',exact:true}).waitFor();
+    assert.equal(await saved(h,host),null);
     // Two tabs allocate simultaneously using real navigator.locks and localStorage.
     await second.reload();await second.evaluate(a=>window.mountRecovery(a),host);
     await Promise.all([click(h,'Create or recover battle'),click(second,'Create or recover battle')]);
