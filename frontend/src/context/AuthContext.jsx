@@ -61,6 +61,26 @@ export function AuthProvider({ children }) {
     signInGameCenter();
   }, [refresh]);
 
+  // Keep open tabs from retaining an account after its shared session changes.
+  useEffect(() => {
+    const sessionChanged = event => {
+      if (event.storageArea !== localStorage || (event.key !== "rmc_token" && event.key !== null)) return;
+      if (event.key === "rmc_token" && event.oldValue === event.newValue) return;
+      // Invalidate outstanding login/refresh/score work before reading the
+      // current token. A queued event may describe an older storage change.
+      authAttempt.current += 1;
+      refreshAttempt.current += 1;
+      scoreBatch.current = null;
+      suspendIAP();
+      setUser(null);
+      setRefreshError(null);
+      setLoading(true);
+      refresh();
+    };
+    window.addEventListener("storage", sessionChanged);
+    return () => window.removeEventListener("storage", sessionChanged);
+  }, [refresh]);
+
   const login = async (email, password, acceptedTerms = false) => {
     const attempt = ++authAttempt.current;
     try {
