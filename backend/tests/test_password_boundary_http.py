@@ -5187,3 +5187,9 @@ def test_durable_room_binding_concurrent_allocators(server, collision):
         assert stored['completion_id'] in (first, second)
         assert set(stored) == {'_id', 'version', 'completion_id'}
     asyncio.run(run())
+
+from test_battle_bound_admission import (
+    test_bound_admission_recovers_same_identity,
+    test_bound_admission_failures_preserve_identity,
+    test_bound_admission_concurrent_start,
+)

@@ -503,3 +503,9 @@ asyncio.run(main())
         assert list(db.users.find({}).sort('id', 1)) == users_before
         assert db.battle_completions.count_documents({}) == 0
         assert db.battle_game_states.count_documents({}) == 0
+
+from test_battle_bound_admission import (
+    test_bound_admission_recovers_same_identity,
+    test_bound_admission_failures_preserve_identity,
+    test_bound_admission_concurrent_start,
+)

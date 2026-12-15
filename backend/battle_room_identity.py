@@ -75,3 +75,42 @@ async def resolve_battle_room(bindings, admissions, users, code, user_id):
     if await _active_identity(admissions, users, cid, user_id) is None:
         return {'status': 'unavailable'}
     return {'status': 'resolved', 'completion_id': cid}
+
+
+async def admit_bound_battle(bindings, admissions, users, completion_id, host_id, guest_id, *, receipt_limit):
+    """Stage a trusted pair only after its room code has a durable unique binding.
+
+    The future create/join controller must authenticate the host/guest, prove
+    waiting-room ownership and supply the SAME server UUID on retries. This is
+    not a public endpoint and does not choose capacity or allocate identities.
+    Binding/admission are separate writes: interruption may retain an unused
+    code, but must never start admission under a conflicting code. Never recycle
+    that binding or release partial reservations as compensation.
+    """
+    if __package__:
+        from .battle_admission import admit_battle
+        from .battle_reward_persistence import _validate_identity
+    else:
+        from battle_admission import admit_battle
+        from battle_reward_persistence import _validate_identity
+    for uid in (host_id, guest_id):
+        _validate_identity(uid, completion_id, receipt_limit)
+    if host_id == guest_id:
+        raise ValueError('Distinct participants required')
+    accounts = [await users.find_one({'id': uid, 'account_deletion_pending': {'$ne': True}})
+                for uid in (host_id, guest_id)]
+    if not all(accounts):
+        return {'status': 'inactive'}
+    if (guest_id in (accounts[0].get('blocked_user_ids') or [])
+            or host_id in (accounts[1].get('blocked_user_ids') or [])):
+        return {'status': 'blocked'}
+    bound = await bind_battle_room(bindings, completion_id)
+    if bound['status'] != 'bound':
+        return bound
+    # admit_battle independently rechecks account/block/safety state and reserves
+    # capacity using this exact UUID. It never trusts the earlier account reads.
+    admitted = await admit_battle(admissions, users, completion_id, host_id, guest_id,
+                                 receipt_limit=receipt_limit)
+    if admitted['status'] != 'admitted':
+        return admitted
+    return {'status': 'admitted', 'room_id': bound['room_id']}
