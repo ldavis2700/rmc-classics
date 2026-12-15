@@ -77,7 +77,8 @@ async def resolve_battle_room(bindings, admissions, users, code, user_id):
     return {'status': 'resolved', 'completion_id': cid}
 
 
-async def admit_bound_battle(bindings, admissions, users, completion_id, host_id, guest_id, *, receipt_limit):
+async def admit_bound_battle(bindings, admissions, users, completion_id, host_id, guest_id, *, receipt_limit,
+                             expected_safety_tokens=None):
     """Stage a trusted pair only after its room code has a durable unique binding.
 
     The future create/join controller must authenticate the host/guest, prove
@@ -110,7 +111,7 @@ async def admit_bound_battle(bindings, admissions, users, completion_id, host_id
     # admit_battle independently rechecks account/block/safety state and reserves
     # capacity using this exact UUID. It never trusts the earlier account reads.
     admitted = await admit_battle(admissions, users, completion_id, host_id, guest_id,
-                                 receipt_limit=receipt_limit)
+                                 receipt_limit=receipt_limit, expected_safety_tokens=expected_safety_tokens)
     if admitted['status'] != 'admitted':
         return admitted
     return {'status': 'admitted', 'room_id': bound['room_id']}
@@ -168,3 +169,4 @@ async def move_in_battle_room(bindings, states, admissions, users, code, user_id
         return {'status': 'unavailable'}
     return await persist_battle_move(states, admissions, users,
         resolved['completion_id'], user_id, expected_revision, col)
+

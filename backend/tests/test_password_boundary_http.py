@@ -5713,3 +5713,173 @@ def test_recovery_http_host_waiting_reconnect(server, monkeypatch, case):
             if case == 'cancel_race':
                 assert (await client.get(path+'/waiting',headers=headers(host))).json() == {'status':'cancelled','room_id':code}
     asyncio.run(run())
+
+
+@pytest.mark.parametrize('case', ['normal','concurrent','guest_wins','not_ended','stranger',
+    'unauthenticated','forged','pending','deleted','blocked','unblocked','capacity',
+    'collision','corrupt','journal_ack','consent_ack','admission_ack','block_before_admit',
+    'block_after_insert','delete_after_insert'])
+def test_recovery_http_durable_rematch_consent(server, monkeypatch, case):
+    import battle_recovery_routes as routes
+    import battle_rematch as rematch
+    from battle_admission import safety_token_key
+    from pymongo.errors import AutoReconnect
+    async def run():
+        db = server.db
+        limit = 1 if case == 'capacity' else 3
+        server.app.include_router(routes.recovery_router(db, server.get_active_user,
+            receipt_limit=limit, allocation_limit=1, calculate_reward=server.calculate_battle_reward), prefix='/api')
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app),base_url='http://test') as client:
+            accounts = []
+            for role in ('host','guest') + (('stranger',) if case == 'stranger' else ()):
+                r = await client.post('/api/auth/register',json=payload('rematch-consent-fixture',role+'@example.com'))
+                assert r.status_code == 200
+                accounts.append(r.json())
+            host, guest = accounts[:2]
+            hid, gid = host['user']['id'], guest['user']['id']
+            headers = lambda a: {'Authorization':'Bearer '+a['token']}
+            created = await client.post('/api/battle/recovery/create',headers=headers(host),json={'request_id':str(uuid.uuid4())})
+            assert created.status_code == 200
+            code = created.json()['room_id']
+            path = '/api/battle/recovery/'+code
+            assert (await client.post(path+'/join',headers=headers(guest),json={})).status_code == 200
+            cid = (await db.battle_room_bindings.find_one({'_id':code}))['completion_id']
+            moves = [0,1,0,1,2,1,2,1] if case == 'guest_wins' else [0,1,0,1,0,1,0]
+            if case != 'not_ended':
+                for revision, col in enumerate(moves):
+                    response = await client.post(path+'/moves',json={'revision':revision,'col':col},
+                        headers=headers(host if revision % 2 == 0 else guest))
+                    assert response.status_code == 200
+            async def request(actor=host, body=None):
+                return await client.post(path+'/rematch',json={} if body is None else body,
+                    headers={} if actor is None else headers(actor))
+            interrupted = False
+            async def change_safety():
+                await db.users.update_one({'id':hid},{'$set':{
+                    'battle_safety_tokens.'+safety_token_key(gid):str(uuid.uuid4())}})
+            if case in ('journal_ack','consent_ack'):
+                original = routes.request_rematch
+                class Rematches:
+                    def __init__(self, collection): self.collection = collection
+                    def __getattr__(self,name): return getattr(self.collection,name)
+                    async def insert_one(self,*args,**kwargs):
+                        nonlocal interrupted
+                        result = await self.collection.insert_one(*args,**kwargs)
+                        if case == 'journal_ack' and not interrupted:
+                            interrupted = True
+                            raise AutoReconnect('synthetic rematch insert acknowledgment loss')
+                        return result
+                    async def update_one(self,*args,**kwargs):
+                        nonlocal interrupted
+                        result = await self.collection.update_one(*args,**kwargs)
+                        if case == 'consent_ack' and not interrupted:
+                            interrupted = True
+                            raise AutoReconnect('synthetic consent acknowledgment loss')
+                        return result
+                async def inject(bindings,journals,*args,**kwargs):
+                    return await original(bindings,Rematches(journals),*args,**kwargs)
+                monkeypatch.setattr(routes,'request_rematch',inject)
+                with pytest.raises(AutoReconnect): await request()
+            if case == 'collision':
+                fixed = uuid.UUID(cid[:8]+'-0000-4000-8000-000000000099')
+                monkeypatch.setattr(rematch.uuid,'uuid4',lambda:fixed)
+            if case in ('not_ended','stranger','unauthenticated','forged'):
+                actor = accounts[-1] if case == 'stranger' else None if case == 'unauthenticated' else host
+                response = await request(actor, {'completion_id':cid} if case == 'forged' else None)
+                assert response.status_code == {'not_ended':409,'stranger':404,'unauthenticated':401,'forged':422}[case]
+                assert await db.battle_rematches.count_documents({}) == 0
+                return
+            if case == 'concurrent':
+                responses = await asyncio.gather(*[request(actor) for actor in [host,guest]*4])
+                assert all(r.status_code == 200 for r in responses)
+            else:
+                assert (await request()).json() == {'status':'waiting'}
+                assert (await request()).json() == {'status':'waiting'}
+                # One player cannot start a successor or consume reward capacity.
+                assert await db.battle_admissions.count_documents({}) == 1
+                assert await db.battle_room_bindings.count_documents({}) == 1
+            proposal = await db.battle_rematches.find_one({'_id':cid})
+            successor = proposal['completion_id']
+            assert successor != cid and uuid.UUID(successor).version == 4
+            assert set(proposal) == {'_id','version','completion_id','host_consent','guest_consent'}
+            if case == 'pending': await db.users.update_one({'id':hid},{'$set':{'account_deletion_pending':True}})
+            if case == 'deleted':
+                response = await client.request('DELETE','/api/auth/account',headers=headers(host),json={'password':'rematch-consent-fixture'})
+                assert response.status_code == 200
+            if case == 'blocked': await db.users.update_one({'id':hid},{'$set':{'blocked_user_ids':[gid]}})
+            if case == 'unblocked': await change_safety()
+            if case == 'corrupt': await db.battle_rematches.update_one({'_id':cid},{'$set':{'guest_consent':1}})
+            if case in ('admission_ack','block_before_admit','block_after_insert','delete_after_insert'):
+                original = rematch.admit_bound_battle
+                class Admissions:
+                    def __init__(self, collection): self.collection = collection
+                    def __getattr__(self,name): return getattr(self.collection,name)
+                    async def insert_one(self,*args,**kwargs):
+                        nonlocal interrupted
+                        result = await self.collection.insert_one(*args,**kwargs)
+                        if not interrupted:
+                            interrupted = True
+                            if case == 'delete_after_insert': await db.users.delete_one({'id':hid})
+                            else: await change_safety()
+                        return result
+                async def interrupt(bindings, admissions, *args, **kwargs):
+                    nonlocal interrupted
+                    if case == 'block_before_admit' and not interrupted:
+                        interrupted = True
+                        await change_safety()
+                    if case in ('block_after_insert','delete_after_insert'): admissions = Admissions(admissions)
+                    result = await original(bindings, admissions, *args, **kwargs)
+                    if case == 'admission_ack' and not interrupted:
+                        interrupted = True
+                        raise AutoReconnect('synthetic admitted rematch acknowledgment loss')
+                    return result
+                monkeypatch.setattr(rematch,'admit_bound_battle',interrupt)
+                if case == 'admission_ack':
+                    with pytest.raises(AutoReconnect): await request(guest)
+            response = await request(guest)
+            expected = 404 if case in ('pending','deleted','blocked','unblocked','block_before_admit','block_after_insert','delete_after_insert') else 409 if case in ('capacity','collision') else 503 if case == 'corrupt' else 200
+            assert response.status_code == expected, response.text
+            again = await request(guest)
+            assert again.status_code == expected and again.json() == response.json()
+            assert (await db.battle_rematches.find_one({'_id':cid}))['completion_id'] == successor
+            assert await db.battle_rematches.count_documents({}) == 1
+            assert await db.battle_completions.count_documents({}) == 0
+            assert await db.battle_game_states.count_documents({}) == 1
+            assert all(private not in response.text for private in (cid,successor,hid,gid,'consent','safety_token'))
+            if case in ('journal_ack','consent_ack','admission_ack','block_before_admit','block_after_insert','delete_after_insert'):
+                assert interrupted
+            if expected == 200:
+                newcode = response.json()['room_id']
+                assert newcode != code and response.json()['status'] == 'admitted'
+                assert await db.battle_admissions.count_documents({}) == 2
+                new = await db.battle_admissions.find_one({'_id':successor})
+                assert new['host_id'] == (gid if case == 'guest_wins' else hid)
+                for account in (host,guest):
+                    read = await client.get('/api/battle/recovery/'+newcode,headers=headers(account))
+                    assert read.status_code == 200 and read.json()['state']['revision'] == 0
+                    saved = await db.users.find_one({'id':account['user']['id']})
+                    assert set(saved['battle_reward_receipts']) == {cid,successor}
+                starter = guest if case == 'guest_wins' else host
+                other = host if case == 'guest_wins' else guest
+                moved = await client.post('/api/battle/recovery/'+newcode+'/moves',
+                    headers=headers(other),json={'revision':0,'col':0})
+                assert moved.status_code == 409
+                moved = await client.post('/api/battle/recovery/'+newcode+'/moves',
+                    headers=headers(starter),json={'revision':0,'col':0})
+                assert moved.status_code == 200
+                # Settling the previous match does not grant a second rematch,
+                # reset successor history, or mistake its reservation for XP.
+                settled = await client.post(path+'/complete',headers=headers(host),json={})
+                assert settled.status_code == 200
+                before = [await db.users.find_one({'id':uid}) for uid in (hid,gid)]
+                assert (await request(guest)).json() == response.json()
+                assert (await client.post(path+'/complete',headers=headers(guest),json={})).status_code == 200
+                assert [await db.users.find_one({'id':uid}) for uid in (hid,gid)] == before
+                assert (await db.battle_game_states.find_one({'_id':successor}))['moves'] == [0]
+            if case in ('block_after_insert','delete_after_insert'):
+                new = await db.battle_admissions.find_one({'_id':successor})
+                assert new['status'] == 'cancelled'
+                if case == 'delete_after_insert': assert new['host_id'] is None
+                read = await client.get('/api/battle/recovery/'+successor.replace('-','')[:6],headers=headers(guest))
+                assert read.status_code == 404
+    asyncio.run(run())

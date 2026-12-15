@@ -59,7 +59,8 @@ def safety_tokens_match(document, accounts):
         return False
 
 
-async def admit_battle(admissions, users, completion_id, host_id, guest_id, *, receipt_limit):
+async def admit_battle(admissions, users, completion_id, host_id, guest_id, *, receipt_limit,
+                       expected_safety_tokens=None):
     """Persist identity before reserving slots; explicitly retry the SAME ID.
 
     V2 journals permanently bind each participant's pair-specific safety token.
@@ -74,6 +75,14 @@ async def admit_battle(admissions, users, completion_id, host_id, guest_id, *, r
         _validate_identity(uid, completion_id, receipt_limit)
     if host_id == guest_id:
         raise ValueError('Distinct participants required')
+    # Rematches inherit the ended game's tokens. Never adopt a token changed by
+    # a block/unblock between consent and admission, including after a restart.
+    if expected_safety_tokens is not None:
+        if type(expected_safety_tokens) is not tuple or len(expected_safety_tokens) != 2:
+            raise ValueError('Invalid expected safety tokens')
+        for token in expected_safety_tokens:
+            if token is not None and (type(token) is not str or str(uuid.UUID(token)) != token):
+                raise ValueError('Invalid expected safety tokens')
     identity = {'_id': completion_id, 'version': 1, 'host_id': host_id, 'guest_id': guest_id}
     result = {'status': 'inactive'}
     binding = None
@@ -91,6 +100,10 @@ async def admit_battle(admissions, users, completion_id, host_id, guest_id, *, r
                        'guest_safety_token': safety_token(active[1], host_id)}
         except ValueError:
             return {'status': 'corrupt_safety'}
+        if expected_safety_tokens is not None:
+            binding.update(zip(('host_safety_token', 'guest_safety_token'), expected_safety_tokens))
+            if not safety_tokens_match(binding, active):
+                return {'status': 'blocked'}
         document = await admissions.find_one({'_id': completion_id})
         if document is None:
             try:
@@ -103,6 +116,9 @@ async def admit_battle(admissions, users, completion_id, host_id, guest_id, *, r
         if document['status'] == 'cancelled':
             return {'status': 'cancelled'}
         if any(document[key] != identity[key] for key in ('_id', 'host_id', 'guest_id')):
+            return {'status': 'identity_conflict'}
+        if expected_safety_tokens is not None and tuple(document.get(role + '_safety_token')
+                for role in ('host', 'guest')) != expected_safety_tokens:
             return {'status': 'identity_conflict'}
         binding = document
         if not safety_tokens_match(binding, active):
@@ -236,3 +252,4 @@ async def cancel_battle_admission(admissions, users, completion_id, host_id, gue
             if await users.find_one({'id': uid, 'account_deletion_pending': {'$ne': True}}) is None:
                 await admissions.update_one({'_id': completion_id, role + '_id': uid},
                     {'$set': {role + '_id': None, 'status': 'cancelled'}})
+

@@ -8,6 +8,7 @@ from fastapi import APIRouter, Depends, HTTPException, Path
 from pydantic import BaseModel, ConfigDict, Field
 if __package__:
     from .battle_game_state import finalize_battle
+    from .battle_rematch import request_rematch
     from .battle_identity_allocation import allocate_battle_identity
     from .battle_waiting_room import create_waiting_room, read_owned_waiting_room
     from .battle_room_identity import room_code
@@ -16,6 +17,7 @@ if __package__:
     from .battle_room_identity import read_battle_room, move_in_battle_room
 else:
     from battle_game_state import finalize_battle
+    from battle_rematch import request_rematch
     from battle_identity_allocation import allocate_battle_identity
     from battle_waiting_room import create_waiting_room, read_owned_waiting_room
     from battle_room_identity import room_code
@@ -123,6 +125,14 @@ def recovery_router(db, require_active_user, *, receipt_limit, allocation_limit,
         result = await move_in_battle_room(db.battle_room_bindings, db.battle_game_states,
             db.battle_admissions, db.users, code, user['id'], body.revision, body.col)
         return response(result, ('persisted', 'replayed'))
+    @router.post('/{code}/rematch')
+    async def rematch(body: JoinRequest, code: str = Path(pattern=r'^[0-9A-Fa-f]{6}$'),
+                      user: dict = Depends(require_active_user)):
+        result = await request_rematch(db.battle_room_bindings, db.battle_rematches,
+            db.battle_game_states, db.battle_admissions, db.users, code, user['id'],
+            receipt_limit=receipt_limit)
+        return response(result, ('waiting', 'admitted'))
+
     @router.post('/{code}/complete')
     async def complete(body: JoinRequest, code: str = Path(pattern=r'^[0-9A-Fa-f]{6}$'),
                        user: dict = Depends(require_active_user)):
