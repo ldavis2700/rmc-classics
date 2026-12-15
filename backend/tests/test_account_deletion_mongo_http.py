@@ -518,3 +518,93 @@ from test_battle_waiting_room import (
 
 from test_password_boundary_http import test_http_deletion_redacts_waiting_room_ownership
 from test_battle_waiting_room import test_waiting_cleanup_is_bounded_and_resumes
+
+
+@pytest.mark.parametrize('phase,gate', [
+    ('waiting_insert', 'active'), ('waiting_insert', 'deleted'),
+    ('waiting_insert', 'pending'), ('waiting_insert', 'cancelled'),
+    ('cancel_insert', 'active'), ('cleanup_update', 'deleted'),
+    ('cleanup_update', 'pending'),
+])
+def test_waiting_room_survives_process_exit(server, phase, gate):
+    """No finally after committed ownership/cancellation/redaction; recover twice."""
+    import json
+    import subprocess
+    import sys
+
+    uri, name = os.environ['RMC_TEST_MONGO_URL'], server.db.name
+    db = server.db.client.delegate[name]
+    cid = 'abcdef00-0000-4000-8000-000000000001'
+    db.users.insert_one({'id': 'host', 'xp': 0})
+    child = r'''
+import asyncio, json, os, re, sys
+from motor.motor_asyncio import AsyncIOMotorClient
+from battle_room_identity import bind_battle_room
+from battle_waiting_room import create_waiting_room, cancel_waiting_room, reconcile_waiting_hosts
+uri, name, cid, phase, gate, mode = sys.argv[1:]
+assert uri == 'mongodb://127.0.0.1:27017/?serverSelectionTimeoutMS=5000'
+assert re.fullmatch(r'rmc_deletion_test_[0-9a-f]{32}', name)
+async def main():
+    client = AsyncIOMotorClient(uri)
+    db = client[name]
+    rooms = db.battle_waiting_rooms
+    class Interrupted:
+        def __getattr__(self, key): return getattr(rooms, key)
+        async def insert_one(self, document):
+            await rooms.insert_one(document)
+            os._exit(73)
+        async def update_one(self, query, change):
+            await rooms.update_one(query, change)
+            os._exit(73)
+    try:
+        if mode == 'crash':
+            await bind_battle_room(db.battle_room_bindings, cid)
+            if phase == 'waiting_insert':
+                await create_waiting_room(db.battle_room_bindings, Interrupted(), db.users, cid, 'host')
+            elif phase == 'cancel_insert':
+                await cancel_waiting_room(Interrupted(), db.users, cid, 'host')
+            else:
+                await create_waiting_room(db.battle_room_bindings, rooms, db.users, cid, 'host')
+                if gate == 'deleted': await db.users.delete_one({'id': 'host'})
+                else: await db.users.update_one({'id': 'host'}, {'$set': {'account_deletion_pending': True}})
+                await reconcile_waiting_hosts(Interrupted(), db.users, limit=1)
+            raise AssertionError('Expected abrupt exit')
+        cleanup = await reconcile_waiting_hosts(rooms, db.users, limit=1)
+        replay = await create_waiting_room(db.battle_room_bindings, rooms, db.users, cid, 'host')
+        print(json.dumps({'cleanup': cleanup, 'replay': replay}))
+    finally:
+        client.close()
+asyncio.run(main())
+'''
+    env = {'PATH': os.environ.get('PATH', ''),
+           'PYTHONPATH': str(Path(__file__).resolve().parents[1])}
+    def invoke(mode):
+        return subprocess.run([sys.executable, '-c', child, uri, name, cid, phase, gate, mode],
+            env=env, cwd=Path(__file__).parent, capture_output=True, text=True, timeout=30)
+    crashed = invoke('crash')
+    assert crashed.returncode == 73, crashed.stderr
+    saved = db.battle_room_bindings.find_one({'_id': 'ABCDEF'})
+    assert saved == {'_id': 'ABCDEF', 'version': 1, 'completion_id': cid}
+    room = db.battle_waiting_rooms.find_one({'_id': cid})
+    assert room == {'_id': cid, 'version': 1,
+        'host_id': None if phase == 'cleanup_update' else 'host',
+        'status': 'waiting' if phase == 'waiting_insert' else 'cancelled'}
+    if phase == 'waiting_insert':
+        if gate == 'deleted': db.users.delete_one({'id': 'host'})
+        elif gate == 'pending': db.users.update_one({'id': 'host'}, {'$set': {'account_deletion_pending': True}})
+        elif gate == 'cancelled': db.battle_waiting_rooms.update_one({'_id': cid}, {'$set': {'status': 'cancelled'}})
+    users_before = list(db.users.find({}))
+    for _ in range(2):
+        resumed = invoke('resume')
+        assert resumed.returncode == 0, resumed.stderr
+        result = json.loads(resumed.stdout)
+        assert result['cleanup'] == {'checked': 1, 'invalid': 0, 'next_cursor': None, 'pass_complete': True}
+        inactive = gate in ('deleted', 'pending')
+        expected = 'inactive' if inactive else 'cancelled' if phase == 'cancel_insert' or gate == 'cancelled' else 'waiting'
+        assert result['replay'] == ({'status': 'waiting', 'room_id': 'ABCDEF'} if expected == 'waiting' else {'status': expected})
+        assert db.battle_waiting_rooms.find_one({'_id': cid}) == {'_id': cid, 'version': 1,
+            'host_id': None if inactive else 'host', 'status': 'waiting' if expected == 'waiting' else 'cancelled'}
+        assert db.battle_room_bindings.find_one({'_id': 'ABCDEF'}) == saved
+        assert db.battle_room_bindings.count_documents({}) == db.battle_waiting_rooms.count_documents({}) == 1
+        assert list(db.users.find({})) == users_before
+        assert db.battle_admissions.count_documents({}) == db.battle_completions.count_documents({}) == 0
