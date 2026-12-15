@@ -5502,3 +5502,73 @@ def test_recovery_http_waiting_cancellation_and_claim_recovery(server, monkeypat
             assert await db.battle_completions.count_documents({}) == 0
             assert await db.battle_room_bindings.count_documents({}) == 1
     asyncio.run(run())
+
+
+@pytest.mark.parametrize('case', ['normal', 'before', 'after', 'concurrent', 'capacity',
+    'pending', 'deleted', 'corrupt', 'deletion_race'])
+def test_server_owned_game_identity_allocation(server, monkeypatch, case):
+    from battle_identity_allocation import allocate_battle_identity
+    from pymongo.errors import AutoReconnect
+    from uuid import UUID
+    async def run():
+        users = server.db.users
+        await users.insert_many([{'id': uid, 'xp': 0} for uid in ('host', 'other')])
+        request_id = 'abcdef00-0000-4000-8000-000000000001'
+        second_request = 'abcdef00-0000-4000-8000-000000000002'
+        if case == 'pending':
+            await users.update_one({'id':'host'}, {'$set':{'account_deletion_pending':True}})
+        elif case == 'deleted': await users.delete_one({'id':'host'})
+        elif case == 'corrupt':
+            await users.update_one({'id':'host'}, {'$set':{'battle_create_requests':{request_id:{'version':True,'completion_id':second_request}}}})
+        original = users.update_one
+        intercepted = False
+        async def update(query, changes, **kwargs):
+            nonlocal intercepted
+            if not intercepted and 'battle_create_requests' in changes.get('$set', {}):
+                intercepted = True
+                if case == 'before': raise AutoReconnect('synthetic before allocation')
+                if case == 'after':
+                    await original(query, changes, **kwargs)
+                    raise AutoReconnect('synthetic lost allocation acknowledgment')
+                if case == 'deletion_race': await users.delete_one({'id':'host'})
+            return await original(query, changes, **kwargs)
+        monkeypatch.setattr(users, 'update_one', update)
+        async def allocate(key=request_id, uid='host'):
+            return await allocate_battle_identity(users, uid, key, allocation_limit=1)
+        if case in ('before','after'):
+            with pytest.raises(AutoReconnect): await allocate()
+        if case == 'capacity':
+            results = await asyncio.gather(allocate(), allocate(second_request))
+            assert sorted(r['status'] for r in results) == ['allocated', 'capacity']
+            winner = request_id if results[0]['status'] == 'allocated' else second_request
+            saved = await users.find_one({'id':'host'})
+            assert len(saved['battle_create_requests']) == 1
+            assert (await allocate(winner))['replayed'] is True
+            assert await users.find_one({'id':'host'}) == saved
+            return
+        if case == 'concurrent':
+            results = await asyncio.gather(*[allocate() for _ in range(8)])
+            assert len({r['completion_id'] for r in results}) == 1
+            assert sum(r['replayed'] is False for r in results) == 1
+        result = await allocate()
+        if case in ('pending','deleted','deletion_race','corrupt'):
+            assert result == {'status':'corrupt_allocations' if case == 'corrupt' else 'inactive'}
+            return
+        assert result['status'] == 'allocated'
+        cid = result['completion_id']
+        assert UUID(cid).version == 4 and cid not in (request_id, second_request)
+        if case == 'after': assert result['replayed'] is True
+        saved = await users.find_one({'id':'host'})
+        assert saved['battle_create_requests'] == {request_id:{'version':1,'completion_id':cid}}
+        assert await allocate() == {'status':'allocated','completion_id':cid,'replayed':True}
+        assert await allocate(second_request) == {'status':'capacity'}
+        assert await users.find_one({'id':'host'}) == saved
+        other = await allocate(uid='other')
+        assert other['completion_id'] != cid
+        assert await server.db.battle_waiting_rooms.count_documents({}) == 0
+        assert await server.db.battle_admissions.count_documents({}) == 0
+        assert await server.db.battle_completions.count_documents({}) == 0
+        await users.delete_one({'id':'host'})
+        assert await allocate() == {'status':'inactive'}
+        assert await users.find_one({'id':'host'}) is None
+    asyncio.run(run())

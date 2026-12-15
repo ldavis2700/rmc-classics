@@ -713,3 +713,5 @@ asyncio.run(main())
         assert db.battle_room_bindings.count_documents({}) == db.battle_waiting_rooms.count_documents({}) == 1
         assert db.battle_completions.count_documents({}) == db.battle_game_states.count_documents({}) == 0
         assert all(user['xp'] == 0 for user in users_before)
+
+from test_password_boundary_http import test_server_owned_game_identity_allocation
