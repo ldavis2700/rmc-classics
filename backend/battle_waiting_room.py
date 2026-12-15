@@ -19,7 +19,7 @@ else:
 def _valid(document):
     if not isinstance(document, dict) or set(document) != {'_id', 'version', 'host_id', 'status'}:
         return False
-    if type(document['version']) is not int or document['version'] != 1 or document['status'] not in ('waiting', 'cancelled'):
+    if type(document['version']) is not int or document['version'] != 1 or document['status'] not in ('waiting', 'claimed', 'cancelled'):
         return False
     try:
         if document['host_id'] is None:
@@ -58,8 +58,8 @@ async def create_waiting_room(bindings, rooms, users, completion_id, host_id):
             result = {'status': 'corrupt_room'}
         elif saved['host_id'] not in (None, host_id):
             result = {'status': 'owner_conflict'}
-        elif saved['status'] == 'cancelled':
-            result = {'status': 'cancelled'}
+        elif saved['status'] in ('claimed', 'cancelled'):
+            result = {'status': saved['status']}
         else:
             result = {'status': 'waiting', 'room_id': bound['room_id']}
     finally:
@@ -91,6 +91,8 @@ async def cancel_waiting_room(rooms, users, completion_id, host_id):
             return {'status': 'corrupt_room'}
         if saved['host_id'] not in (None, host_id):
             return {'status': 'owner_conflict'}
+        if saved['status'] == 'claimed':
+            return {'status': 'claimed'}
         if saved['status'] == 'waiting':
             await rooms.update_one(saved, {'$set': {'status': 'cancelled'}})
         current = await rooms.find_one({'_id': completion_id})
@@ -129,3 +131,47 @@ async def reconcile_waiting_hosts(rooms, users, *, limit, after_id=None):
     return {'checked': checked, 'invalid': invalid,
             'next_cursor': batch[-1]['_id'] if len(documents) > limit else None,
             'pass_complete': len(documents) <= limit}
+
+
+async def join_waiting_room(bindings, rooms, admissions, users, code, guest_id, *, receipt_limit):
+    """Staged authenticated join; no live endpoint invokes this helper.
+
+    Waiting -> claimed arbitrates against pre-guest cancellation. Claimed means
+    admission owns the next step, not that a game started. The immutable admission
+    pair selects the guest; retries cannot replace it or free partial capacity.
+    Use admission cancellation after claiming. Never revert claimed to waiting.
+    """
+    import re
+    if __package__:
+        from .battle_room_identity import _valid as valid_binding, admit_bound_battle
+    else:
+        from battle_room_identity import _valid as valid_binding, admit_bound_battle
+    if type(code) is not str or re.fullmatch(r'[0-9A-Fa-f]{6}', code) is None:
+        raise ValueError('Invalid room code')
+    binding = await bindings.find_one({'_id': code.upper()})
+    if not valid_binding(binding) or binding['_id'] != code.upper():
+        return {'status': 'unavailable'}
+    cid = binding['completion_id']
+    _validate_identity(guest_id, cid, receipt_limit)
+    room = await rooms.find_one({'_id': cid})
+    if not _valid(room) or room['status'] == 'cancelled':
+        return {'status': 'unavailable'}
+    host_id = room['host_id']
+    if host_id == guest_id:
+        return {'status': 'unavailable'}
+    accounts = [await users.find_one({'id': uid, 'account_deletion_pending': {'$ne': True}})
+                for uid in (host_id, guest_id)]
+    if not all(accounts):
+        return {'status': 'unavailable'}
+    if (guest_id in (accounts[0].get('blocked_user_ids') or [])
+            or host_id in (accounts[1].get('blocked_user_ids') or [])):
+        return {'status': 'unavailable'}
+    if room['status'] == 'waiting':
+        await rooms.update_one(room, {'$set': {'status': 'claimed'}})
+    current = await rooms.find_one({'_id': cid})
+    if current != {**room, 'status': 'claimed'}:
+        return {'status': 'unavailable'}
+    # Admission independently rechecks accounts, blocks and safety tokens. Its
+    # unique UUID selects one pair even when competing guests both reach here.
+    return await admit_bound_battle(bindings, admissions, users, cid, host_id,
+                                   guest_id, receipt_limit=receipt_limit)

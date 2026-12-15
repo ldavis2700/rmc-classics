@@ -5246,3 +5246,5 @@ def test_http_deletion_redacts_waiting_room_ownership(server, monkeypatch, failu
     asyncio.run(run())
 
 from test_battle_waiting_room import test_waiting_cleanup_is_bounded_and_resumes
+
+from test_battle_waiting_room import test_waiting_join_selects_one_durable_pair

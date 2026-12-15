@@ -117,3 +117,63 @@ def test_waiting_cleanup_is_bounded_and_resumes(server, monkeypatch, failure):
         for limit in (0, 101, True):
             with pytest.raises(ValueError): await reconcile_waiting_hosts(rooms, db.users, limit=limit)
     asyncio.run(run())
+
+
+@pytest.mark.parametrize('gate', ['normal', 'before', 'after', 'cancel_race', 'delete_race',
+    'blocked', 'pending', 'self', 'capacity', 'competing', 'corrupt', 'missing'])
+def test_waiting_join_selects_one_durable_pair(server, gate):
+    from battle_waiting_room import create_waiting_room, cancel_waiting_room, join_waiting_room, redact_waiting_host
+    from pymongo.errors import AutoReconnect
+    async def run():
+        db = server.db
+        await db.users.insert_many([{'id': uid, 'xp': 0} for uid in ('host', 'guest', 'other')])
+        assert (await create_waiting_room(db.battle_room_bindings, db.battle_waiting_rooms, db.users, CID, 'host'))['status'] == 'waiting'
+        if gate == 'blocked': await db.users.update_one({'id': 'host'}, {'$set': {'blocked_user_ids': ['guest']}})
+        if gate == 'pending': await db.users.update_one({'id': 'guest'}, {'$set': {'account_deletion_pending': True}})
+        if gate == 'corrupt': await db.battle_waiting_rooms.update_one({'_id': CID}, {'$set': {'version': True}})
+        if gate == 'missing': await db.battle_room_bindings.delete_one({'_id': 'ABCDEF'})
+        if gate == 'capacity':
+            from battle_reward_persistence import reserve_battle_reward
+            assert (await reserve_battle_reward(db.users, 'host', OTHER, receipt_limit=1))['status'] == 'reserved'
+        rooms = db.battle_waiting_rooms
+        class Interrupted:
+            def __getattr__(self, key): return getattr(rooms, key)
+            async def update_one(self, query, change):
+                if gate == 'before': raise AutoReconnect('before claim')
+                if gate == 'cancel_race': await cancel_waiting_room(rooms, db.users, CID, 'host')
+                if gate == 'delete_race':
+                    await db.users.delete_one({'id': 'host'})
+                    await redact_waiting_host(rooms, 'host')
+                result = await rooms.update_one(query, change)
+                if gate == 'after': raise AutoReconnect('lost claim acknowledgment')
+                return result
+        async def join(collection, guest='guest'):
+            return await join_waiting_room(db.battle_room_bindings, collection, db.battle_admissions,
+                db.users, 'abcdef', guest, receipt_limit=1)
+        if gate in ('before', 'after'):
+            with pytest.raises(AutoReconnect): await join(Interrupted())
+            result = await join(rooms)
+        elif gate == 'competing':
+            results = await asyncio.gather(join(rooms), join(rooms, 'other'))
+            assert sorted(r['status'] for r in results) == ['admitted', 'identity_conflict']
+            selected = await db.battle_admissions.find_one({'_id': CID})
+            assert (await join(rooms, selected['guest_id']))['status'] == 'admitted'
+            loser = 'other' if selected['guest_id'] == 'guest' else 'guest'
+            assert not (await db.users.find_one({'id': loser})).get('battle_reward_receipts')
+            result = {'status': 'admitted', 'room_id': 'ABCDEF'}
+        else:
+            result = await join(Interrupted(), 'host' if gate == 'self' else 'guest')
+        if gate in ('normal', 'before', 'after', 'competing'):
+            assert result == {'status': 'admitted', 'room_id': 'ABCDEF'}
+            assert await db.battle_admissions.count_documents({}) == 1
+            assert (await cancel_waiting_room(rooms, db.users, CID, 'host'))['status'] == 'claimed'
+            assert (await create_waiting_room(db.battle_room_bindings, rooms, db.users, CID, 'host'))['status'] == 'claimed'
+        elif gate == 'capacity':
+            assert result['status'] == 'incomplete'
+            assert (await rooms.find_one({'_id': CID}))['status'] == 'claimed'
+            assert (await join(rooms, 'other'))['status'] == 'identity_conflict'
+        else:
+            assert result == {'status': 'unavailable'}
+            assert await db.battle_admissions.count_documents({}) == 0
+        assert await db.battle_completions.count_documents({}) == 0
+    asyncio.run(run())

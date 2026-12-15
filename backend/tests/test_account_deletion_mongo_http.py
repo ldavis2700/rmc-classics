@@ -608,3 +608,5 @@ asyncio.run(main())
         assert db.battle_room_bindings.count_documents({}) == db.battle_waiting_rooms.count_documents({}) == 1
         assert list(db.users.find({})) == users_before
         assert db.battle_admissions.count_documents({}) == db.battle_completions.count_documents({}) == 0
+
+from test_battle_waiting_room import test_waiting_join_selects_one_durable_pair
