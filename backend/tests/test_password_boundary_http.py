@@ -5261,7 +5261,7 @@ def test_recovery_router_authenticated_boundary(server, case):
     async def run():
         # Factory is test-mounted only: production server must not expose it yet.
         assert not any('/battle/recovery/' in r.path for r in server.app.routes)
-        server.app.include_router(recovery_router(server.db, server.get_active_user, receipt_limit=2), prefix='/api')
+        server.app.include_router(recovery_router(server.db, server.get_active_user, receipt_limit=2, calculate_reward=server.calculate_battle_reward), prefix='/api')
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app), base_url='http://test') as client:
             accounts = []
             for role in ('host','guest','stranger'):
@@ -5311,4 +5311,73 @@ def test_recovery_router_authenticated_boundary(server, case):
             assert all(identity not in resumed.text for identity in [cid,host['user']['id'],guest['user']['id']])
             assert (await client.get(path,headers=headers(stranger))).status_code == 404
             assert await server.db.battle_completions.count_documents({}) == 0
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('case', ['normal','forged','stranger','unfinished','unauthenticated',
+    'pending','block_before','block_after','lost_response'])
+def test_recovery_http_completion_is_private_and_idempotent(server, monkeypatch, case):
+    import battle_recovery_routes as routes
+    from battle_waiting_room import create_waiting_room
+    from pymongo.errors import AutoReconnect
+    async def run():
+        server.app.include_router(routes.recovery_router(server.db, server.get_active_user,
+            receipt_limit=2, calculate_reward=server.calculate_battle_reward), prefix='/api')
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app), base_url='http://test') as client:
+            accounts = []
+            for role in ('host','guest','stranger'):
+                r = await client.post('/api/auth/register',json=payload('completion-http-fixture',role+'@example.com'))
+                assert r.status_code == 200
+                accounts.append(r.json())
+            host, guest, stranger = accounts
+            headers = lambda a: {'Authorization':'Bearer '+a['token']}
+            cid = 'abcdef00-0000-4000-8000-000000000001'
+            await create_waiting_room(server.db.battle_room_bindings,server.db.battle_waiting_rooms,server.db.users,cid,host['user']['id'])
+            path = '/api/battle/recovery/ABCDEF'
+            assert (await client.post(path+'/join',headers=headers(guest),json={})).status_code == 200
+            for rev,col in enumerate([0,1,0,1,0,1,0] if case != 'unfinished' else [0]):
+                assert (await client.post(path+'/moves',headers=headers(accounts[rev%2]),json={'revision':rev,'col':col})).status_code == 200
+            before = [await server.db.users.find_one({'id':a['user']['id']}) for a in accounts]
+            if case == 'pending': await server.db.users.update_one({'id':host['user']['id']},{'$set':{'account_deletion_pending':True}})
+            if case == 'block_before': await server.db.users.update_one({'id':host['user']['id']},{'$set':{'blocked_user_ids':[guest['user']['id']]}})
+            if case == 'lost_response':
+                original = routes.finalize_battle
+                interrupted = False
+                async def finalize(*args, **kwargs):
+                    nonlocal interrupted
+                    result = await original(*args, **kwargs)
+                    if not interrupted:
+                        interrupted = True
+                        raise AutoReconnect('synthetic response lost after settlement')
+                    return result
+                monkeypatch.setattr(routes,'finalize_battle',finalize)
+                with pytest.raises(AutoReconnect):
+                    await client.post(path+'/complete',headers=headers(host),json={})
+            actor = stranger if case == 'stranger' else host
+            hdr = {} if case == 'unauthenticated' else headers(actor)
+            body = {'winner':'host','xp':9999} if case == 'forged' else {}
+            response = await client.post(path+'/complete',headers=hdr,json=body)
+            expected = 422 if case == 'forged' else 401 if case in ('unauthenticated','pending') else 404 if case in ('stranger','block_before') else 409 if case == 'unfinished' else 200
+            assert response.status_code == expected
+            if expected != 200:
+                assert await server.db.battle_completions.count_documents({}) == 0
+                for a,old in zip(accounts,before):
+                    assert (await server.db.users.find_one({'id':a['user']['id']}))['xp'] == old['xp']
+                return
+            assert response.json() == {'status':'resolved'}
+            settled = [await server.db.users.find_one({'id':a['user']['id']}) for a in accounts]
+            assert settled[0]['xp'] > before[0]['xp']
+            assert settled[2] == before[2]
+            if case == 'block_after':
+                await server.db.users.update_one({'id':host['user']['id']},{'$set':{'blocked_user_ids':[guest['user']['id']]}})
+                assert (await client.get(path,headers=headers(host))).status_code == 404
+            for _ in range(2):
+                replay = await client.post(path+'/complete',headers=headers(guest),json={})
+                assert replay.status_code == 200 and replay.json() == {'status':'resolved'}
+            for a,old in zip(accounts,settled):
+                current = await server.db.users.find_one({'id':a['user']['id']})
+                assert current['xp'] == old['xp']
+                assert current.get('battle_reward_receipts') == old.get('battle_reward_receipts')
+            assert await server.db.battle_completions.count_documents({}) == 1
+            assert (await client.post(path+'/complete',headers=headers(stranger),json={})).status_code == 404
     asyncio.run(run())

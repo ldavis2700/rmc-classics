@@ -7,9 +7,13 @@ synchronized backend/frontend rollout with rollback. No environment flag here.
 from fastapi import APIRouter, Depends, HTTPException, Path
 from pydantic import BaseModel, ConfigDict, Field
 if __package__:
+    from .battle_game_state import finalize_battle
+    from .battle_room_identity import _valid as valid_binding
     from .battle_waiting_room import join_waiting_room
     from .battle_room_identity import read_battle_room, move_in_battle_room
 else:
+    from battle_game_state import finalize_battle
+    from battle_room_identity import _valid as valid_binding
     from battle_waiting_room import join_waiting_room
     from battle_room_identity import read_battle_room, move_in_battle_room
 
@@ -24,7 +28,7 @@ class MoveRequest(BaseModel):
     col: int = Field(strict=True, ge=0, le=6)
 
 
-def recovery_router(db, require_active_user, *, receipt_limit):
+def recovery_router(db, require_active_user, *, receipt_limit, calculate_reward):
     """Explicit dependency injection; principal is never accepted from JSON.
 
     Pass the application's active-user dependency (including pending-deletion
@@ -33,6 +37,8 @@ def recovery_router(db, require_active_user, *, receipt_limit):
     """
     if type(receipt_limit) is not int or receipt_limit < 1:
         raise ValueError('Explicit positive receipt capacity required')
+    if not callable(calculate_reward):
+        raise ValueError('Trusted reward calculator required')
     router = APIRouter(prefix='/battle/recovery', tags=['battle-recovery'])
 
     def response(result, accepted):
@@ -65,4 +71,21 @@ def recovery_router(db, require_active_user, *, receipt_limit):
         result = await move_in_battle_room(db.battle_room_bindings, db.battle_game_states,
             db.battle_admissions, db.users, code, user['id'], body.revision, body.col)
         return response(result, ('persisted', 'replayed'))
+    @router.post('/{code}/complete')
+    async def complete(body: JoinRequest, code: str = Path(pattern=r'^[0-9A-Fa-f]{6}$'),
+                       user: dict = Depends(require_active_user)):
+        binding = await db.battle_room_bindings.find_one({'_id': code.upper()})
+        if not valid_binding(binding) or binding['_id'] != code.upper():
+            raise HTTPException(404, 'Room unavailable')
+        # Do not use the gameplay lookup: an earned outcome can still settle
+        # after blocking. Finalization independently proves current caller and
+        # stored membership/outcome; it cannot reopen play or create a new award
+        # for an inactive game. Never accept client outcomes or reward amounts.
+        result = await finalize_battle(db.battle_game_states, db.battle_admissions,
+            db.battle_completions, db.users, binding['completion_id'], user['id'],
+            calculate_reward, receipt_limit=receipt_limit, decisions=db.battle_outcome_decisions)
+        response(result, ('resolved',))
+        # Internal participant receipts contain private UUIDs. Clients refresh
+        # their own profile for balances; do not serialize settlement internals.
+        return {'status': 'resolved'}
     return router

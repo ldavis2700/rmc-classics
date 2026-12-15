@@ -615,3 +615,5 @@ from test_battle_room_controller import test_room_controller_reconnect_and_move
 
 
 from test_password_boundary_http import test_recovery_router_authenticated_boundary
+
+from test_password_boundary_http import test_recovery_http_completion_is_private_and_idempotent
