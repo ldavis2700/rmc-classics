@@ -9,7 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field
 if __package__:
     from .battle_game_state import finalize_battle
     from .battle_identity_allocation import allocate_battle_identity
-    from .battle_waiting_room import create_waiting_room
+    from .battle_waiting_room import create_waiting_room, read_owned_waiting_room
     from .battle_room_identity import room_code
     from .battle_room_identity import _valid as valid_binding
     from .battle_waiting_room import join_waiting_room, cancel_waiting_room, _valid as valid_waiting_room
@@ -17,7 +17,7 @@ if __package__:
 else:
     from battle_game_state import finalize_battle
     from battle_identity_allocation import allocate_battle_identity
-    from battle_waiting_room import create_waiting_room
+    from battle_waiting_room import create_waiting_room, read_owned_waiting_room
     from battle_room_identity import room_code
     from battle_room_identity import _valid as valid_binding
     from battle_waiting_room import join_waiting_room, cancel_waiting_room, _valid as valid_waiting_room
@@ -90,6 +90,13 @@ def recovery_router(db, require_active_user, *, receipt_limit, allocation_limit,
         result = await read_battle_room(db.battle_room_bindings, db.battle_game_states,
             db.battle_admissions, db.users, code, user['id'])
         return response(result, ('available',))
+
+    @router.get('/{code}/waiting')
+    async def waiting_status(code: str = Path(pattern=r'^[0-9A-Fa-f]{6}$'),
+                             user: dict = Depends(require_active_user)):
+        result = await read_owned_waiting_room(db.battle_room_bindings,
+            db.battle_waiting_rooms, db.users, code, user['id'])
+        return response(result, ('waiting', 'claimed', 'cancelled'))
 
     @router.post('/{code}/cancel')
     async def cancel(body: JoinRequest, code: str = Path(pattern=r'^[0-9A-Fa-f]{6}$'),

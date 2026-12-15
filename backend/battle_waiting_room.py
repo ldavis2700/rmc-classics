@@ -175,3 +175,33 @@ async def join_waiting_room(bindings, rooms, admissions, users, code, guest_id, 
     # unique UUID selects one pair even when competing guests both reach here.
     return await admit_bound_battle(bindings, admissions, users, cid, host_id,
                                    guest_id, receipt_limit=receipt_limit)
+
+
+
+async def read_owned_waiting_room(bindings, rooms, users, code, host_id):
+    """Read-only host reconnect status; never grants admission or gameplay.
+
+    Claimed means a guest claim was persisted, not that admission completed.
+    Return no account IDs, private completion UUID, or opponent information.
+    Recheck account and ownership after reading to fence deletion/cancel races.
+    """
+    import re
+    if __package__:
+        from .battle_room_identity import _valid as valid_binding
+    else:
+        from battle_room_identity import _valid as valid_binding
+    if type(code) is not str or re.fullmatch(r'[0-9A-Fa-f]{6}', code) is None:
+        raise ValueError('Invalid room code')
+    binding = await bindings.find_one({'_id': code.upper()})
+    if not valid_binding(binding) or binding['_id'] != code.upper():
+        return {'status': 'unavailable'}
+    cid = binding['completion_id']
+    _validate_identity(host_id, cid, 1)
+    room = await rooms.find_one({'_id': cid})
+    if not _valid(room) or room['host_id'] != host_id:
+        return {'status': 'unavailable'}
+    if await users.find_one({'id': host_id, 'account_deletion_pending': {'$ne': True}}) is None:
+        return {'status': 'unavailable'}
+    if await rooms.find_one({'_id': cid}) != room:
+        return {'status': 'unavailable'}
+    return {'status': room['status'], 'room_id': code.upper()}

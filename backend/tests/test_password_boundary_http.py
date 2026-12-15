@@ -5649,3 +5649,67 @@ def test_recovery_http_create_retry_and_private_journal(server, monkeypatch, cas
             assert await db.users.find_one({'id':host['user']['id']}) is None
             assert (await create()).status_code == 401
     asyncio.run(run())
+
+
+@pytest.mark.parametrize('case', ['waiting','claimed','cancelled','guest','stranger',
+    'unauthenticated','pending','deleted','deletion_race','cancel_race'])
+def test_recovery_http_host_waiting_reconnect(server, monkeypatch, case):
+    from battle_recovery_routes import recovery_router
+    async def run():
+        db = server.db
+        server.app.include_router(recovery_router(db, server.get_active_user,
+            receipt_limit=2, allocation_limit=1, calculate_reward=server.calculate_battle_reward), prefix='/api')
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app),base_url='http://test') as client:
+            accounts = []
+            for role in ('host','guest','stranger'):
+                r = await client.post('/api/auth/register',json=payload('waiting-reconnect-fixture',role+'@example.com'))
+                assert r.status_code == 200
+                accounts.append(r.json())
+            host, guest, stranger = accounts
+            headers = lambda a: {'Authorization':'Bearer '+a['token']}
+            created = await client.post('/api/battle/recovery/create',headers=headers(host),json={'request_id':str(uuid.uuid4())})
+            assert created.status_code == 200
+            code = created.json()['room_id']
+            path = '/api/battle/recovery/'+code
+            if case in ('claimed','guest'):
+                assert (await client.post(path+'/join',headers=headers(guest),json={})).status_code == 200
+            if case == 'cancelled':
+                assert (await client.post(path+'/cancel',headers=headers(host),json={})).status_code == 200
+            if case == 'pending': await db.users.update_one({'id':host['user']['id']},{'$set':{'account_deletion_pending':True}})
+            if case == 'deleted': await db.users.delete_one({'id':host['user']['id']})
+            if case in ('deletion_race','cancel_race'):
+                import battle_recovery_routes as routes
+                original = routes.read_owned_waiting_room
+                interrupted = False
+                class Rooms:
+                    def __init__(self, collection): self.collection = collection
+                    async def find_one(self, *args, **kwargs):
+                        nonlocal interrupted
+                        room = await self.collection.find_one(*args,**kwargs)
+                        if not interrupted:
+                            interrupted = True
+                            if case == 'deletion_race':
+                                await db.users.update_one({'id':host['user']['id']},{'$set':{'account_deletion_pending':True}})
+                            else:
+                                await self.collection.update_one({'_id':room['_id']},{'$set':{'status':'cancelled'}})
+                        return room
+                async def read(bindings, rooms, users, code, uid):
+                    return await original(bindings, Rooms(rooms), users, code, uid)
+                monkeypatch.setattr(routes,'read_owned_waiting_room',read)
+            actor = guest if case == 'guest' else stranger if case == 'stranger' else host
+            response = await client.get(path+'/waiting',headers={} if case == 'unauthenticated' else headers(actor))
+            expected = 200 if case in ('waiting','claimed','cancelled') else 401 if case in ('unauthenticated','pending','deleted') else 404
+            assert response.status_code == expected
+            if expected == 200:
+                assert response.json() == {'status':case,'room_id':code}
+                assert (await client.get(path+'/waiting',headers=headers(host))).json() == response.json()
+            assert all(a['user']['id'] not in response.text for a in accounts)
+            assert await db.battle_waiting_rooms.count_documents({}) == 1
+            assert await db.battle_room_bindings.count_documents({}) == 1
+            assert await db.battle_game_states.count_documents({}) == 0
+            assert await db.battle_completions.count_documents({}) == 0
+            if case in ('deletion_race','cancel_race'):
+                assert interrupted
+            if case == 'cancel_race':
+                assert (await client.get(path+'/waiting',headers=headers(host))).json() == {'status':'cancelled','room_id':code}
+    asyncio.run(run())

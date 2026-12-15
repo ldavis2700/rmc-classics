@@ -717,3 +717,5 @@ asyncio.run(main())
 from test_password_boundary_http import test_server_owned_game_identity_allocation
 
 from test_password_boundary_http import test_recovery_http_create_retry_and_private_journal
+
+from test_password_boundary_http import test_recovery_http_host_waiting_reconnect
