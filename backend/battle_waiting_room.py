@@ -1,10 +1,11 @@
-"""Staged waiting-room ownership, not used by live routes.
+"""Staged waiting-room ownership, not used by live gameplay routes.
 
 Caller supplies an authenticated host and server-owned UUID. Persist this before
 inviting or selecting a guest. Bindings and ownership are separate writes; reuse
 that UUID after unknown acknowledgment. Never recycle codes or delete tombstones.
-Before activation wire account-deletion cleanup/bounded reconciliation, capacity,
-guest claiming, rematches and synchronized rollback. No profiles duplicated here.
+Account deletion invokes redaction; bounded reconciliation requires explicit execution.
+Before activation verify capacity, guest claiming, rematches and synchronized
+rollback. No profiles duplicated here.
 """
 from pymongo.errors import DuplicateKeyError
 if __package__:
@@ -98,3 +99,33 @@ async def cancel_waiting_room(rooms, users, completion_id, host_id):
         if await users.find_one(active) is None:
             await rooms.update_one({'_id': completion_id, 'host_id': host_id},
                 {'$set': {'host_id': None, 'status': 'cancelled'}})
+
+
+async def reconcile_waiting_hosts(rooms, users, *, limit, after_id=None):
+    """One explicitly invoked bounded privacy batch; no scheduler or gameplay.
+
+    Restart at None after each pass to catch late/random UUID insertions. Keep
+    cancelled IDs permanently. Invalid records are counted for repair, not erased.
+    """
+    if type(limit) is not int or not 1 <= limit <= 100:
+        raise ValueError('Cleanup batch limit must be between 1 and 100')
+    if after_id is not None:
+        _validate_identity('cursor', after_id, 1)
+    query = {'_id': {'$gt': after_id}} if after_id is not None else {}
+    documents = await rooms.find(query).sort('_id', 1).limit(limit + 1).to_list(length=limit + 1)
+    batch = documents[:limit]
+    checked = invalid = 0
+    for document in batch:
+        # Reject an unusable cursor instead of returning a batch that cannot resume.
+        _validate_identity('cursor', document.get('_id'), 1)
+        if not _valid(document):
+            invalid += 1
+            continue
+        host_id = document['host_id']
+        if host_id is not None and await users.find_one({'id': host_id, 'account_deletion_pending': {'$ne': True}}) is None:
+            await rooms.update_one({'_id': document['_id'], 'host_id': host_id},
+                {'$set': {'host_id': None, 'status': 'cancelled'}})
+        checked += 1
+    return {'checked': checked, 'invalid': invalid,
+            'next_cursor': batch[-1]['_id'] if len(documents) > limit else None,
+            'pass_complete': len(documents) <= limit}

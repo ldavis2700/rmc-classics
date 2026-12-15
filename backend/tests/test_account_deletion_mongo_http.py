@@ -515,3 +515,6 @@ from test_battle_waiting_room import (
     test_waiting_room_identity_is_not_reassigned,
     test_waiting_cancellation_does_not_retain_deleted_host,
 )
+
+from test_password_boundary_http import test_http_deletion_redacts_waiting_room_ownership
+from test_battle_waiting_room import test_waiting_cleanup_is_bounded_and_resumes

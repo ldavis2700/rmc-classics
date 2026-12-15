@@ -5199,3 +5199,50 @@ from test_battle_waiting_room import (
     test_waiting_room_identity_is_not_reassigned,
     test_waiting_cancellation_does_not_retain_deleted_host,
 )
+
+
+@pytest.mark.parametrize('failure', ['none', 'before', 'after'])
+def test_http_deletion_redacts_waiting_room_ownership(server, monkeypatch, failure):
+    from pymongo.errors import AutoReconnect
+    from battle_waiting_room import create_waiting_room
+    async def run():
+        db = server.db
+        password = 'waiting-deletion-test-password'
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app), base_url='http://test') as client:
+            registered = await client.post('/api/auth/register', json=payload(password))
+            assert registered.status_code == 200
+            account = registered.json()
+            uid = account['user']['id']
+            cid = str(uuid.uuid4())
+            other = str(uuid.uuid4())
+            assert (await create_waiting_room(db.battle_room_bindings, db.battle_waiting_rooms, db.users, cid, uid))['status'] == 'waiting'
+            await db.battle_waiting_rooms.insert_one({'_id': other, 'version': 1, 'host_id': 'unrelated', 'status': 'waiting'})
+            binding = await db.battle_room_bindings.find_one({'completion_id': cid})
+            original = server.redact_waiting_host
+            interrupted = False
+            async def cleanup(rooms, host_id):
+                nonlocal interrupted
+                if not interrupted and failure != 'none':
+                    interrupted = True
+                    if failure == 'before': raise AutoReconnect('synthetic before cleanup')
+                    await original(rooms, host_id)
+                    raise AutoReconnect('synthetic lost cleanup acknowledgment')
+                return await original(rooms, host_id)
+            monkeypatch.setattr(server, 'redact_waiting_host', cleanup)
+            headers = {'Authorization': 'Bearer ' + account['token']}
+            async def delete():
+                return await client.request('DELETE', '/api/auth/account', headers=headers, json={'password': password})
+            if failure != 'none':
+                with pytest.raises(AutoReconnect): await delete()
+                assert (await db.users.find_one({'id': uid}))['account_deletion_pending'] is True
+                assert (await client.post('/api/battle/create', headers=headers)).status_code == 401
+            response = await delete()
+            assert response.status_code == 200
+            assert await db.users.find_one({'id': uid}) is None
+            assert await db.battle_waiting_rooms.find_one({'_id': cid}) == {'_id': cid, 'version': 1, 'host_id': None, 'status': 'cancelled'}
+            assert (await db.battle_waiting_rooms.find_one({'_id': other}))['host_id'] == 'unrelated'
+            assert await db.battle_room_bindings.find_one({'_id': binding['_id']}) == binding
+            assert (await create_waiting_room(db.battle_room_bindings, db.battle_waiting_rooms, db.users, cid, uid))['status'] == 'inactive'
+    asyncio.run(run())
+
+from test_battle_waiting_room import test_waiting_cleanup_is_bounded_and_resumes

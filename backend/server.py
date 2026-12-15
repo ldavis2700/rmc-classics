@@ -25,12 +25,14 @@ from motor.motor_asyncio import AsyncIOMotorClient
 from pydantic import BaseModel, EmailStr, Field, ConfigDict, StrictInt
 
 try:
+    from .battle_waiting_room import redact_waiting_host
     from .battle_completion_recovery import redact_completion_participant
     from .battle_admission import redact_admission_participant, safety_token_key
     from .block_audit_recovery import retain_block_audit_once
     from .game_tables import mount_table_routes
     from .release_identity import backend_source_fingerprint
 except ImportError:
+    from battle_waiting_room import redact_waiting_host
     from battle_completion_recovery import redact_completion_participant
     from battle_admission import redact_admission_participant, safety_token_key
     from block_audit_recovery import retain_block_audit_once
@@ -525,6 +527,7 @@ async def delete_account(body: AccountDeletionIn, user: dict = Depends(get_curre
     await db.game_tables.delete_many({"participant_ids": uid})
     await redact_completion_participant(db.battle_completions, uid)
     await redact_admission_participant(db.battle_admissions, uid)
+    await redact_waiting_host(db.battle_waiting_rooms, uid)
     await db.safety_reports.update_many(
         {"reporter_user_id": uid},
         {"$set": {

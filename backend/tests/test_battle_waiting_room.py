@@ -80,3 +80,40 @@ def test_waiting_cancellation_does_not_retain_deleted_host(server, phase):
         assert await cancel_waiting_room(Deleted(), db.users, CID, 'host') == {'status': 'cancelled'}
         assert await rooms.find_one({'_id': CID}) == {'_id': CID, 'version': 1, 'host_id': None, 'status': 'cancelled'}
     asyncio.run(run())
+
+@pytest.mark.parametrize('failure', ['none', 'before', 'after'])
+def test_waiting_cleanup_is_bounded_and_resumes(server, monkeypatch, failure):
+    from battle_waiting_room import reconcile_waiting_hosts
+    from pymongo.errors import AutoReconnect
+    async def run():
+        db = server.db
+        rooms = db.battle_waiting_rooms
+        ids = ['abcdef00-0000-4000-8000-00000000000' + str(i) for i in range(1,5)]
+        await db.users.insert_one({'id': 'active'})
+        await rooms.insert_many([{'_id': cid, 'version': True if i == 3 else 1,
+            'host_id': 'active' if i == 2 else 'gone', 'status': 'waiting'} for i,cid in enumerate(ids)])
+        original = rooms.update_one
+        interrupted = False
+        async def update(query, change, *a, **k):
+            nonlocal interrupted
+            if failure != 'none' and not interrupted:
+                interrupted = True
+                if failure == 'before': raise AutoReconnect('before')
+                await original(query, change, *a, **k)
+                raise AutoReconnect('after')
+            return await original(query, change, *a, **k)
+        monkeypatch.setattr(rooms, 'update_one', update)
+        if failure != 'none':
+            with pytest.raises(AutoReconnect): await reconcile_waiting_hosts(rooms, db.users, limit=1)
+        first = await reconcile_waiting_hosts(rooms, db.users, limit=1)
+        assert first == {'checked': 1, 'invalid': 0, 'next_cursor': ids[0], 'pass_complete': False}
+        assert (await rooms.find_one({'_id': ids[1]}))['host_id'] == 'gone'
+        second = await reconcile_waiting_hosts(rooms, db.users, limit=3, after_id=first['next_cursor'])
+        assert second == {'checked': 2, 'invalid': 1, 'next_cursor': None, 'pass_complete': True}
+        assert (await rooms.find_one({'_id': ids[1]}))['host_id'] is None
+        assert (await rooms.find_one({'_id': ids[2]}))['host_id'] == 'active'
+        assert (await rooms.find_one({'_id': ids[3]}))['host_id'] == 'gone'
+        assert await rooms.count_documents({}) == 4
+        for limit in (0, 101, True):
+            with pytest.raises(ValueError): await reconcile_waiting_hosts(rooms, db.users, limit=limit)
+    asyncio.run(run())
