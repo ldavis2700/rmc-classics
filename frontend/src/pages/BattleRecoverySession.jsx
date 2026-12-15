@@ -7,7 +7,7 @@ import React, { useEffect, useRef, useState } from 'react';
 export default function BattleRecoverySession(props) {
   return <Session key={JSON.stringify([props.roomId, props.sessionKey])} {...props} />;
 }
-function Session({ client, roomId, waiting = false, onRoomChange }) {
+function Session({ client, roomId, waiting = false, onRoomChange, onFinish }) {
   const [view, setView] = useState(null);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
@@ -82,6 +82,8 @@ function Session({ client, roomId, waiting = false, onRoomChange }) {
     {view?.status === 'cancelled' && <p role="status">Battle cancelled</p>}
     {view?.status === 'waiting' && <button disabled={busy} onClick={() => action(
       () => client.cancel(roomId), () => setView({status:'cancelled'}))}>Cancel invitation</button>}
+    {onFinish && (view?.status === 'cancelled' || board?.status === 'ended') &&
+      <button disabled={busy} onClick={() => action(() => onFinish())}>Return to new battle</button>}
     {board && <>
       <p role="status">{board.status === 'ended' ? 'Game over' : myTurn ? 'Your turn' : "Opponent’s turn"}</p>
       <div aria-label="Board">{board.board.map((row, r) => <div key={r}>

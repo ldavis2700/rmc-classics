@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import BattleRecoverySession from './BattleRecoverySession';
-import { persistedBattleRequest } from '../lib/battleCreateRequest.mjs';
+import { persistedBattleRequest, retireBattleRequest } from '../lib/battleCreateRequest.mjs';
 
 /** Isolated entry/session flow, not mounted in public App routes.
  * Inject account-scoped storage/locks, UUID generator and session-bound client.
@@ -32,16 +32,26 @@ function Entry({client, accountId, sessionKey, storage, locks, newId}) {
         if (!state.active) return;
         result = await client.create(request);
       } else result = await client.join(normalized);
-      if (state.active) setRoom({code:result.room_id,waiting:create});
+      if (state.active) setRoom({code:result.room_id,waiting:create,ownedRequest:create});
     } catch (_) {
       if (state.active) setError('Battle could not be confirmed. Retry to recover the same request.');
     } finally {
       if (state.active) {state.busy = false;setBusy(false);}
     }
   }
+  async function finish() {
+    const state = control.current;
+    if (!state?.active || state.busy) throw new Error('Battle action pending');
+    state.busy = true;
+    try {
+      await retireBattleRequest(storage, locks, accountId, client);
+      if (state.active) setRoom(null);
+    } finally { state.busy = false; }
+  }
   if (room) return <BattleRecoverySession client={client} sessionKey={sessionKey}
     roomId={room.code} waiting={room.waiting}
-    onRoomChange={next => setRoom({code:next,waiting:false})} />;
+    onFinish={room.ownedRequest ? finish : undefined}
+    onRoomChange={next => setRoom({code:next,waiting:false,ownedRequest:room.ownedRequest})} />;
   return <section aria-label="Enter a recovered battle">
     <h1>Play Connect Four with a friend</h1>
     {error && <p role="alert">{error}</p>}

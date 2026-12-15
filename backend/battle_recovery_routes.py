@@ -9,7 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field
 if __package__:
     from .battle_game_state import finalize_battle
     from .battle_rematch import request_rematch
-    from .battle_identity_allocation import allocate_battle_identity
+    from .battle_identity_allocation import allocate_battle_identity, create_request_retirement_status
     from .battle_waiting_room import create_waiting_room, read_owned_waiting_room
     from .battle_room_identity import room_code
     from .battle_room_identity import _valid as valid_binding
@@ -18,7 +18,7 @@ if __package__:
 else:
     from battle_game_state import finalize_battle
     from battle_rematch import request_rematch
-    from battle_identity_allocation import allocate_battle_identity
+    from battle_identity_allocation import allocate_battle_identity, create_request_retirement_status
     from battle_waiting_room import create_waiting_room, read_owned_waiting_room
     from battle_room_identity import room_code
     from battle_room_identity import _valid as valid_binding
@@ -78,6 +78,12 @@ def recovery_router(db, require_active_user, *, receipt_limit, allocation_limit,
         # A retry after a guest joined must still return the original public
         # code. Never expose retry journal or completion UUID to a client.
         return {'status': result['status'], 'room_id': room_code(cid)}
+
+    @router.get('/requests/{request_id}')
+    async def request_status(request_id: str = Path(pattern=r'^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'),
+                             user: dict = Depends(require_active_user)):
+        result = await create_request_retirement_status(db, user['id'], request_id)
+        return response(result, ('retirable', 'pending'))
 
     @router.post('/{code}/join')
     async def join(body: JoinRequest, code: str = Path(pattern=r'^[0-9A-Fa-f]{6}$'),

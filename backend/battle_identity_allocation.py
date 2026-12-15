@@ -59,3 +59,43 @@ async def allocate_battle_identity(users, user_id, request_id, *, allocation_lim
         if result.matched_count == 1:
             return {'status': 'allocated', 'completion_id': completion_id, 'replayed': False}
     return {'status': 'contended'}
+
+
+async def create_request_retirement_status(db, user_id, request_id):
+    """Read-only proof for clearing a local retry key; never prune server history."""
+    if __package__:
+        from .battle_room_identity import read_battle_room, room_code
+        from .battle_waiting_room import read_owned_waiting_room
+    else:
+        from battle_room_identity import read_battle_room, room_code
+        from battle_waiting_room import read_owned_waiting_room
+    _validate_identity(user_id, request_id, 1)
+    account = await db.users.find_one({'id': user_id, 'account_deletion_pending': {'$ne': True}})
+    if account is None:
+        return {'status': 'unavailable'}
+    journal = account.get('battle_create_requests', {})
+    if type(journal) is not dict:
+        return {'status': 'corrupt_allocations'}
+    entry = journal.get(request_id)
+    if entry is None:
+        return {'status': 'unavailable'}
+    if (type(entry) is not dict or set(entry) != {'version', 'completion_id'}
+            or type(entry['version']) is not int or entry['version'] != 1):
+        return {'status': 'corrupt_allocations'}
+    try:
+        code = room_code(entry['completion_id'])
+    except (ValueError, TypeError, AttributeError):
+        return {'status': 'corrupt_allocations'}
+    waiting = await read_owned_waiting_room(db.battle_room_bindings,
+        db.battle_waiting_rooms, db.users, code, user_id)
+    terminal = waiting['status'] == 'cancelled'
+    if not terminal:
+        game = await read_battle_room(db.battle_room_bindings, db.battle_game_states,
+            db.battle_admissions, db.users, code, user_id)
+        terminal = game['status'] == 'available' and game['state']['status'] == 'ended'
+    # Verify account/journal ownership again after awaited game reads. A missing
+    # game, partial admission, block or unavailable service is not completion.
+    current = await db.users.find_one({'id': user_id, 'account_deletion_pending': {'$ne': True}})
+    if current is None or current.get('battle_create_requests') != journal:
+        return {'status': 'unavailable'}
+    return {'status': 'retirable' if terminal else 'pending'}

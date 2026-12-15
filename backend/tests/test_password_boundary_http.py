@@ -5883,3 +5883,41 @@ def test_recovery_http_durable_rematch_consent(server, monkeypatch, case):
                 read = await client.get('/api/battle/recovery/'+successor.replace('-','')[:6],headers=headers(guest))
                 assert read.status_code == 404
     asyncio.run(run())
+
+
+@pytest.mark.parametrize('case', ['waiting','cancelled','ended','playing','stranger','missing','corrupt','pending'])
+def test_recovery_create_request_retirement_proof(server, case):
+    from battle_recovery_routes import recovery_router
+    async def run():
+        db=server.db
+        server.app.include_router(recovery_router(db,server.get_active_user,receipt_limit=3,
+            allocation_limit=3,calculate_reward=server.calculate_battle_reward),prefix='/api')
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app),base_url='http://test') as client:
+            people=[]
+            for role in ('host','guest'):
+                r=await client.post('/api/auth/register',json=payload('retirement-fixture',role+'@example.com'))
+                assert r.status_code==200
+                people.append(r.json())
+            host,guest=people
+            headers=lambda p:{'Authorization':'Bearer '+p['token']}
+            key=str(uuid.uuid4())
+            created=await client.post('/api/battle/recovery/create',headers=headers(host),json={'request_id':key})
+            assert created.status_code==200
+            code=created.json()['room_id'];path='/api/battle/recovery/'+code
+            if case=='cancelled': assert (await client.post(path+'/cancel',headers=headers(host),json={})).status_code==200
+            if case in ('ended','playing'):
+                assert (await client.post(path+'/join',headers=headers(guest),json={})).status_code==200
+                for revision,col in enumerate([0,1,0,1,0,1,0] if case=='ended' else [0]):
+                    r=await client.post(path+'/moves',headers=headers(host if revision%2==0 else guest),json={'revision':revision,'col':col})
+                    assert r.status_code==200
+            if case=='corrupt': await db.users.update_one({'id':host['user']['id']},{'$set':{'battle_create_requests':{key:{'version':True,'completion_id':key}}}})
+            if case=='pending': await db.users.update_one({'id':host['user']['id']},{'$set':{'account_deletion_pending':True}})
+            before=await db.users.find_one({'id':host['user']['id']})
+            r=await client.get('/api/battle/recovery/requests/'+(str(uuid.uuid4()) if case=='missing' else key),headers=headers(guest if case=='stranger' else host))
+            expected=404 if case in ('stranger','missing') else 503 if case=='corrupt' else 401 if case=='pending' else 200
+            assert r.status_code==expected,r.text
+            if expected==200: assert r.json()=={'status':'retirable' if case in ('ended','cancelled') else 'pending'}
+            assert key not in r.text and host['user']['id'] not in r.text
+            assert await db.users.find_one({'id':host['user']['id']})==before
+            assert await db.battle_completions.count_documents({})==0
+    asyncio.run(run())

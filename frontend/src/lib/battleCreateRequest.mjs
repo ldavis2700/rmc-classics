@@ -22,3 +22,21 @@ export async function persistedBattleRequest(storage, locks, accountId, newId) {
     return request;
   });
 }
+
+/** Explicit user action only. Server proof is read while holding the same lock
+ * as allocation. Never clear on error, missing proof, or a changed local key.
+ * This does not delete server allocations, receipts, or room-code fences.
+ */
+export async function retireBattleRequest(storage, locks, accountId, client) {
+  if (typeof accountId !== 'string' || !accountId || accountId.trim() !== accountId || accountId.length > 128 || !locks?.request || !storage?.removeItem) throw new Error('Durable battle storage required');
+  const key = 'rmc.battle-create.v1.' + encodeURIComponent(accountId);
+  return locks.request(key, {mode:'exclusive'}, async () => {
+    const request = storage.getItem(key);
+    if (typeof request !== 'string' || !UUID.test(request)) throw new Error('Invalid stored battle request');
+    const result = await client.requestStatus(request);
+    if (result.status !== 'retirable') throw new Error('Battle has not finished');
+    if (storage.getItem(key) !== request) throw new Error('Battle request changed');
+    storage.removeItem(key);
+    if (storage.getItem(key) !== null) throw new Error('Battle request could not be cleared');
+  });
+}

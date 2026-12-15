@@ -78,3 +78,10 @@ test('responses for another room cannot replace the requested room', async () =>
   f.set({status:'waiting',room_id:'DEF456'});
   await assert.rejects(f.client.waiting('ABC123'), /room changed/);
 });
+test('request retirement proof is strict and private',async()=>{
+ const f=fixture();f.set({status:'retirable',completion_id:id});
+ assert.deepEqual(await f.client.requestStatus(id),{status:'retirable'});
+ assert.deepEqual(f.calls.at(-1),['/battle/recovery/requests/'+id]);
+ f.set({status:'missing'});await assert.rejects(f.client.requestStatus(id),/Invalid battle response/);
+ await assert.rejects(f.client.requestStatus('../bad'));
+});

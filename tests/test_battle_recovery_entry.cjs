@@ -63,3 +63,16 @@ scenario('double create taps cannot allocate or send a second request',async t=>
  assert.deepEqual(t.calls,[id]);assert.equal(t.data.size,1);
  await act(async()=>finish({status:'waiting',room_id:'ABC123'}));assert.match(t.container.textContent,/Waiting for your opponent/);
 });
+scenario('confirmed cancellation permits returning to a new create identity',async t=>{
+ t.props.storage.removeItem=key=>t.data.delete(key);t.client.requestStatus=async()=>({status:'retirable'});
+ t.client.cancel=async()=>({status:'cancelled'});
+ await t.render();await t.click('Create or recover battle');await t.click('Cancel invitation');
+ await t.click('Return to new battle');assert.equal(t.data.size,0);assert.ok(t.button('Create or recover battle'));
+ const next='abcdef00-0000-4000-8000-000000000002';await t.render({newId:()=>next});await t.click('Create or recover battle');
+ assert.deepEqual(t.calls,[id,next]);
+});
+scenario('unverified cancellation proof keeps the existing request and view',async t=>{
+ t.props.storage.removeItem=key=>t.data.delete(key);t.client.requestStatus=async()=>({status:'pending'});t.client.cancel=async()=>({status:'cancelled'});
+ await t.render();await t.click('Create or recover battle');await t.click('Cancel invitation');await t.click('Return to new battle');
+ assert.deepEqual([...t.data.values()],[id]);assert.equal(t.button('Create or recover battle'),undefined);assert.match(t.container.textContent,/could not be confirmed/);
+});

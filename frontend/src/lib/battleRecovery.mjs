@@ -77,6 +77,10 @@ export function battleRecoveryClient(api, getSession) {
       if (typeof requestId !== 'string' || !UUID.test(requestId)) throw new Error('Persisted create request UUID required');
       return call('post', '/battle/recovery/create', { request_id: requestId }, d => room(d, ['waiting', 'claimed']), true);
     },
+    async requestStatus(requestId) {
+      if (typeof requestId !== 'string' || !UUID.test(requestId)) throw new Error('Invalid create request');
+      return call('get', '/battle/recovery/requests/' + requestId, undefined, d => status(d, ['retirable', 'pending']));
+    },
     async join(value) { return call('post', path(value) + '/join', {}, sameRoom(value, d => room(d, ['admitted'])), true); },
     async read(value) { return call('get', path(value), undefined, sameRoom(value, snapshot)); },
     async waiting(value) { return call('get', path(value) + '/waiting', undefined, sameRoom(value, d => room(d, ['waiting', 'claimed', 'cancelled']))); },

@@ -25,3 +25,23 @@ for(const failure of ['read','write','readback','lock','corrupt','uuid']) test(`
  await assert.rejects(persistedBattleRequest(f.storage,f.locks,'owner',()=>failure==='uuid'?'bad':id));
  if(failure==='corrupt')assert.equal(f.data.get('rmc.battle-create.v1.owner'),'broken');
 });
+
+import { retireBattleRequest } from '../frontend/src/lib/battleCreateRequest.mjs';
+for(const outcome of ['retirable','pending','unavailable','changed','remove_failure','readback_failure']) test(`retirement ${outcome} preserves identity unless completion is proven`,async()=>{
+ const f=fixture();const key='rmc.battle-create.v1.owner';f.data.set(key,id);
+ f.storage.removeItem=k=>{if(outcome==='remove_failure')throw Error('quota');if(outcome!=='readback_failure')f.data.delete(k);};
+ const client={requestStatus:async request=>{
+   assert.equal(request,id);
+   if(outcome==='unavailable')throw Error('network');
+   if(outcome==='changed')f.data.set(key,other);
+   return {status:outcome==='pending'?'pending':'retirable'};
+ }};
+ if(outcome==='retirable'){
+   await retireBattleRequest(f.storage,f.locks,'owner',client);
+   assert.equal(f.data.has(key),false);
+   assert.equal(await persistedBattleRequest(f.storage,f.locks,'owner',()=>other),other);
+ }else{
+   await assert.rejects(retireBattleRequest(f.storage,f.locks,'owner',client));
+   assert.equal(f.data.get(key),outcome==='changed'?other:id);
+ }
+});
