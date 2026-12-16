@@ -7,31 +7,61 @@ if (process.argv.includes('--build')) {
   const esbuild = require(process.env.RMC_ESBUILD_MODULE || 'esbuild');
   const out = process.env.RMC_RECOVERY_FIXTURE_DIR;
   assert(out && path.isAbsolute(out));
+  // Test-only provider boundaries. Requests still reach the disposable FastAPI
+  // server; native purchase/Game Center SDKs are not invoked by this web test.
+  fs.writeFileSync(path.join(out,'api.mjs'), `
+    async function request(method,url,body){
+      const token=localStorage.getItem('rmc_token');
+      const response=await fetch('/api'+url,{method,headers:{'Content-Type':'application/json',
+        ...(token?{Authorization:'Bearer '+token}:{})},body:body===undefined?undefined:JSON.stringify(body)});
+      const data=await response.json();
+      if(!response.ok){const error=new Error('Unconfirmed request');error.response={status:response.status,data};throw error;}
+      return {data};
+    }
+    export default {get:url=>request('GET',url),post:(url,body)=>request('POST',url,body),
+      delete:(url,options)=>request('DELETE',url,options?.data)};
+    export const formatApiErrorDetail=()=> 'Request could not be confirmed';
+  `);
+  fs.writeFileSync(path.join(out,'native.mjs'), `
+    export const configureIAP=async()=>false;
+    export const suspendIAP=()=>{};
+    export const signInGameCenter=()=>{};
+    export const submitLeaderboardScore=()=>{};
+  `);
   esbuild.buildSync({stdin: {contents: `
-    import React from 'react';
+    import React,{useEffect,useMemo} from 'react';
     import {createRoot} from 'react-dom/client';
     import Entry from './src/pages/BattleRecoveryEntry.jsx';
+    import {AuthProvider,useAuth} from './src/context/AuthContext.jsx';
     import {battleRecoveryClient} from './src/lib/battleRecovery.mjs';
-    import {clearDeletedBattleRequest} from './src/lib/battleCreateRequest.mjs';
+    import api from '@/lib/api';
     const root=createRoot(document.getElementById('root'));
-    let generation=0,client;
-    window.clearDeletedRecovery=async(accountId,acknowledgment)=>{
-      client?.dispose();generation++;root.unmount();
-      await clearDeletedBattleRequest(localStorage,navigator.locks,accountId,acknowledgment);
-    };
+    let generation=0;
+    function Session({user,token}){
+      const client=useMemo(()=>battleRecoveryClient(api,()=>localStorage.getItem('rmc_token')===token?token:null),[token]);
+      useEffect(()=>()=>client.dispose(),[client]);
+      return <Entry client={client} accountId={user.id} sessionKey={token}
+        storage={localStorage} locks={navigator.locks} newId={()=>crypto.randomUUID()}/>;
+    }
+    function Recovery(){
+      const auth=useAuth();
+      useEffect(()=>{
+        window.deleteRecovery=password=>auth.deleteAccount(password);
+        window.loginRecovery=(email,password)=>auth.login(email,password);
+        return ()=>{delete window.deleteRecovery;delete window.loginRecovery;};
+      },[auth]);
+      if(auth.loading)return <p>Loading account</p>;
+      if(!auth.user)return <p>Signed out</p>;
+      const token=localStorage.getItem('rmc_token');
+      return <Session key={token} user={auth.user} token={token}/>;
+    }
     window.mountRecovery=account=>{
-      client?.dispose(); const session=++generation;
-      const request=async(method,url,body)=>{
-        const response=await fetch('/api'+url,{method,headers:{'Content-Type':'application/json',
-          Authorization:'Bearer '+account.token},body:body===undefined?undefined:JSON.stringify(body)});
-        if(!response.ok)throw Error('Unconfirmed request');
-        return {data:await response.json()};
-      };
-      client=battleRecoveryClient({get:url=>request('GET',url),post:(url,body)=>request('POST',url,body)},()=>generation);
-      root.render(<Entry client={client} accountId={account.user.id} sessionKey={session}
-        storage={localStorage} locks={navigator.locks} newId={()=>crypto.randomUUID()}/>);
+      localStorage.setItem('rmc_token',account.token);
+      root.render(<AuthProvider key={++generation}><Recovery/></AuthProvider>);
     };
-  `, resolveDir:path.join(root,'frontend'), loader:'jsx'}, bundle:true, platform:'browser',
+  `, resolveDir:path.join(root,'frontend'), loader:'jsx'}, bundle:true, platform:'browser',jsx:'automatic',
+    alias:{'@/lib/api':path.join(out,'api.mjs'),'@/lib/iap':path.join(out,'native.mjs'),
+      '@/lib/gameCenter':path.join(out,'native.mjs')},
     outfile:path.join(out,'fixture.js'), define:{'process.env.NODE_ENV':'"production"'}});
   fs.writeFileSync(path.join(out,'index.html'), '<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Isolated recovery acceptance</title></head><body><div id="root"></div><script src="/fixture.js"></script></body></html>');
 } else {
@@ -95,7 +125,7 @@ async function main() {
     await text(h,'Waiting for your opponent…');await text(second,'Waiting for your opponent…');
     const code=await room(h);assert.equal(await room(second),code);
     const next=await saved(h,host);assert(next && next!==first);assert.equal(await saved(second,host),next);
-    await second.close();
+    // Keep the second authenticated tab open for deletion invalidation acceptance.
     const g=await pageFor(guest);await g.getByRole('textbox',{name:'Battle code'}).fill(code.toLowerCase());
     await click(g,'Join battle');await text(g,'Opponent’s turn');
     await click(h,'Refresh battle');await text(h,'Your turn');
@@ -117,13 +147,43 @@ async function main() {
     await click(h,'Check rematch');await text(h,'Your turn');
     assert.notEqual(await room(h),code);assert.equal(await room(g),await room(h));
     await text(h,'Moves: 0');await text(g,'Moves: 0');
-    // Completed account deletion invalidates the rendered session; no stale move is accepted.
-    const deletion=await api('/auth/account',host,{password},'DELETE');
-    await click(h,'Refresh battle');await h.getByRole('alert').waitFor();
-    assert.equal(await h.getByRole('button',{name:'Drop in column 1',exact:true}).isEnabled(),false);
-    await h.evaluate(({id,ack})=>window.clearDeletedRecovery(id,ack),{id:host.user.id,ack:deletion});
+    // Delete through the actual AuthProvider while another tab owns the local lock.
+    // Deliberately fail the first tab's storage removal, then retry after a new login.
+    await second.evaluate(k=>new Promise(ready=>{
+      navigator.locks.request(k,()=>new Promise(release=>{window.releaseCleanupLock=release;ready();}));
+    }),key(host));
+    await h.evaluate(k=>{
+      const remove=Storage.prototype.removeItem;
+      window.blockCleanup=true;
+      Storage.prototype.removeItem=function(name){
+        if(name===k&&window.blockCleanup)throw new Error('Synthetic storage failure');
+        return remove.call(this,name);
+      };
+    },key(host));
+    let deleteRequests=0;
+    h.on('request',request=>{if(request.method()==='DELETE'&&new URL(request.url()).pathname==='/api/auth/account')deleteRequests++;});
+    const deletion=await h.evaluate(p=>window.deleteRecovery(p),password);
+    assert.equal(deletion.ok,true);await text(h,'Signed out');await text(second,'Signed out');
+    assert.equal(await h.evaluate(()=>localStorage.getItem('rmc_token')),null);
+    assert.equal(await saved(h,host),next);
+    await second.evaluate(()=>window.releaseCleanupLock());
+    await h.getByRole('button',{name:'Retry local cleanup',exact:true}).waitFor();
+    const login=await h.evaluate(({email,password})=>window.loginRecovery(email,password),{email:guest.user.email,password});
+    assert.equal(login.ok,true);
+    await h.getByRole('button',{name:'Create or recover battle',exact:true}).waitFor();
+    await h.evaluate(k=>{localStorage.setItem(k,'abcdef00-0000-4000-8000-000000000001');window.blockCleanup=false;},key(guest));
+    await click(h,'Retry local cleanup');
+    await h.getByRole('button',{name:'Retry local cleanup',exact:true}).waitFor({state:'detached'});
     assert.equal(await saved(h,host),null);
+    assert.equal(await saved(h,guest),'abcdef00-0000-4000-8000-000000000001');
+    assert.equal(deleteRequests,1);
+    assert.equal(await h.evaluate(async()=>{
+      const response=await fetch('/api/auth/me',{headers:{Authorization:'Bearer '+localStorage.getItem('rmc_token')}});
+      return (await response.json()).user.id;
+    }),guest.user.id);
+    const deletedSession=await fetch(base+'/api/auth/me',{headers:{Authorization:'Bearer '+host.token}});
+    assert.equal(deletedSession.status,401);
     assert.deepEqual(errors,[]);
-    console.log('PASS: real browser/HTTP recovery: lost create, reload, two-tab lock, cancellation/retirement, legal game, reward replay, bilateral rematch and deletion fence');
+    console.log('PASS: real browser/HTTP recovery: lost create, reload, two-tab lock, cancellation/retirement, legal game, reward replay, bilateral rematch, AuthProvider two-tab deletion and local-only cleanup retry after new login');
   } finally {for(const context of contexts)await context.close();await browser.close();}
 }
