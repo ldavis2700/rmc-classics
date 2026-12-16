@@ -1780,26 +1780,33 @@ async def _rc_get_subscriber(app_user_id: str) -> Optional[dict]:
     if not secret:
         return None
     import httpx
+    import json
     try:
         async with httpx.AsyncClient(timeout=10) as client_http:
-            response = await client_http.get(
+            async with client_http.stream(
+                "GET",
                 f"{REVENUECAT_API_BASE}/subscribers/{quote(app_user_id, safe='')}",
                 headers={"Authorization": f"Bearer {secret}"},
-            )
+            ) as response:
+                if response.status_code != 200:
+                    logger.warning(
+                        "RevenueCat subscriber lookup returned status %s",
+                        response.status_code,
+                    )
+                    return None
+                # Bound accumulated decoded bytes before buffering the whole
+                # response. Context exit closes rejected or interrupted streams.
+                content = bytearray()
+                async for chunk in response.aiter_bytes():
+                    if len(content) + len(chunk) > 2_000_000:
+                        logger.warning("RevenueCat subscriber response was too large")
+                        return None
+                    content.extend(chunk)
     except httpx.HTTPError:
         logger.warning("RevenueCat subscriber lookup transport failed")
         return None
-    if response.status_code != 200:
-        logger.warning(
-            "RevenueCat subscriber lookup returned status %s",
-            response.status_code,
-        )
-        return None
-    if len(response.content) > 2_000_000:
-        logger.warning("RevenueCat subscriber response was too large")
-        return None
     try:
-        payload = response.json()
+        payload = json.loads(content)
     except (TypeError, ValueError):
         logger.warning("RevenueCat subscriber response was not valid JSON")
         return None

@@ -1,6 +1,7 @@
 """Exercise the exact RevenueCat lookup without importing provider-heavy server startup."""
 
 import ast
+import json
 import os
 from pathlib import Path
 import sys
@@ -24,16 +25,26 @@ class _HTTPError(Exception):
 
 
 class _Response:
-    def __init__(self, payload=None, *, content=b"{}", status_code=200):
+    def __init__(self, payload=None, *, content=None, status_code=200, chunks=None):
         self.payload = payload
-        self.content = content
+        self.content = content if content is not None else json.dumps(payload).encode()
         self.status_code = status_code
+        self.chunks = chunks
+        self.reads = 0
+        self.closed = False
 
-    def json(self):
-        if isinstance(self.payload, Exception):
-            raise self.payload
-        return self.payload
+    async def __aenter__(self):
+        return self
 
+    async def __aexit__(self, *args):
+        self.closed = True
+
+    async def aiter_bytes(self):
+        for chunk in self.chunks if self.chunks is not None else [self.content]:
+            self.reads += 1
+            if isinstance(chunk, Exception):
+                raise chunk
+            yield chunk
 
 class _Client:
     def __init__(self, state, response=None, error=None):
@@ -47,7 +58,8 @@ class _Client:
     async def __aexit__(self, exc_type, exc, tb):
         return False
 
-    async def get(self, url, headers):
+    def stream(self, method, url, headers):
+        assert method == "GET"
         self.state["url"] = url
         self.state["headers"] = headers
         if self.error:
@@ -124,6 +136,71 @@ class RevenueCatProviderBoundaryTests(unittest.IsolatedAsyncioTestCase):
         result, _state = await self._call(error=_HTTPError("network"))
         self.assertIsNone(result)
 
+    async def test_oversized_stream_stops_before_reading_remainder(self):
+        response = _Response(chunks=[
+            b"x" * 1_000_000,
+            b"x" * 1_000_001,
+            AssertionError("must not read remainder"),
+        ])
+        result, _ = await self._call(response=response)
+        self.assertIsNone(result)
+        self.assertEqual(response.reads, 2)
+        self.assertTrue(response.closed)
+
+    async def test_non_success_status_does_not_read_body(self):
+        response = _Response(
+            status_code=503, chunks=[AssertionError("must not read error body")],
+        )
+        result, _ = await self._call(response=response)
+        self.assertIsNone(result)
+        self.assertEqual(response.reads, 0)
+        self.assertTrue(response.closed)
+
+    async def test_interrupted_stream_discards_partial_json(self):
+        response = _Response(chunks=[b'{"subscriber":', _HTTPError("interrupted")])
+        result, _ = await self._call(response=response)
+        self.assertIsNone(result)
+        self.assertTrue(response.closed)
+
+    async def test_exact_size_limit_and_split_unicode_are_accepted(self):
+        data = json.dumps({"subscriber": {"label": "café"}}, ensure_ascii=False).encode()
+        data += b" " * (2_000_000 - len(data))
+        split = data.index(b"\xc3") + 1
+        response = _Response(chunks=[data[:split], data[split:]])
+        result, _ = await self._call(response=response)
+        self.assertEqual(result, {"label": "café"})
+        self.assertTrue(response.closed)
+
+    async def test_real_httpx_stream_closes_after_size_rejection(self):
+        import httpx
+
+        class Body(httpx.AsyncByteStream):
+            closed = False
+            reads = 0
+
+            async def __aiter__(self):
+                for chunk in (b"x" * 1_000_000, b"x" * 1_000_001):
+                    self.reads += 1
+                    yield chunk
+                raise AssertionError("must not consume remaining provider response")
+
+            async def aclose(self):
+                self.closed = True
+
+        body = Body()
+        transport = httpx.MockTransport(
+            lambda request: httpx.Response(200, stream=body)
+        )
+        client = httpx.AsyncClient(transport=transport, timeout=10)
+        with patch.dict(os.environ, {"REVENUECAT_SECRET_KEY": "synthetic-secret"}):
+            with patch.object(httpx, "AsyncClient", return_value=client):
+                result = await _load_lookup()("synthetic-user")
+        self.assertIsNone(result)
+        self.assertEqual(body.reads, 2)
+        self.assertTrue(body.closed)
+        self.assertTrue(client.is_closed)
+
 
 if __name__ == "__main__":
     unittest.main()
+
