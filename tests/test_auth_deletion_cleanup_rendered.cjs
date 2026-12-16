@@ -2,6 +2,9 @@ const test=require('node:test'),assert=require('node:assert/strict'),fs=require(
 const deps=Module.createRequire(path.resolve(__dirname,'../frontend/package.json'));
 const dom=new (deps('jsdom').JSDOM)('<body></body>',{url:'https://example.test'});
 global.window=dom.window;global.document=dom.window.document;global.IS_REACT_ACT_ENVIRONMENT=true;
+// Node 20 has no global navigator. Install the browser boundary before ReactDOM
+// is imported; relying on Node 24's built-in navigator hides CI setup failures.
+Object.defineProperty(global,'navigator',{configurable:true,value:dom.window.navigator});
 const React=deps('react'),{act}=React,{createRoot}=deps('react-dom/client');
 function compile(relative,imports){
  const file=path.resolve(__dirname,'../frontend/src/'+relative);
@@ -18,7 +21,8 @@ function scenario(name,fn){test(name,async()=>{
  const storage={getItem:k=>data.get(k)??null,setItem:(k,v)=>data.set(k,v),removeItem:k=>{events.push('remove:'+k);data.delete(k);}};
  global.localStorage=storage;let chain=Promise.resolve();
  const locks={request:(k,opts,callback)=>{events.push('lock:'+k);const p=chain.then(callback);chain=p.catch(()=>{});return p;}};
- Object.defineProperty(global,'navigator',{configurable:true,value:{locks}});
+ Object.defineProperty(global,'navigator',{configurable:true,value:dom.window.navigator});
+ Object.defineProperty(global.navigator,'locks',{configurable:true,writable:true,value:locks});
  const api={get:async()=>({data:{user:{id:storage.getItem('rmc_token')==='new-token'?'new':'old'}}}),
   post:async()=>({data:{token:'new-token',user:{id:'new'}}}),delete:()=>{events.push('DELETE');const d=deferred();deletions.push(d);return d.promise;}};
  const hook=compile('hooks/useDeletedBattleCleanup.jsx',{'../lib/battleCreateRequest.mjs':journal});
