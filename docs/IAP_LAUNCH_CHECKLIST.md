@@ -2,7 +2,7 @@
 
 This checklist defines evidence required before activating the **Streak Freeze 5-Pack**. It does not authorize purchases, refunds, provider configuration, paid plans, build/upload, financial changes or submission. Never commit live credentials to GitHub.
 
-## Current evidence — December 16, 2026
+## Historical integrated evidence — December 16, 2026
 
 Source reviewed: `43d4eaf741ae8c7f98349fb9aa055f46e91bfbc0` on draft PR #59. [Application validation](https://github.com/ldavis2700/rmc-classics/actions/runs/49785200799), [iOS readiness](https://github.com/ldavis2700/rmc-classics/actions/runs/49785200811) and [Android readiness](https://github.com/ldavis2700/rmc-classics/actions/runs/49785200767) passed. These checks do not establish a deployed backend, signed-device purchase, provider delivery or revenue.
 
@@ -84,6 +84,27 @@ Use an Apple sandbox tester and a fresh RMC account on the authorized exact sign
 13. Verify the approved balance adjustment exactly once. Replay the refund, then replay/sync the original purchase: neither may reverse the refund or grant credits again. Test refund-before-purchase delivery and retry after an interrupted adjustment in an isolated synthetic fixture. Preserve unrelated purchases and users.
 
 Before implementing refund behavior, record the decision for unspent, partially spent and fully spent packs; whether balance may become negative; and treatment of out-of-order delivery. Do not silently choose a financial/balance policy. Provider event delivery and approved policy execution are separate acceptance checks.
+
+### Pending-credit and restore lifecycle acceptance
+
+Source and local regression baseline: `0644114ab7da3c8a20bd90d4d08dc3e1e38cce80`. The existing `tests/test_freeze_pending_view.cjs` has eight passing rendered synthetic cases; the complete six-file rendered stage passed 53 cases locally on December 16 using Node 24.24.0. Hosted Node 20 application run [49895757022](https://github.com/ldavis2700/rmc-classics/actions/runs/49895757022) stopped during MongoDB container initialization before tests ran. Its native readiness passes do not replace application or device acceptance.
+
+Run these cases only within the authorized isolated sandbox scope above. Delayed or rejected responses must use isolated fixtures; never interfere with production or another player's account. Each row remains **device/provider unverified** until recorded against the intended signed candidate and compatible backend.
+
+| Case | Required observation |
+| --- | --- |
+| Store-confirmed purchase, credit synchronization pending | Show payment-received guidance and Restore Purchases instructions. Record the authoritative balance; do not infer five credits from the message. No automatic second purchase. |
+| Restore rejected or balance refresh fails | Pending guidance stays visible in the mounted purchasing-account view. Restore can be retried; recovery must not require buying another pack. |
+| Restore and balance refresh both succeed | Clear the mounted pending notice. Verify the actual remaining server balance and no second credit for the original transaction, including a successful response with zero newly credited freezes. |
+| Switch A → B while restore is pending | Account B must not display A's pending notice or receive A's stale success message. A's late provider result must not initiate a balance refresh for B. |
+| Switch A → B → A before the old restore/refresh finishes | Returning to the same account ID does not revive the old operation. Its completion cannot clear A's retained notice or show success; a fresh current-account restore can recover. |
+| Leave Profile and reopen while a restore/refresh is pending | The old component's completion must not alter the newly mounted shop or show stale success. Do not create another paid transaction merely to set up this case; use synthetic pending-state fixtures for that assertion. |
+| Relaunch or reinstall after pending credit | The notice is currently component memory, not a persistent transaction journal: it may disappear on unmount/relaunch. Its absence is not proof of delivery. Sign into the purchasing account, use Restore Purchases and compare the exact remaining server balance without repurchasing. |
+| Duplicate taps and retry | During an active request, prevent duplicate purchase/restore dispatch. After failure or stale completion, current-account recovery remains available. Verify duplicate/replay credit separately through the backend tests above. |
+
+The rendered suite covers the first six rows with mocked purchase, restore and refresh responses; its remount case creates a synthetic pending state in the new component. It does not establish SDK transaction recovery, persistent notices, provider delivery, real receipts or reinstall behavior. Existing store lifecycle tests separately cover duplicate dispatch. Keep the reinstall/server-balance and provider gates open.
+
+Record each authorized device case with candidate SHA, signed build identifier, backend release/environment, device/OS, case name, timestamp, pass/fail/blocked, expected versus observed balance delta, and a redacted evidence reference. Keep full transaction IDs, customer identifiers and receipts in the approved private provider context. A blocked or unperformed row stays unverified; analytics and a success toast are not financial evidence.
 
 ## 5. Go-live evidence
 
