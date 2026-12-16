@@ -11,7 +11,8 @@ const {JSDOM} = deps('jsdom');
 const source = path.resolve(__dirname, '../frontend/src/pages/Profile.jsx');
 const compiled = deps('@babel/core').transformSync(fs.readFileSync(source, 'utf8'), {
   filename: source, babelrc: false, configFile: false,
-  plugins: [deps.resolve('@babel/plugin-transform-react-jsx'), deps.resolve('@babel/plugin-transform-modules-commonjs')],
+  // Match the app's automatic JSX runtime; preserve real component assertions.
+  plugins: [[deps.resolve('@babel/plugin-transform-react-jsx'), {runtime: 'automatic'}], deps.resolve('@babel/plugin-transform-modules-commonjs')],
 }).code;
 function scenario(name, run) { test(name, async () => {
   const dom = new JSDOM('<div id="root"></div>', {url:'https://example.test'});
