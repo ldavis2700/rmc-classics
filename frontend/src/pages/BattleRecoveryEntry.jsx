@@ -14,6 +14,7 @@ function Entry({client, accountId, sessionKey, storage, locks, newId}) {
   const [code, setCode] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const [capacity, setCapacity] = useState([]);
   const control = useRef(null);
   useEffect(() => {
     const state = {active:true,busy:false}; control.current = state;
@@ -23,6 +24,8 @@ function Entry({client, accountId, sessionKey, storage, locks, newId}) {
     const state = control.current;
     if (!state?.active || state.busy) return;
     const normalized = code.trim().toUpperCase();
+    const operation = create ? 'create' : `join:${normalized}`;
+    if (capacity.includes(operation)) return;
     if (!create && !/^[0-9A-F]{6}$/.test(normalized)) {setError('Enter a six-character battle code.');return;}
     state.busy = true; setBusy(true); setError('');
     try {
@@ -36,8 +39,13 @@ function Entry({client, accountId, sessionKey, storage, locks, newId}) {
         result = await client.create(request);
       } else result = await client.join(normalized);
       if (state.active) setRoom({code:result.room_id,waiting:create,ownedRequest:create});
-    } catch (_) {
-      if (state.active) setError('Battle could not be confirmed. Retry to recover the same request.');
+    } catch (reason) {
+      if (state.active) {
+        if (reason?.response?.status === 409 && reason.response.data?.detail?.code === 'battle_capacity_exhausted') {
+          // Keep the saved request. Retrying with another identity is not recovery.
+          setCapacity(previous => [...new Set([...previous, operation])]);
+        } else setError('Battle could not be confirmed. Retry to recover the same request.');
+      }
     } finally {
       if (state.active) {state.busy = false;setBusy(false);}
     }
@@ -58,10 +66,11 @@ function Entry({client, accountId, sessionKey, storage, locks, newId}) {
   return <section aria-label="Enter a recovered battle">
     <h1>Play Connect Four with a friend</h1>
     {error && <p role="alert">{error}</p>}
-    <button disabled={busy} onClick={()=>enter(true)}>Create or recover battle</button>
+    {capacity.length > 0 && <p role="alert">This battle cannot start because a game-history limit has been reached. Retrying or cancelling will not free space. Saved recovery records have been kept.</p>}
+    <button disabled={busy || capacity.includes('create')} onClick={()=>enter(true)}>Create or recover battle</button>
     <label>Battle code<input aria-label="Battle code" value={code} maxLength={6}
       disabled={busy} onChange={event=>setCode(event.target.value.toUpperCase())} /></label>
-    <button disabled={busy} onClick={()=>enter(false)}>Join battle</button>
+    <button disabled={busy || capacity.includes(`join:${code.trim().toUpperCase()}`)} onClick={()=>enter(false)}>Join battle</button>
     {busy && <p role="status">Connecting…</p>}
   </section>;
 }

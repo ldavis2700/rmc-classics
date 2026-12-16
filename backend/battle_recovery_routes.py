@@ -56,10 +56,15 @@ def recovery_router(db, require_active_user, *, receipt_limit, allocation_limit,
         raise ValueError('Trusted reward calculator required')
     router = APIRouter(prefix='/battle/recovery', tags=['battle-recovery'])
 
-    def response(result, accepted):
+    def response(result, accepted, *, capacity=False):
         status = result['status']
         if status in accepted:
             return result
+        if capacity and (status == 'capacity' or
+                         (status == 'incomplete' and result.get('reason') == 'capacity')):
+            # Retained history, not a temporary rate limit. Do not reveal which
+            # participant is full, counts, private IDs, or a fictitious retry time.
+            raise HTTPException(409, {'code': 'battle_capacity_exhausted'})
         if status in ('unavailable', 'inactive', 'blocked'):
             raise HTTPException(404, 'Room unavailable')
         if status.startswith('corrupt'):
@@ -70,7 +75,7 @@ def recovery_router(db, require_active_user, *, receipt_limit, allocation_limit,
     async def create(body: CreateRequest, user: dict = Depends(require_active_user)):
         allocated = await allocate_battle_identity(db.users, user['id'], body.request_id,
                                                   allocation_limit=allocation_limit)
-        response(allocated, ('allocated',))
+        response(allocated, ('allocated',), capacity=True)
         cid = allocated['completion_id']
         result = await create_waiting_room(db.battle_room_bindings, db.battle_waiting_rooms,
                                           db.users, cid, user['id'])
@@ -90,7 +95,7 @@ def recovery_router(db, require_active_user, *, receipt_limit, allocation_limit,
                    user: dict = Depends(require_active_user)):
         result = await join_waiting_room(db.battle_room_bindings, db.battle_waiting_rooms,
             db.battle_admissions, db.users, code, user['id'], receipt_limit=receipt_limit)
-        return response(result, ('admitted',))
+        return response(result, ('admitted',), capacity=True)
 
     @router.get('/{code}')
     async def read(code: str = Path(pattern=r'^[0-9A-Fa-f]{6}$'),
@@ -137,7 +142,7 @@ def recovery_router(db, require_active_user, *, receipt_limit, allocation_limit,
         result = await request_rematch(db.battle_room_bindings, db.battle_rematches,
             db.battle_game_states, db.battle_admissions, db.users, code, user['id'],
             receipt_limit=receipt_limit)
-        return response(result, ('waiting', 'admitted'))
+        return response(result, ('waiting', 'admitted'), capacity=True)
 
     @router.post('/{code}/complete')
     async def complete(body: JoinRequest, code: str = Path(pattern=r'^[0-9A-Fa-f]{6}$'),
@@ -157,3 +162,4 @@ def recovery_router(db, require_active_user, *, receipt_limit, allocation_limit,
         # their own profile for balances; do not serialize settlement internals.
         return {'status': 'resolved'}
     return router
+

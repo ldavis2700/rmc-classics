@@ -108,3 +108,22 @@ scenario('rendered view uses the real durable adapter across move and result rec
     ['GET','/battle/recovery/ABC123'],['POST','/battle/recovery/ABC123/rematch',{}],
     ['POST','/battle/recovery/ABC123/complete',{}]]);
 });
+
+scenario('rematch capacity stays visible after refresh while earned result saving remains available',async t=>{
+ t.client.read=async()=>board(7,true);
+ let attempts=0;t.client.rematch=async()=>{attempts++;throw {response:{status:409,data:{detail:{code:'battle_capacity_exhausted'}}}};};
+ await t.render();await t.click('Request rematch');
+ assert.match(t.container.textContent,/game-history limit/);assert.doesNotMatch(t.container.textContent,/retry the same action/);
+ assert.equal(t.button('Request rematch').disabled,true);
+ await t.click('Refresh battle');assert.match(t.container.textContent,/game-history limit/);
+ await t.click('Request rematch');assert.equal(attempts,1);assert.deepEqual(t.navigations,[]);
+ await t.click('Save result');assert.equal(t.button('Result saved').disabled,true);
+ assert.equal(t.button('Request rematch').disabled,true);
+});
+scenario('late capacity failure does not disable a new session',async t=>{
+ t.client.read=async()=>board(7,true);const d=deferred();t.client.rematch=()=>d.promise;
+ await t.render();await t.click('Request rematch');await t.render({sessionKey:'login-2'});
+ await act(async()=>d.reject({response:{status:409,data:{detail:{code:'battle_capacity_exhausted'}}}}));
+ assert.equal(t.button('Request rematch').disabled,false);assert.doesNotMatch(t.container.textContent,/game-history limit/);
+});
+

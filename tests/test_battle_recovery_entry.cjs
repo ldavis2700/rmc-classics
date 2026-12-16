@@ -100,3 +100,35 @@ scenario('client invalidation blocks allocation before a delayed React unmount',
  t.client.assertCurrent=()=>{throw Error('changed');};await t.render();await t.click('Create or recover battle');
  assert.equal(t.data.size,0);assert.equal(t.calls.length,0);
 });
+
+const capacityError=()=>({response:{status:409,data:{detail:{code:'battle_capacity_exhausted'}}}});
+scenario('create capacity stops repeat attempts without deleting the persisted request',async t=>{
+ t.client.create=async request=>{t.calls.push(request);throw capacityError();};
+ await t.render();await t.click('Create or recover battle');
+ assert.match(t.container.textContent,/game-history limit/);
+ assert.doesNotMatch(t.container.textContent,/Retry to recover/);
+ assert.equal(t.button('Create or recover battle').disabled,true);
+ await t.click('Create or recover battle');assert.deepEqual(t.calls,[id]);assert.deepEqual([...t.data.values()],[id]);
+ // A later authenticated session can check again, using exactly the saved key.
+ await t.render({sessionKey:'login-2',newId:()=>{throw Error('must not reallocate');}});
+ t.client.create=async request=>{t.calls.push(request);return {status:'waiting',room_id:'ABC123'};};
+ await t.click('Create or recover battle');assert.deepEqual(t.calls,[id,id]);
+});
+scenario('join capacity blocks only that code and preserves existing create recovery',async t=>{
+ t.data.set('existing-key',id);
+ t.client.join=async code=>{t.calls.push(code);throw capacityError();};
+ await t.render();const input=t.container.querySelector('input');
+ const type=async value=>act(async()=>{Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype,'value').set.call(input,value);input.dispatchEvent(new window.Event('input',{bubbles:true}));});
+ await type('abc123');await t.click('Join battle');assert.equal(t.button('Join battle').disabled,true);
+ await t.click('Join battle');assert.deepEqual(t.calls,['ABC123']);assert.deepEqual([...t.data.values()],[id]);
+ assert.equal(t.button('Create or recover battle').disabled,false);
+ await type('def456');assert.equal(t.button('Join battle').disabled,false);
+ await type('abc123');assert.equal(t.button('Join battle').disabled,true);
+});
+scenario('untyped conflict and wrong-status capacity remain ordinary recoverable failures',async t=>{
+ for(const error of [{response:{status:409,data:{detail:'conflict'}}},{response:{status:503,data:{detail:{code:'battle_capacity_exhausted'}}}}]){
+  t.client.create=async()=>{throw error;};await t.render();await t.click('Create or recover battle');
+  assert.equal(t.button('Create or recover battle').disabled,false);assert.match(t.container.textContent,/Retry to recover/);
+ }
+});
+

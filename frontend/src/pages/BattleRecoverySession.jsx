@@ -12,6 +12,7 @@ function Session({ client, roomId, waiting = false, onRoomChange, onFinish }) {
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const [rematch, setRematch] = useState(false);
+  const [rematchCapacity, setRematchCapacity] = useState(false);
   const [saved, setSaved] = useState(false);
   const [needsBoard, setNeedsBoard] = useState(false);
   const control = useRef(null);
@@ -21,7 +22,7 @@ function Session({ client, roomId, waiting = false, onRoomChange, onFinish }) {
   useEffect(() => {
     const state = { active: true, sequence: 0, busy: false, admitted: !waiting };
     control.current = state;
-    setView(null); setError(''); setBusy(false); setRematch(false); setSaved(false); setNeedsBoard(false);
+    setView(null); setError(''); setBusy(false); setRematch(false); setRematchCapacity(false); setSaved(false); setNeedsBoard(false);
     const refresh = async () => {
       if (!state.active || state.busy) return;
       const sequence = ++state.sequence;
@@ -50,18 +51,24 @@ function Session({ client, roomId, waiting = false, onRoomChange, onFinish }) {
     return () => { state.active = false; state.sequence++; clearInterval(timer); };
   }, [client, roomId, waiting]);
 
-  async function action(run, accepted, refreshAfter = false) {
+  async function action(run, accepted, refreshAfter = false, isRematch = false) {
     let succeeded = false;
     const state = control.current;
     if (!state?.active || state.busy) return;
+    if (isRematch && rematchCapacity) return;
     state.busy = true;
     state.sequence++; // Fence reads already in flight before the mutation.
     setBusy(true); setError('');
     try {
       const result = await run();
       if (state.active) { accepted?.(result); succeeded = true; }
-    } catch (_) {
-      if (state.active) setError('Action could not be confirmed. Refresh or retry the same action.');
+    } catch (reason) {
+      if (state.active) {
+        if (isRematch && reason?.response?.status === 409 && reason.response.data?.detail?.code === 'battle_capacity_exhausted') {
+          setRematchCapacity(true);
+          setRematch(false);
+        } else setError('Action could not be confirmed. Refresh or retry the same action.');
+      }
     } finally {
       if (state.active) {
         state.busy = false;
@@ -76,6 +83,7 @@ function Session({ client, roomId, waiting = false, onRoomChange, onFinish }) {
   return <section aria-label="Recovered Connect Four battle">
     <h1>Battle {roomId}</h1>
     {error && <p role="alert">{error}</p>}
+    {rematchCapacity && <p role="alert">This rematch cannot start because a game-history limit has been reached. Retrying or cancelling will not free space. You can still save this game's result.</p>}
     <button disabled={busy} onClick={() => refreshRef.current?.()}>Refresh battle</button>
     {!view && <p role="status">Loading battle…</p>}
     {view?.status === 'waiting' && <p role="status">Waiting for your opponent…</p>}
@@ -97,10 +105,10 @@ function Session({ client, roomId, waiting = false, onRoomChange, onFinish }) {
         }, null, true)}>Drop in column {col+1}</button>)}</div>
       <p>Moves: {board.revision}</p>
       {board.status === 'ended' && <>
-        <button disabled={busy} onClick={() => action(() => client.rematch(roomId), result => {
+        <button disabled={busy || rematchCapacity} onClick={() => action(() => client.rematch(roomId), result => {
           if (result.status === 'waiting') setRematch(true);
           else callback.current?.(result.room_id);
-        })}>{rematch ? 'Check rematch' : 'Request rematch'}</button>
+        }, false, true)}>{rematch ? 'Check rematch' : 'Request rematch'}</button>
         {rematch && <p role="status">Waiting for your opponent to agree to a rematch.</p>}
         <button disabled={busy || saved} onClick={() => action(() => client.complete(roomId), () => setSaved(true))}>
           {saved ? 'Result saved' : 'Save result'}
