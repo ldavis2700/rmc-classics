@@ -7,21 +7,8 @@ if (process.argv.includes('--build')) {
   const esbuild = require(process.env.RMC_ESBUILD_MODULE || 'esbuild');
   const out = process.env.RMC_RECOVERY_FIXTURE_DIR;
   assert(out && path.isAbsolute(out));
-  // Test-only provider boundaries. Requests still reach the disposable FastAPI
-  // server; native purchase/Game Center SDKs are not invoked by this web test.
-  fs.writeFileSync(path.join(out,'api.mjs'), `
-    async function request(method,url,body){
-      const token=localStorage.getItem('rmc_token');
-      const response=await fetch('/api'+url,{method,headers:{'Content-Type':'application/json',
-        ...(token?{Authorization:'Bearer '+token}:{})},body:body===undefined?undefined:JSON.stringify(body)});
-      const data=await response.json();
-      if(!response.ok){const error=new Error('Unconfirmed request');error.response={status:response.status,data};throw error;}
-      return {data};
-    }
-    export default {get:url=>request('GET',url),post:(url,body)=>request('POST',url,body),
-      delete:(url,options)=>request('DELETE',url,options?.data)};
-    export const formatApiErrorDetail=()=> 'Request could not be confirmed';
-  `);
+  // Use the application's actual Axios client against the disposable API.
+  // Only native purchase/Game Center SDK boundaries remain test substitutes.
   fs.writeFileSync(path.join(out,'native.mjs'), `
     export const configureIAP=async()=>false;
     export const suspendIAP=()=>{};
@@ -60,9 +47,9 @@ if (process.argv.includes('--build')) {
       root.render(<AuthProvider key={++generation}><Recovery/></AuthProvider>);
     };
   `, resolveDir:path.join(root,'frontend'), loader:'jsx'}, bundle:true, platform:'browser',jsx:'automatic',
-    alias:{'@/lib/api':path.join(out,'api.mjs'),'@/lib/iap':path.join(out,'native.mjs'),
+    alias:{'@/lib/api':path.join(root,'frontend/src/lib/api.js'),'@/lib/iap':path.join(out,'native.mjs'),
       '@/lib/gameCenter':path.join(out,'native.mjs')},
-    outfile:path.join(out,'fixture.js'), define:{'process.env.NODE_ENV':'"production"'}});
+    outfile:path.join(out,'fixture.js'), define:{'process.env.NODE_ENV':'"production"','process.env.REACT_APP_BACKEND_URL':'""'}});
   fs.writeFileSync(path.join(out,'index.html'), '<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Isolated recovery acceptance</title></head><body><div id="root"></div><script src="/fixture.js"></script></body></html>');
 } else {
   main().catch(error=>{console.error(error);process.exitCode=1;});
