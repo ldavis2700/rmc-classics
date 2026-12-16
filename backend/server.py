@@ -1807,7 +1807,7 @@ async def _rc_get_subscriber(app_user_id: str) -> Optional[dict]:
         return None
     try:
         payload = json.loads(content)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, RecursionError):
         logger.warning("RevenueCat subscriber response was not valid JSON")
         return None
     if not isinstance(payload, dict):

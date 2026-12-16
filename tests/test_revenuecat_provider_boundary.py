@@ -136,6 +136,16 @@ class RevenueCatProviderBoundaryTests(unittest.IsolatedAsyncioTestCase):
         result, _state = await self._call(error=_HTTPError("network"))
         self.assertIsNone(result)
 
+    async def test_deeply_nested_json_fails_closed_and_closes_stream(self):
+        # Well below the byte limit, but exceeds the JSON decoder's nesting
+        # capacity. Treat an unusable provider response as unavailable.
+        response = _Response(content=(
+            b'{"subscriber":' + b'[' * 10000 + b'0' + b']' * 10000 + b'}'
+        ))
+        result, _state = await self._call(response=response)
+        self.assertIsNone(result)
+        self.assertTrue(response.closed)
+
     async def test_oversized_stream_stops_before_reading_remainder(self):
         response = _Response(chunks=[
             b"x" * 1_000_000,
