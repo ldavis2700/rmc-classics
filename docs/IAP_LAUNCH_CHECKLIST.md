@@ -2,9 +2,22 @@
 
 This checklist defines evidence required before activating the **Streak Freeze 5-Pack**. It does not authorize purchases, refunds, provider configuration, paid plans, build/upload, financial changes or submission. Never commit live credentials to GitHub.
 
-## Current evidence — December 7, 2026
+## Current evidence — December 16, 2026
 
-Source reviewed: `95c75e3023f0f14a620f0f9bc8753ab5d7a20dd8` on draft PR #59. `/api/iap/webhook` grants credits only for `INITIAL_PURCHASE` and `NON_RENEWING_PURCHASE` of `rmc.freeze.pack5`; other events are recorded without a balance adjustment. Its event record does not preserve transaction ID, environment or cancellation reason. This is a source-level refund/reconciliation gap, not evidence of a live refund failure. Paid activation remains blocked until an approved balance policy is implemented and verified, including replay and out-of-order events.
+Source reviewed: `43d4eaf741ae8c7f98349fb9aa055f46e91bfbc0` on draft PR #59. [Application validation](https://github.com/ldavis2700/rmc-classics/actions/runs/49785200799), [iOS readiness](https://github.com/ldavis2700/rmc-classics/actions/runs/49785200811) and [Android readiness](https://github.com/ldavis2700/rmc-classics/actions/runs/49785200767) passed. These checks do not establish a deployed backend, signed-device purchase, provider delivery or revenue.
+
+The retained [diagnostics artifact](https://github.com/ldavis2700/rmc-classics/actions/runs/49785200799/artifacts/16993599025) was independently downloaded and its ZIP SHA-256 verified as `62312d6d7eba079bc7c3f3ec9794dda30015c393fc5a7de778299a890eae84bb`. Its persistence JUnit records 1,467 tests with zero failures, errors or skips. Of these, 92 cases have names beginning `test_iap_`: 75 in the synthetic HTTP suite and 17 in the disposable-Mongo HTTP suite. They cover purchase identity, malformed input/history, provider-unavailability handling, deletion boundaries and audit recovery. Provider responses are fixtures; these are not Apple/RevenueCat sandbox acceptance. The separate two-case recovery browser report also passed, but it is not an IAP purchase test. Retained artifacts expire; preserve this redacted receipt rather than infer future accessibility.
+
+### Implemented versus outstanding
+
+| Area | Exact-source / test evidence | Remaining paid-activation gate |
+| --- | --- | --- |
+| Purchase grant identity | Sync and purchase webhooks both fetch authoritative RevenueCat non-subscription history and use its purchase IDs. Webhooks require a store transaction ID but do not substitute it or the event ID for the purchase claim. | Verify the app-specific provider association and sandbox transaction on the intended signed candidate. |
+| Verification failure | Missing/malformed provider history is rejected before credit; retry/replay and deletion-boundary cases pass in isolated tests. | Prove provider delivery and same-account remaining balance after reinstall without production purchases or failure injection. |
+| Refunds | The webhook grants only for `INITIAL_PURCHASE` and `NON_RENEWING_PURCHASE` of `rmc.freeze.pack5`. Other events are recorded without balance adjustment. The event record still omits transaction ID, environment and cancellation reason. | Explicitly approve unspent/partially spent/fully spent balance policy, then implement and verify refund, replay and out-of-order handling. No policy is selected by this checklist. |
+| Settlement | The [existing payout ledger](REVENUE_OWNERSHIP.md) separates sales, pending balances, settled payouts and matching bank deposits. None is established by these tests. | Authenticated legal-payee, agreement, tax/banking, fee/cadence and actual receipt reconciliation evidence. Never attribute another app's processor balance to RMC. |
+
+The refund finding is a source-level release/reconciliation gap, not evidence of a live customer incident. Paid activation remains blocked pending the approved policy and the provider, deployment, signing and payout gates below. No provider configuration or financial action was performed in this review.
 
 Use the existing private `/agent_notes/rmc-streak-freeze-acceptance.md` handoff if accessible; it was not found at the same relative path in this candidate repository. Do not assume its tests were performed or copy private records into this repository.
 
