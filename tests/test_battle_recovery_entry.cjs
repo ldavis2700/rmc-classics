@@ -15,7 +15,7 @@ function scenario(name,fn){test(name,async()=>{
  const Entry=compile('BattleRecoveryEntry',{'./BattleRecoverySession':compile('BattleRecoverySession'),'../lib/battleCreateRequest.mjs':journal}).default;
  const container=document.createElement('div');document.body.append(container);const root=createRoot(container),data=new Map(),calls=[];
  let chain=Promise.resolve();
- const client={create:async request=>{calls.push(request);return {status:'waiting',room_id:'ABC123'};},join:async code=>{calls.push(code);return {status:'admitted',room_id:code};},
+ const client={assertCurrent:()=>{},create:async request=>{calls.push(request);return {status:'waiting',room_id:'ABC123'};},join:async code=>{calls.push(code);return {status:'admitted',room_id:code};},
  waiting:async()=>({status:'waiting',room_id:'ABC123'}),read:async()=>({status:'available',role:'host',state:{board:Array.from({length:6},()=>Array(7).fill(0)),revision:0,status:'playing',turn:'host',winner:null}})};
  let props={client,accountId:'owner',sessionKey:'login-1',newId:()=>id,
  storage:{getItem:key=>data.get(key)??null,setItem:(key,value)=>data.set(key,value)},
@@ -89,4 +89,14 @@ scenario('return-to-entry waits for delayed server retirement proof and local re
  await act(async()=>finish({status:'retirable'}));
  assert.ok(t.button('Create or recover battle'));
  assert.equal(t.data.size,0);
+});
+
+scenario('queued allocation after session replacement never writes the old account key',async t=>{
+ let release;t.props.locks.request=(key,options,fn)=>new Promise((resolve,reject)=>{release=()=>Promise.resolve().then(fn).then(resolve,reject);});
+ await t.render();await t.click('Create or recover battle');await t.render({accountId:'other',sessionKey:'login-2'});
+ await act(async()=>release());assert.equal(t.data.size,0);assert.equal(t.calls.length,0);
+});
+scenario('client invalidation blocks allocation before a delayed React unmount',async t=>{
+ t.client.assertCurrent=()=>{throw Error('changed');};await t.render();await t.click('Create or recover battle');
+ assert.equal(t.data.size,0);assert.equal(t.calls.length,0);
 });

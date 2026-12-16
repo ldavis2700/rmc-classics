@@ -11,7 +11,11 @@ function deferred() { let resolve, reject; const promise = new Promise((r, j) =>
 function harness(provider) {
   const requests = [], configured = [], deletions = [], refreshes = [];
   const state = { token: null, user: null };
+  const verifiedSession = {current:null};
   const actions = vm.runInNewContext(`${source.slice(start, end)}\n({login,register,logout,deleteAccount})`, {
+    verifiedSession,
+    get user() { return state.user; },
+    scheduleCleanup: () => {},
     refresh: async () => refreshes.push(state.token),
     authAttempt: { current: 0 },
     api: { delete: () => { const gate = deferred(); deletions.push(gate); return gate.promise; }, post: () => { const gate = deferred(); requests.push(gate); return gate.promise; } },
@@ -22,7 +26,7 @@ function harness(provider) {
     suspendIAP: () => configured.push('suspend'),
     formatApiErrorDetail: () => 'Failed',
   });
-  return { actions, state, requests, configured, deletions, refreshes };
+  return { actions, state, requests, configured, deletions, refreshes, verifiedSession };
 }
 const response = id => ({ data: { token: `${id}-token`, user: { id } } });
 for (const first of ['login','register']) {
@@ -58,7 +62,7 @@ for (const first of ['login','register']) {
 for (const action of ['login', 'register']) {
   test(`${action} response cannot restore a session after successful deletion`, async () => {
     const h = harness();
-    h.state.token = 'original-token'; h.state.user = { id: 'original' };
+    h.state.token = 'original-token'; h.state.user = { id: 'original' }; h.verifiedSession.current = {token:'original-token',accountId:'original'};
     const pending = h.actions[action]('fixture');
     const deletion = h.actions.deleteAccount('fixture');
     h.deletions[0].resolve({data:{deleted:true}}); assert.equal((await deletion).ok, true);
@@ -84,7 +88,7 @@ for (const [label, error] of [
   ['timeout', Object.assign(new Error('timeout'), { code: 'ECONNABORTED' })],
 ]) {
   test(`deletion ${label} reconciles once without clearing or repeating deletion`, async () => {
-    const h = harness(); h.state.token = 'original-token'; h.state.user = { id: 'original' };
+    const h = harness(); h.state.token = 'original-token'; h.state.user = { id: 'original' }; h.verifiedSession.current = {token:'original-token',accountId:'original'};
     const pending = h.actions.deleteAccount('fixture');
     h.deletions[0].reject(error);
     const result = await pending;
@@ -96,7 +100,7 @@ for (const [label, error] of [
   });
 }
 test('deletion with a server response preserves its formatted error', async () => {
-  const h = harness(); h.state.token = 'original-token'; h.state.user = { id: 'original' };
+  const h = harness(); h.state.token = 'original-token'; h.state.user = { id: 'original' }; h.verifiedSession.current = {token:'original-token',accountId:'original'};
   const pending = h.actions.deleteAccount('fixture');
   h.deletions[0].reject({ response: { status: 503, data: { detail: 'Unavailable' } } });
   const result = await pending;
@@ -104,7 +108,7 @@ test('deletion with a server response preserves its formatted error', async () =
   assert.equal(h.state.token, 'original-token'); assert.equal(h.deletions.length, 1);
 });
 test('uncertain old deletion cannot clear a newly signed-in account', async () => {
-  const h = harness(); h.state.token = 'original-token'; h.state.user = { id: 'original' };
+  const h = harness(); h.state.token = 'original-token'; h.state.user = { id: 'original' }; h.verifiedSession.current = {token:'original-token',accountId:'original'};
   const pending = h.actions.deleteAccount('fixture');
   const login = h.actions.login('new@example.invalid', 'fixture');
   h.requests[0].resolve(response('new')); assert.equal((await login).ok, true);

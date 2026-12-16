@@ -16,6 +16,7 @@ function harness(token = 'old-token') {
   const calls = [];
   const state = { token, user: null, loading: true };
   const context = {
+    verifiedSession: {current:null},
     useCallback: (fn) => fn, refreshAttempt: { current: 0 },
     localStorage: { getItem: () => state.token, removeItem: () => { state.token = null; calls.push('remove'); } },
     api: { get: (url) => { assert.equal(url, '/auth/me'); return pending; } },

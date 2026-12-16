@@ -5,11 +5,14 @@
  * A future new-game flow must resolve the old game before explicitly retiring it.
  */
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
-export async function persistedBattleRequest(storage, locks, accountId, newId) {
+export async function persistedBattleRequest(storage, locks, accountId, newId, assertCurrent) {
   if (typeof accountId !== 'string' || !accountId || accountId.trim() !== accountId || accountId.length > 128) throw new Error('Active account required');
-  if (!storage?.getItem || !storage?.setItem || !locks?.request || typeof newId !== 'function') throw new Error('Durable battle storage required');
+  if (!storage?.getItem || !storage?.setItem || !locks?.request || typeof newId !== 'function' || typeof assertCurrent !== 'function') throw new Error('Durable battle storage required');
   const key = 'rmc.battle-create.v1.' + encodeURIComponent(accountId);
+  assertCurrent();
   return locks.request(key, {mode:'exclusive'}, async () => {
+    // A queued allocation must not recreate data after logout/deletion cleanup.
+    assertCurrent();
     const existing = storage.getItem(key);
     if (existing !== null) {
       if (typeof existing !== 'string' || !UUID.test(existing)) throw new Error('Invalid stored battle request');

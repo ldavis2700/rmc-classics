@@ -71,7 +71,7 @@ jobs:
         run: npm ci
 
       - name: Verify Chess history and special moves with installed rules engine
-        run: node --test tests/test_chess_history_runtime.cjs tests/test_battle_recovery_view.cjs tests/test_battle_recovery_entry.cjs
+        run: node --test tests/test_auth_deletion_cleanup_rendered.cjs tests/test_chess_history_runtime.cjs tests/test_battle_recovery_view.cjs tests/test_battle_recovery_entry.cjs
 
       - name: Verify rendered native store price states
         working-directory: frontend

@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { persistedBattleRequest } from '../frontend/src/lib/battleCreateRequest.mjs';
+import { persistedBattleRequest as allocateBattleRequest } from '../frontend/src/lib/battleCreateRequest.mjs';
+const persistedBattleRequest = (storage, locks, account, newId) => allocateBattleRequest(storage, locks, account, newId, () => {});
 const id='abcdef00-0000-4000-8000-000000000001', other='abcdef00-0000-4000-8000-000000000002';
 function fixture(){const data=new Map();let chain=Promise.resolve();return {data,
  storage:{getItem:key=>data.get(key)??null,setItem:(key,value)=>data.set(key,value)},
@@ -69,4 +70,19 @@ for(const failure of ['lock','remove','readback'])test('deletion cleanup reports
  f.storage.removeItem=k=>{if(failure==='remove')throw Error('blocked');if(failure!=='readback')f.data.delete(k);};
  if(failure==='lock')f.locks.request=()=>Promise.reject(Error('blocked'));
  await assert.rejects(clearDeletedBattleRequest(f.storage,f.locks,'owner',{deleted:true}));assert.equal(f.data.get(key),id);
+});
+
+test('queued allocation cannot recreate a key after confirmed deletion invalidates its session',async()=>{
+ const f=fixture(),key='rmc.battle-create.v1.owner';f.storage.removeItem=k=>f.data.delete(k);
+ let valid=true,generated=0;
+ const cleanup=clearDeletedBattleRequest(f.storage,f.locks,'owner',{deleted:true});
+ const allocation=allocateBattleRequest(f.storage,f.locks,'owner',()=>{generated++;return id;},()=>{if(!valid)throw Error('changed');});
+ valid=false;await cleanup;await assert.rejects(allocation,/changed/);
+ assert.equal(generated,0);assert.equal(f.data.has(key),false);
+});
+test('stale session cannot recover an existing identity or enter the allocation lock',async()=>{
+ const f=fixture();f.data.set('rmc.battle-create.v1.owner',id);let locks=0;
+ f.locks.request=()=>{locks++;};
+ await assert.rejects(allocateBattleRequest(f.storage,f.locks,'owner',()=>other,()=>{throw Error('changed');}),/changed/);
+ assert.equal(locks,0);assert.equal(f.data.size,1);
 });

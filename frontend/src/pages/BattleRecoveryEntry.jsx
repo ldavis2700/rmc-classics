@@ -28,7 +28,10 @@ function Entry({client, accountId, sessionKey, storage, locks, newId}) {
     try {
       let result;
       if (create) {
-        const request = await persistedBattleRequest(storage, locks, accountId, newId);
+        const request = await persistedBattleRequest(storage, locks, accountId, newId, () => {
+          if (!state.active) throw new Error('Battle session changed');
+          client.assertCurrent();
+        });
         if (!state.active) return;
         result = await client.create(request);
       } else result = await client.join(normalized);

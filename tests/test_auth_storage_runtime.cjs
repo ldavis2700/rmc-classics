@@ -8,7 +8,7 @@ function harness(){
  const authAttempt={current:0},refreshAttempt={current:0},scoreBatch={current:{pending:1}};
  let listener,cleanup;
  const storage={getItem:()=>state.token,setItem:(k,v)=>{state.token=v;},removeItem:()=>{state.token=null;}};
- const context={localStorage:storage,authAttempt,refreshAttempt,scoreBatch,
+ const context={verifiedSession:{current:null},localStorage:storage,authAttempt,refreshAttempt,scoreBatch,
   window:{addEventListener:(type,fn)=>{assert.equal(type,'storage');listener=fn;},removeEventListener:(type,fn)=>{assert.equal(type,'storage');assert.equal(listener,fn);listener=null;}},
   useEffect:fn=>{cleanup=fn();},useCallback:fn=>fn,
   setUser:user=>{state.user=user;},setLoading:value=>{state.loading=value;},setRefreshError:value=>{state.error=value;},

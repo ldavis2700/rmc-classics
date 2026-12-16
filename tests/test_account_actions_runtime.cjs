@@ -14,6 +14,8 @@ function harness(token = 'original-token') {
   const calls = [];
   const state = { token, user: { id: 'original-user' } };
   const actions = vm.runInNewContext(`${source.slice(start, end)}\n({ deleteAccount, submitScore })`, {
+    verifiedSession: {current:{token,accountId:state.user.id}},
+    scheduleCleanup: () => {},
     get user() { return state.user; },
     refresh: async () => calls.push('refresh'),
     authAttempt: { current: 0 }, scoreBatch: { current: null },
@@ -96,6 +98,7 @@ function overlappingHarness() {
   const refreshEnd = source.indexOf('\n  useEffect(', refreshStart);
   const actions = vm.runInNewContext(`${source.slice(refreshStart, refreshEnd)}\n${source.slice(start, end)}\n({submitScore})`, {
     get user() { return state.user; },
+    verifiedSession: {current:null},
     useCallback: fn => fn, scoreBatch: { current: null }, refreshAttempt: { current: 0 },
     localStorage: { getItem: () => state.token },
     api: {

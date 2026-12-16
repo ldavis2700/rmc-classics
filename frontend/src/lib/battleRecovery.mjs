@@ -73,6 +73,7 @@ export function battleRecoveryClient(api, getSession) {
   const path = value => '/battle/recovery/' + code(value);
   return {
     dispose() { disposed = true; },
+    assertCurrent: check,
     async create(requestId) {
       if (typeof requestId !== 'string' || !UUID.test(requestId)) throw new Error('Persisted create request UUID required');
       return call('post', '/battle/recovery/create', { request_id: requestId }, d => room(d, ['waiting', 'claimed']), true);

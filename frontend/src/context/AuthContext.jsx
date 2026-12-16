@@ -2,13 +2,16 @@ import { createContext, useContext, useEffect, useState, useCallback, useRef } f
 import api, { formatApiErrorDetail } from "@/lib/api";
 import { signInGameCenter, submitLeaderboardScore } from "@/lib/gameCenter";
 import { configureIAP, suspendIAP } from "@/lib/iap";
+import { useDeletedBattleCleanup } from "../hooks/useDeletedBattleCleanup";
 
 const AuthContext = createContext(null);
 
 export function AuthProvider({ children }) {
+  const { scheduleCleanup, cleanupNotice } = useDeletedBattleCleanup();
   const [user, setUser] = useState(null);
   const [loading, setLoading] = useState(true);
   const authAttempt = useRef(0);
+  const verifiedSession = useRef(null);
   const scoreBatch = useRef(null);
   const refreshAttempt = useRef(0);
   const [refreshError, setRefreshError] = useState(null);
@@ -19,6 +22,7 @@ export function AuthProvider({ children }) {
     const token = localStorage.getItem("rmc_token");
     if (!token) {
       setRefreshError(null);
+      verifiedSession.current = null;
       suspendIAP();
       setUser(null);
       setLoading(false);
@@ -35,6 +39,7 @@ export function AuthProvider({ children }) {
         throw new Error("Invalid account response");
       }
       setRefreshError(null);
+      verifiedSession.current = {token, accountId: data.user.id};
       setUser(data.user);
       if (data.user?.account_deletion_pending) suspendIAP();
       else await configureIAP(data.user?.id);
@@ -44,6 +49,7 @@ export function AuthProvider({ children }) {
         // Invalid credentials or required terms acceptance need a fresh sign-in.
         setRefreshError(null);
         localStorage.removeItem("rmc_token");
+        verifiedSession.current = null;
         suspendIAP();
         setUser(null);
       } else {
@@ -71,6 +77,7 @@ export function AuthProvider({ children }) {
       authAttempt.current += 1;
       refreshAttempt.current += 1;
       scoreBatch.current = null;
+      verifiedSession.current = null;
       suspendIAP();
       setUser(null);
       setRefreshError(null);
@@ -98,6 +105,7 @@ export function AuthProvider({ children }) {
           typeof data.user.id !== "string" || !data.user.id.trim()) {
         return { ok: false, error: "Unable to verify sign-in. Please try again later." };
       }
+      verifiedSession.current = {token: data.token, accountId: data.user.id};
       localStorage.setItem("rmc_token", data.token);
       setRefreshError(null);
       setUser(data.user);
@@ -130,6 +138,7 @@ export function AuthProvider({ children }) {
           typeof data.user.id !== "string" || !data.user.id.trim()) {
         return { ok: false, error: "Unable to verify sign-in. Please try again later." };
       }
+      verifiedSession.current = {token: data.token, accountId: data.user.id};
       localStorage.setItem("rmc_token", data.token);
       setRefreshError(null);
       setUser(data.user);
@@ -148,13 +157,21 @@ export function AuthProvider({ children }) {
     authAttempt.current += 1;
     setRefreshError(null);
     localStorage.removeItem("rmc_token");
+    verifiedSession.current = null;
     suspendIAP();
     setUser(null);
   };
 
   const deleteAccount = async (password) => {
+    const accountId = user?.id;
     const token = localStorage.getItem("rmc_token");
-    if (!token) return { ok: false, error: "Please sign in first." };
+    // A cross-tab token change can precede its storage event and React update.
+    // Do not pair that token with the previous account's cleanup identity.
+    if (!token || verifiedSession.current?.token !== token ||
+        verifiedSession.current?.accountId !== accountId || typeof accountId !== "string" ||
+        !accountId || accountId.trim() !== accountId || accountId.length > 128) {
+      return { ok: false, error: "Please sign in first." };
+    }
     try {
       const { data } = await api.delete("/auth/account", { data: { password } });
       if (localStorage.getItem("rmc_token") !== token) {
@@ -169,8 +186,12 @@ export function AuthProvider({ children }) {
       authAttempt.current += 1;
       setRefreshError(null);
       localStorage.removeItem("rmc_token");
+      verifiedSession.current = null;
       suspendIAP();
       setUser(null);
+      // Capture the original identity before the request; cleanup runs only after
+      // validated deletion and session invalidation, independently of routing.
+      scheduleCleanup(accountId, data);
       return { ok: true };
     } catch (e) {
       // Reconcile pending/completed deletion without discarding a changed account.
@@ -245,6 +266,7 @@ export function AuthProvider({ children }) {
 
   return (
     <AuthContext.Provider value={{ user, loading, refreshError, login, register, logout, deleteAccount, refresh, submitScore }}>
+      {cleanupNotice}
       {children}
     </AuthContext.Provider>
   );
