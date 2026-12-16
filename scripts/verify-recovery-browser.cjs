@@ -16,20 +16,12 @@ if (process.argv.includes('--build')) {
     export const submitLeaderboardScore=()=>{};
   `);
   esbuild.buildSync({stdin: {contents: `
-    import React,{useEffect,useMemo} from 'react';
+    import React,{useEffect} from 'react';
     import {createRoot} from 'react-dom/client';
-    import Entry from './src/pages/BattleRecoveryEntry.jsx';
+    import BattleRecovery from './src/pages/BattleRecovery.jsx';
     import {AuthProvider,useAuth} from './src/context/AuthContext.jsx';
-    import {battleRecoveryClient} from './src/lib/battleRecovery.mjs';
-    import api from '@/lib/api';
     const root=createRoot(document.getElementById('root'));
     let generation=0;
-    function Session({user,token}){
-      const client=useMemo(()=>battleRecoveryClient(api,()=>localStorage.getItem('rmc_token')===token?token:null),[token]);
-      useEffect(()=>()=>client.dispose(),[client]);
-      return <Entry client={client} accountId={user.id} sessionKey={token}
-        storage={localStorage} locks={navigator.locks} newId={()=>crypto.randomUUID()}/>;
-    }
     function Recovery(){
       const auth=useAuth();
       useEffect(()=>{
@@ -37,10 +29,7 @@ if (process.argv.includes('--build')) {
         window.loginRecovery=(email,password,acceptedTerms)=>auth.login(email,password,acceptedTerms);
         return ()=>{delete window.deleteRecovery;delete window.loginRecovery;};
       },[auth]);
-      if(auth.loading)return <p>Loading account</p>;
-      if(!auth.user)return <p>Signed out</p>;
-      const token=localStorage.getItem('rmc_token');
-      return <Session key={token} user={auth.user} token={token}/>;
+      return <BattleRecovery/>;
     }
     window.mountRecovery=account=>{
       localStorage.setItem('rmc_token',account.token);
