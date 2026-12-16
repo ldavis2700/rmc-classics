@@ -221,6 +221,8 @@ function ReminderToggle() {
 export function FreezePackShop() {
   const { user, refresh } = useAuth();
   const [busy, setBusy] = useState(false);
+  const [pendingSyncUserId, setPendingSyncUserId] = useState(null);
+  const syncPending = Boolean(user?.id && pendingSyncUserId === user.id);
   const operationBusy = useRef(false);
   const operationScope = useRef(null);
   useEffect(() => {
@@ -288,6 +290,7 @@ export function FreezePackShop() {
         return;
       }
       if (res.pending) {
+        setPendingSyncUserId(user.id);
         trackEvent("freeze_pack_activation_pending", {
           product_id: IAP_PRODUCTS.FREEZE_PACK_5.id,
           placement: "profile",
@@ -304,6 +307,7 @@ export function FreezePackShop() {
       });
       await refresh();
       if (!isCurrent()) return;
+      setPendingSyncUserId(null);
       if (res.credited > 0) {
         toast.success(`+${res.credited} streak freezes added!`);
       } else {
@@ -352,6 +356,7 @@ export function FreezePackShop() {
       if (!isCurrent()) return;
       if (res.credited > 0) toast.success(`Restored ${res.credited} streak freezes`);
       else toast.success("Purchases restored");
+      setPendingSyncUserId(null);
     } catch {
       if (isCurrent()) toast.error("Unable to confirm your balance. Check your account or use Restore Purchases before buying again.");
     } finally {
@@ -392,6 +397,12 @@ export function FreezePackShop() {
             </div>
           </div>
           <div className="flex flex-col items-stretch gap-2 sm:min-w-[220px]">
+            {syncPending && (
+              <p role="status" data-testid="freeze-sync-pending" className="max-w-xs text-sm text-neon-yellow">
+                Payment received. Your freezes are still syncing. Use Restore Purchases
+                to check this account before buying again.
+              </p>
+            )}
             <button
               type="button"
               onClick={price ? doPurchase : () => setPriceRequest((value) => value + 1)}
@@ -419,4 +430,3 @@ export function FreezePackShop() {
     </div>
   );
 }
-
