@@ -175,7 +175,9 @@ async function main() {
     await h.getByRole('button',{name:'Create or recover battle',exact:true}).waitFor();
     await h.evaluate(k=>{localStorage.setItem(k,'abcdef00-0000-4000-8000-000000000001');window.blockCleanup=false;},key(guest));
     await click(h,'Retry local cleanup');
-    await h.getByRole('button',{name:'Retry local cleanup',exact:true}).waitFor({state:'detached'});
+    // The retry button changes its name while the storage lock is pending.
+    // Only removal of the whole notice confirms the cleanup queue is empty.
+    await h.getByRole('status').filter({hasText:'Your account was deleted'}).waitFor({state:'detached'});
     assert.equal(await saved(h,host),null);
     assert.equal(await saved(h,guest),'abcdef00-0000-4000-8000-000000000001');
     assert.equal(deleteRequests,1);

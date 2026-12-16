@@ -55,6 +55,25 @@ scenario('failed cleanup remains visible after logout and retries locally withou
  assert.equal(t.auth.user.id,'new');assert.equal(t.data.get('rmc_token'),'new-token');assert.equal(t.data.has(key('old')),false);
  assert(t.data.has(key('other')));assert.equal(t.deletions.length,1);assert.equal(t.container.querySelector('aside'),null);
 });
+scenario('retry notice remains until the storage lock completes after another account signs in',async t=>{
+ const remove=t.storage.removeItem;let blocked=true;
+ t.storage.removeItem=k=>{if(k===key('old')&&blocked)throw Error('blocked');remove(k);};
+ let pending;await act(async()=>{pending=t.auth.deleteAccount('fixture');});
+ t.deletions[0].resolve({data:{deleted:true}});await act(async()=>pending);
+ await act(async()=>assert.equal((await t.auth.login('new@example.invalid','fixture')).ok,true));
+ const held=deferred(),original=t.locks.request;blocked=false;
+ t.locks.request=(k,opts,fn)=>original(k,opts,async()=>{await held.promise;return fn();});
+ await act(async()=>t.container.querySelector('aside button').click());
+ const notice=t.container.querySelector('aside');assert(notice);
+ assert.equal(notice.getAttribute('role'),'status');
+ assert.equal(notice.querySelector('button').textContent,'Clearing saved data…');
+ assert.equal(notice.querySelector('button').disabled,true);
+ assert.equal(t.data.get(key('old')),id);assert.equal(t.deletions.length,1);
+ await act(async()=>held.resolve());
+ assert.equal(t.container.querySelector('aside'),null);assert.equal(t.data.has(key('old')),false);
+ assert.equal(t.data.get(key('other')),id);assert.equal(t.auth.user.id,'new');
+ assert.equal(t.data.get('rmc_token'),'new-token');assert.equal(t.deletions.length,1);
+});
 scenario('queued allocation behind deletion cleanup cannot recreate the deleted identity',async t=>{
  let unlock;const original=t.locks.request;
  t.locks.request=(k,opts,fn)=>original(k,opts,async()=>{await new Promise(r=>{unlock=r;});return fn();});
