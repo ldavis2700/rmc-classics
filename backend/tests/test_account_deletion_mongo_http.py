@@ -14,6 +14,8 @@ import dotenv
 import motor.motor_asyncio
 import pytest
 
+from test_battle_capacity_http import test_capacity_keeps_identity_and_returns_public_code
+
 from test_password_boundary_http import (
     test_durable_room_binding_collision_and_retry,
     test_durable_room_resolution_requires_current_membership,
