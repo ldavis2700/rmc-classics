@@ -47,7 +47,7 @@ if (process.argv.includes('--build')) {
       const auth=useAuth();
       useEffect(()=>{
         window.deleteRecovery=password=>auth.deleteAccount(password);
-        window.loginRecovery=(email,password)=>auth.login(email,password);
+        window.loginRecovery=(email,password,acceptedTerms)=>auth.login(email,password,acceptedTerms);
         return ()=>{delete window.deleteRecovery;delete window.loginRecovery;};
       },[auth]);
       if(auth.loading)return <p>Loading account</p>;
@@ -168,8 +168,10 @@ async function main() {
     assert.equal(await saved(h,host),next);
     await second.evaluate(()=>window.releaseCleanupLock());
     await h.getByRole('button',{name:'Retry local cleanup',exact:true}).waitFor();
-    const login=await h.evaluate(({email,password})=>window.loginRecovery(email,password),{email:guest.user.email,password});
-    assert.equal(login.ok,true);
+    // Explicit synthetic consent: the server requires acceptance on every login.
+    const login=await h.evaluate(({email,password,acceptedTerms})=>window.loginRecovery(email,password,acceptedTerms),
+      {email:guest.user.email,password,acceptedTerms:true});
+    assert.equal(login.ok,true,login.error||'Replacement account login was not confirmed');
     await h.getByRole('button',{name:'Create or recover battle',exact:true}).waitFor();
     await h.evaluate(k=>{localStorage.setItem(k,'abcdef00-0000-4000-8000-000000000001');window.blockCleanup=false;},key(guest));
     await click(h,'Retry local cleanup');
