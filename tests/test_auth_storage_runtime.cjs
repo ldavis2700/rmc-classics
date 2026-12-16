@@ -14,7 +14,7 @@ function harness(){
   setUser:user=>{state.user=user;},setLoading:value=>{state.loading=value;},setRefreshError:value=>{state.error=value;},
   suspendIAP:()=>calls.push('suspend'),configureIAP:async id=>calls.push('configure:'+id),formatApiErrorDetail:()=>'',
   api:{get:()=>new Promise((resolve,reject)=>gets.push({resolve,reject})),post:()=>new Promise(resolve=>posts.push(resolve))}};
- const actions=vm.runInNewContext(refresh+'\n'+effect+'\n'+login+'\n({refresh,login})',context);
+ const actions=vm.runInNewContext(refresh+'\n'+effect+'\n'+login+'\n({refresh,login,getVerifiedBattleSession})',context);
  return {state,gets,posts,calls,actions,authAttempt,refreshAttempt,scoreBatch,cleanup:()=>cleanup(),
   dispatch:(extra={})=>listener?.({storageArea:storage,key:'rmc_token',oldValue:'old',newValue:state.token,...extra})};
 }
@@ -48,4 +48,31 @@ test('queued storage event refreshes actual current token and cleanup removes li
  const h=harness();h.state.token='latest';h.dispatch({newValue:'stale-event-token'});
  h.gets[0].resolve({data:{user:{id:'latest-user'}}});await tick();assert.equal(h.state.user.id,'latest-user');
  h.cleanup();h.state.token=null;h.dispatch();assert.equal(h.state.user.id,'latest-user');
+});
+
+test('recovery gets only the verified account/token pair, including before a storage event',async()=>{
+ const h=harness();assert.equal(h.actions.getVerifiedBattleSession('old-user'),null);
+ const pending=h.actions.refresh();h.gets[0].resolve({data:{user:{id:'old-user'}}});await pending;
+ const original=h.actions.getVerifiedBattleSession('old-user');assert(original);
+ assert.equal(h.actions.getVerifiedBattleSession('other-user'),null);
+ h.state.token='new';assert.equal(h.actions.getVerifiedBattleSession('old-user'),null);
+ h.dispatch();assert.equal(h.actions.getVerifiedBattleSession('old-user'),null);
+ h.gets[1].resolve({data:{user:{id:'new-user'}}});await tick();
+ const next=h.actions.getVerifiedBattleSession('new-user');assert(next);assert.notEqual(next,original);
+});
+test('recovery generation changes even when a login returns the same token and account',async()=>{
+ const h=harness(),first=h.actions.login('fixture@example.com','fixture');
+ h.posts[0]({data:{token:'same',user:{id:'same-user'}}});await first;
+ const session=h.actions.getVerifiedBattleSession('same-user');assert(session);
+ const second=h.actions.login('fixture@example.com','fixture');
+ h.posts[1]({data:{token:'same',user:{id:'same-user'}}});await second;
+ assert.notEqual(h.actions.getVerifiedBattleSession('same-user'),session);
+});
+test('pending deletion never exposes a recovery session after refresh or login',async()=>{
+ const h=harness(),refreshing=h.actions.refresh();
+ h.gets[0].resolve({data:{user:{id:'old-user',account_deletion_pending:true}}});await refreshing;
+ assert.equal(h.actions.getVerifiedBattleSession('old-user'),null);
+ const login=h.actions.login('fixture@example.com','fixture');
+ h.posts[0]({data:{token:'pending',user:{id:'pending-user',account_deletion_pending:true}}});await login;
+ assert.equal(h.actions.getVerifiedBattleSession('pending-user'),null);
 });

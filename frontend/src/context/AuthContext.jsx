@@ -39,7 +39,7 @@ export function AuthProvider({ children }) {
         throw new Error("Invalid account response");
       }
       setRefreshError(null);
-      verifiedSession.current = {token, accountId: data.user.id};
+      verifiedSession.current = {token, accountId: data.user.id, pendingDeletion: !!data.user.account_deletion_pending};
       setUser(data.user);
       if (data.user?.account_deletion_pending) suspendIAP();
       else await configureIAP(data.user?.id);
@@ -60,6 +60,15 @@ export function AuthProvider({ children }) {
       if (attempt === refreshAttempt.current && stillCurrent() &&
           (localStorage.getItem("rmc_token") === token || !localStorage.getItem("rmc_token"))) setLoading(false);
     }
+  }, []);
+
+  // Recovery must use a verified identity/token pair, never a rendered profile
+  // combined with a token read after another tab changed accounts.
+  const getVerifiedBattleSession = useCallback((accountId) => {
+    const session = verifiedSession.current;
+    if (!session || session.pendingDeletion || session.accountId !== accountId ||
+        !session.token || localStorage.getItem("rmc_token") !== session.token) return null;
+    return session;
   }, []);
 
   useEffect(() => {
@@ -105,7 +114,7 @@ export function AuthProvider({ children }) {
           typeof data.user.id !== "string" || !data.user.id.trim()) {
         return { ok: false, error: "Unable to verify sign-in. Please try again later." };
       }
-      verifiedSession.current = {token: data.token, accountId: data.user.id};
+      verifiedSession.current = {token: data.token, accountId: data.user.id, pendingDeletion: !!data.user.account_deletion_pending};
       localStorage.setItem("rmc_token", data.token);
       setRefreshError(null);
       setUser(data.user);
@@ -138,7 +147,7 @@ export function AuthProvider({ children }) {
           typeof data.user.id !== "string" || !data.user.id.trim()) {
         return { ok: false, error: "Unable to verify sign-in. Please try again later." };
       }
-      verifiedSession.current = {token: data.token, accountId: data.user.id};
+      verifiedSession.current = {token: data.token, accountId: data.user.id, pendingDeletion: !!data.user.account_deletion_pending};
       localStorage.setItem("rmc_token", data.token);
       setRefreshError(null);
       setUser(data.user);
@@ -265,7 +274,7 @@ export function AuthProvider({ children }) {
   };
 
   return (
-    <AuthContext.Provider value={{ user, loading, refreshError, login, register, logout, deleteAccount, refresh, submitScore }}>
+    <AuthContext.Provider value={{ user, loading, refreshError, getVerifiedBattleSession, login, register, logout, deleteAccount, refresh, submitScore }}>
       {cleanupNotice}
       {children}
     </AuthContext.Provider>
