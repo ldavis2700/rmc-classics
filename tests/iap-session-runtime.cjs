@@ -198,3 +198,74 @@ test('price lookup waits for configuration and discards a signed-out result', as
   lookup.resolve({ products: [{ identifier: 'rmc.freeze.pack5', priceString: '¥150' }] });
   assert.equal(await price, null);
 });
+
+
+for (const firstName of ['purchaseFreezePack', 'restorePurchases']) {
+  for (const secondName of ['purchaseFreezePack', 'restorePurchases']) {
+    test(`${firstName} blocks independent ${secondName} callers until the store settles`, async () => {
+      const gate = deferred();
+      const entered = deferred();
+      let storeCalls = 0;
+      const operation = async () => {
+        storeCalls++;
+        if (storeCalls === 1) { entered.resolve(); await gate.promise; }
+      };
+      const { iap } = await harness({ purchaseStoreProduct: operation, restorePurchases: operation });
+      await iap.configureIAP('account-A');
+      // Separate callers model a reopened screen sharing the same native module.
+      const first = iap[firstName]();
+      await entered.promise;
+      try {
+        const second = await iap[secondName]();
+        assert.equal(second.ok, false);
+        assert.match(second.error, /still pending/);
+        assert.equal(storeCalls, 1);
+      } finally {
+        gate.resolve();
+        await first;
+      }
+      assert.equal((await iap[secondName]()).ok, true);
+      assert.equal(storeCalls, 2);
+    });
+  }
+}
+
+test('store lock survives account replacement and releases after the original result', async () => {
+  const gate = deferred();
+  const entered = deferred();
+  let purchases = 0;
+  const { iap, calls } = await harness({ purchaseStoreProduct: async () => {
+    purchases++; entered.resolve(); await gate.promise;
+  } });
+  await iap.configureIAP('account-A');
+  const first = iap.purchaseFreezePack();await entered.promise;
+  iap.suspendIAP();await iap.configureIAP('account-B');
+  assert.equal((await iap.purchaseFreezePack()).ok, false);
+  assert.equal((await iap.restorePurchases()).ok, false);
+  assert.equal(purchases, 1);
+  gate.resolve();assert.equal((await first).pending, true);
+  assert(!calls.some(([name]) => name === 'sync'));
+  assert.equal((await iap.restorePurchases()).ok, true);
+});
+
+test('store rejection and sync uncertainty release the lock without automatic retries', async () => {
+  for (const mode of ['cancelled', 'rejected', 'sync-failed']) {
+    let purchases = 0;
+    const { iap, api, store } = await harness({ purchaseStoreProduct: async () => {
+      purchases++;
+      if (mode !== 'sync-failed') throw { userCancelled: mode === 'cancelled' };
+    } });
+    if(mode === 'sync-failed')api.post=async()=>{throw Error('synthetic offline');};
+    await iap.configureIAP('account-A');
+    const first=await iap.purchaseFreezePack();
+    assert.equal(purchases,1);
+    if(mode==='cancelled')assert.equal(first.cancelled,true);
+    else if(mode==='sync-failed')assert.equal(first.pending,true);
+    else assert.equal(first.ok,false);
+    store.purchaseStoreProduct=async()=>{purchases++;};
+    api.post=async()=>({data:{freezes_available:5,credited:0}});
+    // Recovery is an explicit restore, never an automatic second purchase.
+    assert.equal((await iap.restorePurchases()).ok,true);
+    assert.equal(purchases,1);
+  }
+});

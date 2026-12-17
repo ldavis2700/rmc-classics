@@ -33,6 +33,21 @@ let cachedPurchases = null;
 let cachedProductCategory = null;
 let configurationGeneration = 0;
 let configurationQueue = Promise.resolve();
+// Shared across mounted shop screens. An unresolved store request is not a
+// failed payment and must not allow another caller to start a second operation.
+let storeOperationPending = false;
+
+async function exclusiveStoreOperation(operation) {
+  if (storeOperationPending) {
+    return { ok: false, error: "A store request is still pending. Wait for it to finish before trying again." };
+  }
+  storeOperationPending = true;
+  try {
+    return await operation();
+  } finally {
+    storeOperationPending = false;
+  }
+}
 
 export function nativePlatform() {
   try {
@@ -216,6 +231,10 @@ export async function getFreezePackPrice(userId) {
 
 /** Buy the 5-pack. Returns { ok, freezes_available? } or { ok: false, error }. */
 export async function purchaseFreezePack() {
+  return exclusiveStoreOperation(purchaseFreezePackRequest);
+}
+
+async function purchaseFreezePackRequest() {
   if (!isNative()) {
     return { ok: false, error: "In-app purchases are only available in the mobile app." };
   }
@@ -289,6 +308,10 @@ export async function purchaseFreezePack() {
 
 /** Restore purchases button - required by Apple for consumables tied to a user account. */
 export async function restorePurchases() {
+  return exclusiveStoreOperation(restorePurchasesRequest);
+}
+
+async function restorePurchasesRequest() {
   if (!isNative()) return { ok: false, error: "Only available in the mobile app." };
   if (!revenueCatKeyForPlatform() || !configured || !configuredUserId) {
     return { ok: false, error: "Purchases are temporarily unavailable." };
@@ -323,3 +346,4 @@ export async function restorePurchases() {
     };
   }
 }
+
