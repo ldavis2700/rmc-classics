@@ -397,6 +397,12 @@ export function FreezePackShop() {
             </div>
           </div>
           <div className="flex flex-col items-stretch gap-2 sm:min-w-[220px]">
+            {busy && (
+              <p role="status" data-testid="freeze-operation-pending" className="max-w-xs text-sm text-[#a3a1c6]">
+                Waiting for store or balance confirmation. Avoid another purchase
+                until you have checked your balance. You can continue playing.
+              </p>
+            )}
             {syncPending && (
               <p role="status" data-testid="freeze-sync-pending" className="max-w-xs text-sm text-neon-yellow">
                 Payment received. Your freezes are still syncing. Use Restore Purchases
@@ -430,3 +436,4 @@ export function FreezePackShop() {
     </div>
   );
 }
+

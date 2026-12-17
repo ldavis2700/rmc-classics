@@ -24,12 +24,13 @@ function scenario(name, run) { test(name, async () => {
   global.window=dom.window; global.document=dom.window.document; global.IS_REACT_ACT_ENVIRONMENT=true;
   let user={id:'account-A'}, restoreResult={ok:false};
   let purchases=0, restores=0, refreshes=0, refreshResult;
+  let purchaseResult={ok:true,pending:true,credited:0};
   const messages=[];
   const mocks = {
     react: React,
     '@/context/AuthContext': {useAuth:()=>({user,refresh:async()=>{refreshes++;return refreshResult;}})},
     '@/lib/iap': {nativePlatform:()=> 'ios', getFreezePackPrice:async()=>'$0.99',
-      purchaseFreezePack:async()=>{purchases++;return {ok:true,pending:true,credited:0};},
+      purchaseFreezePack:async()=>{purchases++;return purchaseResult;},
       restorePurchases:async()=>{restores++;return restoreResult;},
       IAP_PRODUCTS:{FREEZE_PACK_5:{id:'rmc.freeze.pack5'}}},
     '@/lib/sound':{sfx:{click(){}}}, '@/lib/analytics':{trackEvent(){}},
@@ -45,6 +46,7 @@ function scenario(name, run) { test(name, async () => {
   const notice=()=>container.querySelector('[data-testid="freeze-sync-pending"]');
   try {await render();await run({render,hide,click,notice,container,messages,
     setUser:value=>{user=value;},setRestore:value=>{restoreResult=value;},
+    setPurchase:value=>{purchaseResult=value;},
     setRefresh:value=>{refreshResult=value;},refreshCalls:()=>refreshes,
     calls:()=>({purchases,restores})});}
   finally {await act(async()=>root.unmount());dom.window.close();}
@@ -116,5 +118,27 @@ for (const stage of ['restore','refresh']) {
     assert.ok(t.notice());assert.equal(t.messages.length,messageCount);
     assert.equal(t.refreshCalls(),stage==='refresh'?1:0);
     assert.deepEqual(t.calls(),{purchases:2,restores:1});
+  });
+}
+
+for (const operation of ['purchase','restore']) {
+  scenario(`unresolved ${operation} explains waiting without permitting a duplicate charge`,async t=>{
+    const pending=deferred();
+    if(operation==='purchase')t.setPurchase(pending.promise);else t.setRestore(pending.promise);
+    await t.click(operation==='purchase'?'freeze-buy-btn':'freeze-restore-btn');
+    const status=()=>t.container.querySelector('[data-testid="freeze-operation-pending"]');
+    assert.equal(status()?.getAttribute('role'),'status');
+    assert.match(status().textContent,/Avoid another purchase/);
+    assert.equal(t.notice(),null);assert.equal(t.messages.length,0);
+    assert.equal(t.container.querySelector('[data-testid="freeze-buy-btn"]').disabled,true);
+    assert.equal(t.container.querySelector('[data-testid="freeze-restore-btn"]').disabled,true);
+    await t.click('freeze-buy-btn');await t.click('freeze-restore-btn');
+    assert.deepEqual(t.calls(),{purchases:operation==='purchase'?1:0,restores:operation==='restore'?1:0});
+    // An unknown outcome stays pending; only actual completion releases the lock.
+    await t.render();assert.ok(status());
+    await act(async()=>pending.resolve({ok:false,error:'Synthetic provider rejection'}));
+    assert.equal(status(),null);
+    assert.equal(t.container.querySelector('[data-testid="freeze-buy-btn"]').disabled,false);
+    assert.equal(t.container.querySelector('[data-testid="freeze-restore-btn"]').disabled,false);
   });
 }
