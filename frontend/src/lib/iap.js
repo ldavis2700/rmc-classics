@@ -275,9 +275,11 @@ async function purchaseFreezePackRequest() {
     // locale-dependent and can misclassify errors that merely mention cancellation.
     if (err?.userCancelled === true) return { ok: false, cancelled: true };
     console.warn("purchaseFreezePack failed");
+    // An SDK error alone does not establish whether the store charged. Guide
+    // reconciliation before another purchase without claiming payment success.
     return {
       ok: false,
-      error: "Purchase could not be completed. Try again.",
+      error: "Purchase could not be confirmed. Check your balance or use Restore Purchases before trying again.",
     };
   }
 
@@ -346,4 +348,5 @@ async function restorePurchasesRequest() {
     };
   }
 }
+
 

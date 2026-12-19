@@ -11,6 +11,28 @@ function deferred() {
   const promise = new Promise((done) => { resolve = done; });
   return { promise, resolve };
 }
+
+test('unconfirmed store failure directs reconciliation without claiming payment or retrying', async () => {
+  let purchases = 0;
+  const { iap, calls } = await harness({ purchaseStoreProduct: async () => {
+    purchases++;
+    throw Error('synthetic lost provider response');
+  } });
+  await iap.configureIAP('account-A');
+  const result = await iap.purchaseFreezePack();
+  assert.equal(result.ok, false);
+  assert.equal(result.cancelled, undefined);
+  assert.equal(result.pending, undefined);
+  assert.equal(result.freezes_available, undefined);
+  assert.match(result.error, /could not be confirmed/);
+  assert.match(result.error, /Restore Purchases/);
+  assert.equal(purchases, 1);
+  assert(!calls.some(([name]) => name === 'sync'));
+  // Only a separate explicit restore reconciles the authoritative balance.
+  assert.equal((await iap.restorePurchases()).ok, true);
+  assert.equal(purchases, 1);
+  assert.equal(calls.filter(([name]) => name === 'sync').length, 1);
+});
 async function harness(overrides = {}) {
   const calls = [];
   const store = Object.fromEntries(['configure', 'logIn', 'purchaseStoreProduct', 'restorePurchases'].map(
@@ -269,3 +291,4 @@ test('store rejection and sync uncertainty release the lock without automatic re
     assert.equal(purchases,1);
   }
 });
+
