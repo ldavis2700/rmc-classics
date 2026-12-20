@@ -35,6 +35,7 @@ test('unconfirmed store failure directs reconciliation without claiming payment 
 });
 async function harness(overrides = {}) {
   const calls = [];
+  const warnings = [];
   const store = Object.fromEntries(['configure', 'logIn', 'purchaseStoreProduct', 'restorePurchases'].map(
     (name) => [name, async (args) => { calls.push([name, args]); }],
   ));
@@ -47,7 +48,7 @@ async function harness(overrides = {}) {
   const context = vm.createContext({
     process: { env: { REACT_APP_REVENUECAT_IOS_KEY: 'appl_test_only_not_a_real_key' } },
     window: { Capacitor: { isNativePlatform: () => true, getPlatform: () => 'ios' } },
-    console: { warn() {} },
+    console: { warn(...args) { warnings.push(args); } },
   });
   const provider = new vm.SyntheticModule(['Purchases', 'PRODUCT_CATEGORY'], function () {
     this.setExport('Purchases', store);
@@ -67,8 +68,32 @@ async function harness(overrides = {}) {
   });
   await module.link((specifier) => { assert.equal(specifier, '@/lib/api'); return apiModule; });
   await module.evaluate();
-  return { iap: module.namespace, calls, api, store };
+  return { iap: module.namespace, calls, api, store, warnings };
 }
+
+test('purchase, restore and sync errors keep provider details out of results and logs', async () => {
+  const marker = 'synthetic-private-provider-detail';
+  for (const mode of ['purchase', 'restore', 'sync']) {
+    const h = await harness();
+    const fail = async () => { throw Object.assign(new Error(marker), { details: marker }); };
+    await h.iap.configureIAP('account-A');
+    if (mode === 'purchase') h.store.purchaseStoreProduct = fail;
+    else if (mode === 'restore') h.store.restorePurchases = fail;
+    else h.api.post = fail;
+    const result = await h.iap[mode === 'restore' ? 'restorePurchases' : 'purchaseFreezePack']();
+    assert.equal(result.ok, mode === 'sync');
+    assert.equal(result.pending === true, mode === 'sync');
+    assert.equal(typeof result.error, 'string');
+    assert(result.error.length > 0);
+    assert(!JSON.stringify(result).includes(marker));
+    assert(h.warnings.length > 0);
+    for (const args of h.warnings) {
+      assert.equal(args.length, 1);
+      assert.equal(typeof args[0], 'string');
+      assert(!args[0].includes(marker));
+    }
+  }
+});
 
 test('invalid identities never configure the store or enable purchases', async () => {
   const { iap, calls } = await harness();

@@ -328,10 +328,8 @@ class AndroidBuildGuardTests(unittest.TestCase):
 
 
     def test_iap_provider_errors_are_not_exposed_to_users(self):
-        self.assertIn(
-            'error: "Purchase could not be completed. Try again."',
-            IAP,
-        )
+        # Actual purchase error sanitization is exercised by the runtime suite;
+        # do not pin recovery guidance to an obsolete literal sentence.
         self.assertIn(
             'error: "Restore could not be completed. Try again."',
             IAP,
@@ -513,3 +511,4 @@ class AndroidBuildGuardTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
