@@ -143,3 +143,32 @@ for (const data of ['<!doctype html><html>RMC</html>', null, {}, [], {user:[]}, 
     });
   }
 }
+
+
+for (const pendingDeletion of [false, true]) {
+  test(`refresh rejects another account for an already verified token (pending=${pendingDeletion})`, async () => {
+    const h = harness();
+    h.api.get = async () => ({data:{user:{id:'current',xp:40}}});
+    await h.refresh();
+    const original = h.state.user;
+    h.calls.length = 0;
+    let requests = 0;
+    h.api.get = async () => {
+      requests += 1;
+      return {data:{user:{id:'other-account',xp:900,account_deletion_pending:pendingDeletion}}};
+    };
+    await h.refresh();
+    assert.equal(h.state.user, original);
+    assert.equal(h.state.token, 'old-token');
+    assert.equal(h.state.loading, false);
+    assert.match(h.state.refreshError, /Unable to refresh/);
+    assert.deepEqual(h.calls, []);
+    assert.equal(requests, 1); // No automatic retry or destructive sign-out.
+    h.api.get = async () => ({data:{user:{id:'current',xp:50}}});
+    await h.refresh();
+    assert.equal(h.state.user.id, 'current');
+    assert.equal(h.state.user.xp, 50);
+    assert.equal(h.state.refreshError, null);
+    assert.deepEqual(h.calls, ['user', 'configure:current']);
+  });
+}

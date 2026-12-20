@@ -38,6 +38,12 @@ export function AuthProvider({ children }) {
         // Malformed server responses do not prove the existing token expired.
         throw new Error("Invalid account response");
       }
+      // A token already verified for one account cannot refresh into another.
+      // Treat inconsistent server identity as uncertainty, preserving credentials.
+      const session = verifiedSession.current;
+      if (session?.token === token && session.accountId !== data.user.id) {
+        throw new Error("Inconsistent account response");
+      }
       setRefreshError(null);
       verifiedSession.current = {token, accountId: data.user.id, pendingDeletion: !!data.user.account_deletion_pending};
       setUser(data.user);
