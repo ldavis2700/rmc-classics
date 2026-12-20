@@ -226,6 +226,7 @@ export function AuthProvider({ children }) {
     const batch = scoreBatch.current;
     batch.pending += 1;
     if (batch.pending > 1) batch.overlap = true;
+    let result;
     try {
       const { data } = await api.post("/games/submit", payload);
       if (localStorage.getItem("rmc_token") !== token) {
@@ -253,7 +254,7 @@ export function AuthProvider({ children }) {
       if (payload?.game_id && typeof payload?.score === "number") {
         submitLeaderboardScore(payload.game_id, payload.score);
       }
-      return {
+      result = {
         ok: true,
         user: data.user,
         xp_gained: data.xp_gained || 0,
@@ -276,6 +277,12 @@ export function AuthProvider({ children }) {
         await refresh(() => scoreBatch.current === batch && batch.pending === 0);
       }
     }
+    // Reconciliation can outlive the session even after the score response passed
+    // its identity check. Do not deliver that account's rewards to a new screen.
+    if (localStorage.getItem("rmc_token") !== token) {
+      return { ok: false, error: "Account changed while the score was being reconciled." };
+    }
+    return result;
   };
 
   return (

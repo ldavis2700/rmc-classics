@@ -308,3 +308,22 @@ test('score dispatch resumes after the new account and token are verified',async
   assert.equal((await pending).ok,true);
   assert.deepEqual(h.calls,['request','user','leaderboard']);
 });
+
+for (const nextToken of [null,'new-account']) {
+  test('successful score awaiting reconciliation cannot deliver old awards after '+(nextToken?'account switch':'logout'),async()=>{
+    const h=overlappingHarness(), a=h.actions.submitScore(score), b=h.actions.submitScore(score);
+    h.posts[0].resolve({data:{user:{id:'player',xp:20},xp_gained:20}});await a;
+    h.posts[1].resolve({data:{user:{id:'player',xp:40},xp_gained:20}});await tick();
+    assert.equal(h.gets.length,1);
+    h.state.token=nextToken;h.state.user=nextToken?{id:'new-player',xp:99}:null;
+    h.gets[0].resolve({data:{user:{id:'player',xp:40}}});
+    const result=await b;
+    assert.equal(result.ok,false);
+    assert.match(result.error,/Account changed/);
+    assert.equal(result.xp_gained,undefined);
+    assert.equal(result.user,undefined);
+    assert.equal(h.state.user?.id||null,nextToken?'new-player':null);
+    assert.equal(h.posts.length,2);
+    assert.equal(h.gets.length,1);
+  });
+}
