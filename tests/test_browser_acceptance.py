@@ -11,6 +11,16 @@ spec = importlib.util.spec_from_file_location('acceptance', Path(__file__).resol
 a = importlib.util.module_from_spec(spec); spec.loader.exec_module(a)
 
 class ReceiptTests(unittest.TestCase):
+    def test_job_budget_covers_bounded_browser_stages_and_overhead(self):
+        workflow = Path(__file__).resolve().parents[1] / '.github/workflows/pr-validation.yml'
+        job = yaml.safe_load(workflow.read_text())['jobs']['validate']
+        video = next(s for s in job['steps'] if s.get('name') == 'Verify synthetic browser video pipeline')
+        # Run 50675935921 spent about 19m before the full browser runner.
+        # Reserve 20m for install/build/rules/browser setup, 2m native login,
+        # the existing video ceiling, and 1m for receipts/cleanup.
+        required_seconds = sum(timeout for _, timeout in a.STAGES) + 120 + 20 * 60 + video['timeout-minutes'] * 60 + 60
+        self.assertGreaterEqual(job['timeout-minutes'] * 60, required_seconds)
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(); self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name); (self.root/'scripts').mkdir()

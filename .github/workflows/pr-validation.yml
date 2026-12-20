@@ -31,9 +31,10 @@ jobs:
   validate:
     # Keep the browser toolchain on its supported Ubuntu image.
     runs-on: ubuntu-24.04
-    # Browser stages allow up to 24.5 minutes in total; reserve setup/cleanup headroom.
-    # Per-stage timeouts and fail-closed acceptance remain unchanged.
-    timeout-minutes: 35
+    # Eight browser stages allow 26.5m, plus 2m native login. Reserve 20m for
+    # install/build/rules/browser setup, 5m video and 1m receipts/cleanup.
+    # Run 50675935921 hit the former 35m cap; per-stage limits stay unchanged.
+    timeout-minutes: 55
     services:
       mongo:
         image: mongo:7.0
