@@ -271,3 +271,14 @@ test('valid score award metadata is preserved including zero and false values', 
   assert.deepEqual(result.newly_unlocked_badges,[badge]);
   assert.deepEqual(h.calls,['request','user','leaderboard']);
 });
+
+test('score response for another identity cannot replace profile or award a leaderboard result', async () => {
+  const h = harness(); const pending = h.actions.submitScore(score);
+  h.resolve({data:{user:{id:'other-user',xp:999},xp_gained:50}});
+  const result = await pending;
+  assert.equal(result.ok,false);
+  assert.equal(result.uncertain,true);
+  assert.equal(h.state.user.id,'original-user');
+  assert.equal(h.state.user.xp,undefined);
+  assert.deepEqual(h.calls,['request','refresh']);
+});

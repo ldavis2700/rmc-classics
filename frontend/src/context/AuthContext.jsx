@@ -213,6 +213,7 @@ export function AuthProvider({ children }) {
 
   const submitScore = async (payload) => {
     if (user?.account_deletion_pending) return { ok: false, error: "Finish account deletion before playing." };
+    const accountId = user?.id;
     const token = localStorage.getItem("rmc_token");
     if (!token) return { ok: false, error: "Please sign in first." };
     if (!scoreBatch.current || scoreBatch.current.token !== token || scoreBatch.current.pending === 0) {
@@ -228,7 +229,7 @@ export function AuthProvider({ children }) {
       }
       if (!data || typeof data !== "object" || Array.isArray(data) ||
           !data.user || typeof data.user !== "object" || Array.isArray(data.user) ||
-          typeof data.user.id !== "string" || !data.user.id.trim()) {
+          typeof data.user.id !== "string" || !data.user.id.trim() || data.user.id !== accountId) {
         // The write may have completed: reconcile once, never resend it automatically.
         throw new Error("Unconfirmed score submission");
       }
