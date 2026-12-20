@@ -236,6 +236,39 @@ test('switch during payment leaves credit pending without syncing through the ne
   assert(!calls.some(([name]) => name === 'sync'));
 });
 
+test('uncertain payment after switch or logout directs reconciliation with the purchasing account', async () => {
+  for (const platform of ['ios', 'android']) {
+    for (const change of ['switch', 'logout']) {
+      const gate = deferred();
+      const entered = deferred();
+      let purchases = 0;
+      const { iap, calls } = await harness({ purchaseStoreProduct: async () => {
+        purchases++;
+        entered.resolve();
+        await gate.promise;
+        throw Error('synthetic lost store response');
+      } }, { platform });
+      await iap.configureIAP('account-A');
+      const purchase = iap.purchaseFreezePack();
+      await entered.promise;
+      if (change === 'switch') await iap.configureIAP('account-B');
+      else iap.suspendIAP();
+      gate.resolve();
+      const result = await purchase;
+      assert.equal(result.ok, false);
+      assert.equal(result.pending, undefined);
+      assert.equal(result.cancelled, undefined);
+      assert.equal(result.freezes_available, undefined);
+      assert.match(result.error, /could not be confirmed/);
+      assert.match(result.error, /purchasing account/);
+      assert.match(result.error, /Restore Purchases/);
+      assert.doesNotMatch(result.error, /Start the purchase again/);
+      assert.equal(purchases, 1);
+      assert(!calls.some(([name]) => name === 'sync'));
+    }
+  }
+});
+
 test('logout during credit sync never displays the old account balance', async () => {
   const gate = deferred();
   const entered = deferred();

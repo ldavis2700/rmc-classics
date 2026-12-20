@@ -269,7 +269,12 @@ async function purchaseFreezePackRequest() {
     await Purchases.purchaseStoreProduct({ product });
   } catch (err) {
     if (!iapSessionStillActive(purchaseUserId, purchaseGeneration)) {
-      return { ok: false, error: "Your account changed. Start the purchase again." };
+      // A lost store response can follow a charge even after the local account
+      // changes. Reconcile with the purchasing account before another purchase.
+      return {
+        ok: false,
+        error: "Your account changed and the purchase could not be confirmed. Sign in to the purchasing account and check your balance or use Restore Purchases before trying again.",
+      };
     }
     // Trust the SDK's explicit cancellation flag. Message matching is both
     // locale-dependent and can misclassify errors that merely mention cancellation.
