@@ -215,7 +215,11 @@ export function AuthProvider({ children }) {
     if (user?.account_deletion_pending) return { ok: false, error: "Finish account deletion before playing." };
     const accountId = user?.id;
     const token = localStorage.getItem("rmc_token");
-    if (!token) return { ok: false, error: "Please sign in first." };
+    // Storage can change before its event clears the rendered account.
+    // Never submit the previous player's result using another account's token.
+    const session = verifiedSession.current;
+    if (!token || !session || session.token !== token || session.accountId !== accountId ||
+        session.pendingDeletion) return { ok: false, error: "Your session changed. Refresh your account before saving a score." };
     if (!scoreBatch.current || scoreBatch.current.token !== token || scoreBatch.current.pending === 0) {
       scoreBatch.current = { token, pending: 0, overlap: false, reconcile: false };
     }

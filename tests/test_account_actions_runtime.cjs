@@ -13,8 +13,9 @@ function harness(token = 'original-token') {
   const pending = new Promise((yes, no) => { resolve = yes; reject = no; });
   const calls = [];
   const state = { token, user: { id: 'original-user' } };
+  const verifiedSession = {current:{token,accountId:state.user.id}};
   const actions = vm.runInNewContext(`${source.slice(start, end)}\n({ deleteAccount, submitScore })`, {
-    verifiedSession: {current:{token,accountId:state.user.id}},
+    verifiedSession,
     scheduleCleanup: () => {},
     get user() { return state.user; },
     refresh: async () => calls.push('refresh'),
@@ -27,7 +28,7 @@ function harness(token = 'original-token') {
     submitLeaderboardScore: () => calls.push('leaderboard'),
     formatApiErrorDetail: () => 'Request failed',
   });
-  return { state, calls, actions, resolve, reject };
+  return { state, calls, actions, resolve, reject, verifiedSession };
 }
 const score = { game_id: 'spades', score: 100 };
 for (const action of ['deleteAccount', 'submitScore']) {
@@ -77,6 +78,7 @@ test('overlapping scores cannot roll profile back when responses arrive out of o
   const requests = [], state = { user: { id: 'player', xp: 0 } };
   const actions = vm.runInNewContext(`${source.slice(start, end)}\n({submitScore})`, {
     get user() { return state.user; },
+    verifiedSession: {current:{token:'same-token',accountId:'player'}},
     localStorage: { getItem: () => 'same-token' },
     api: { post: () => new Promise(resolve => requests.push(resolve)) },
     setRefreshError() {}, setUser: user => { state.user = user; },
@@ -98,7 +100,7 @@ function overlappingHarness() {
   const refreshEnd = source.indexOf('\n  useEffect(', refreshStart);
   const actions = vm.runInNewContext(`${source.slice(refreshStart, refreshEnd)}\n${source.slice(start, end)}\n({submitScore})`, {
     get user() { return state.user; },
-    verifiedSession: {current:null},
+    verifiedSession: {current:{token:'original',accountId:'player'}},
     useCallback: fn => fn, scoreBatch: { current: null }, refreshAttempt: { current: 0 },
     localStorage: { getItem: () => state.token },
     api: {
@@ -281,4 +283,28 @@ test('score response for another identity cannot replace profile or award a lead
   assert.equal(h.state.user.id,'original-user');
   assert.equal(h.state.user.xp,undefined);
   assert.deepEqual(h.calls,['request','refresh']);
+});
+
+for (const scenario of ['other-tab token','unverified session','different verified account','pending deletion']) {
+  test('score dispatch rejects '+scenario+' before transport', async () => {
+    const h=harness();
+    if(scenario==='other-tab token') h.state.token='new-token';
+    if(scenario==='unverified session') h.verifiedSession.current=null;
+    if(scenario==='different verified account') h.verifiedSession.current.accountId='other-user';
+    if(scenario==='pending deletion') h.verifiedSession.current.pendingDeletion=true;
+    const pending=h.actions.submitScore(score);
+    h.resolve({data:{user:{id:'original-user'},xp_gained:20}});
+    assert.equal((await pending).ok,false);
+    assert.deepEqual(h.calls,[]);
+    assert.equal(h.state.user.id,'original-user');
+  });
+}
+test('score dispatch resumes after the new account and token are verified',async()=>{
+  const h=harness();
+  h.state.token='new-token';h.state.user={id:'new-user'};
+  h.verifiedSession.current={token:'new-token',accountId:'new-user'};
+  const pending=h.actions.submitScore(score);
+  h.resolve({data:{user:{id:'new-user'},xp_gained:20}});
+  assert.equal((await pending).ok,true);
+  assert.deepEqual(h.calls,['request','user','leaderboard']);
 });
