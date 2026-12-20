@@ -33,7 +33,14 @@ test('unconfirmed store failure directs reconciliation without claiming payment 
   assert.equal(purchases, 1);
   assert.equal(calls.filter(([name]) => name === 'sync').length, 1);
 });
-async function harness(overrides = {}) {
+async function harness(overrides = {}, {
+  platform = 'ios',
+  native = true,
+  env = {
+    REACT_APP_REVENUECAT_IOS_KEY: 'appl_test_only_not_a_real_key',
+    REACT_APP_REVENUECAT_ANDROID_KEY: 'goog_test_only_not_a_real_key',
+  },
+} = {}) {
   const calls = [];
   const warnings = [];
   const store = Object.fromEntries(['configure', 'logIn', 'purchaseStoreProduct', 'restorePurchases'].map(
@@ -46,8 +53,8 @@ async function harness(overrides = {}) {
     return { data: { freezes_available: 5, credited: 5 } };
   } };
   const context = vm.createContext({
-    process: { env: { REACT_APP_REVENUECAT_IOS_KEY: 'appl_test_only_not_a_real_key' } },
-    window: { Capacitor: { isNativePlatform: () => true, getPlatform: () => 'ios' } },
+    process: { env },
+    window: { Capacitor: { isNativePlatform: () => native, getPlatform: () => platform } },
     console: { warn(...args) { warnings.push(args); } },
   });
   const provider = new vm.SyntheticModule(['Purchases', 'PRODUCT_CATEGORY'], function () {
@@ -70,6 +77,74 @@ async function harness(overrides = {}) {
   await module.evaluate();
   return { iap: module.namespace, calls, api, store, warnings };
 }
+
+test('Android selects its key and reconciles the exact consumable through purchase and restore', async () => {
+  const product = { identifier: 'rmc.freeze.pack5', priceString: '€2,99' };
+  const lookups = [];
+  const { iap, calls } = await harness({ getProducts: async (args) => {
+    lookups.push(args);
+    return { products: [{ identifier: 'unrelated.sku' }, product] };
+  } }, { platform: 'android' });
+  assert.equal(await iap.configureIAP('account-A'), true);
+  assert.equal(calls[0][1].apiKey, 'goog_test_only_not_a_real_key');
+  assert.equal(calls[0][1].appUserID, 'account-A');
+  assert.equal(await iap.getFreezePackPrice('account-A'), '€2,99');
+  assert.equal(calls.length, 1, 'price lookup must not purchase or sync');
+  const purchase = await iap.purchaseFreezePack();
+  assert.equal(purchase.ok, true);
+  assert.equal(purchase.credited, 5);
+  assert.equal(purchase.freezes_available, 5);
+  assert.equal(calls.find(([name]) => name === 'purchaseStoreProduct')[1].product, product);
+  assert.equal((await iap.restorePurchases()).ok, true);
+  assert.equal(lookups.length, 2);
+  for (const args of lookups) {
+    assert.deepEqual(Array.from(args.productIdentifiers), ['rmc.freeze.pack5']);
+    assert.equal(args.type, 'NON_SUBSCRIPTION');
+  }
+  assert.deepEqual(calls.map(([name]) => name), [
+    'configure', 'purchaseStoreProduct', 'sync', 'restorePurchases', 'sync',
+  ]);
+  for (const [name, url, body] of calls) {
+    if (name !== 'sync') continue;
+    assert.equal(url, '/iap/sync');
+    assert.equal(body.product_id, 'rmc.freeze.pack5');
+  }
+});
+
+test('Android rejects missing, wrong-platform and malformed keys without falling back to iOS', async (t) => {
+  for (const key of [undefined, '', 'goog_', 'appl_wrong_platform', 'goog_bad key', 'goog_bad\u001fkey', 'goog_' + 'x'.repeat(508)]) {
+    await t.test(`invalid Android key case ${String(key).length}`, async () => {
+      const { iap, calls } = await harness({ getProducts: async () => {
+        assert.fail('invalid configuration must not look up store products');
+      } }, { platform: 'android', env: {
+        REACT_APP_REVENUECAT_IOS_KEY: 'appl_test_only_not_a_real_key',
+        REACT_APP_REVENUECAT_ANDROID_KEY: key,
+      } });
+      assert.equal(await iap.configureIAP('account-A'), false);
+      assert.equal(await iap.getFreezePackPrice('account-A'), null);
+      assert.equal((await iap.purchaseFreezePack()).ok, false);
+      assert.equal((await iap.restorePurchases()).ok, false);
+      assert.equal(calls.length, 0);
+    });
+  }
+});
+
+test('web and unsupported native platforms cannot activate store operations despite valid keys', async () => {
+  for (const options of [
+    { platform: 'web', native: false },
+    { platform: 'android', native: false },
+    { platform: 'unsupported', native: true },
+  ]) {
+    const { iap, calls } = await harness({ getProducts: async () => {
+      assert.fail('unsupported platform must not look up store products');
+    } }, options);
+    assert.equal(await iap.configureIAP('account-A'), false);
+    assert.equal(await iap.getFreezePackPrice('account-A'), null);
+    assert.equal((await iap.purchaseFreezePack()).ok, false);
+    assert.equal((await iap.restorePurchases()).ok, false);
+    assert.equal(calls.length, 0);
+  }
+});
 
 test('purchase, restore and sync errors keep provider details out of results and logs', async () => {
   const marker = 'synthetic-private-provider-detail';
