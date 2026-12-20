@@ -24,6 +24,8 @@ class DependencyLockGuardTests(unittest.TestCase):
         paths = {
             ROOT / ".github/workflows/pr-validation.yml": 1,
             ROOT / ".github/workflows/ios-build.yml": 1,
+            ROOT / ".github/workflows/ios-readiness.yml": 1,
+            ROOT / ".github/workflows/android-build.yml": 1,
             ROOT / "codemagic.yaml": 2,
         }
         for path, expected in paths.items():
@@ -49,6 +51,12 @@ class DependencyLockGuardTests(unittest.TestCase):
                 self.assertNotIn("yarn install", contents)
                 self.assertNotIn("yarn build", contents)
 
+    def test_pr_validates_dependency_contract_before_install(self):
+        workflow = (ROOT / ".github/workflows/pr-validation.yml").read_text()
+        command = "python3 tests/test_dependency_lock_guard.py"
+        self.assertTrue(command in workflow, "PR validation must execute the dependency guard")
+        self.assertLess(workflow.index(command), workflow.index("run: npm ci"))
+
     def test_native_release_instructions_use_locked_npm(self):
         self.assertIn("npm ci", self.capacitor_config)
         self.assertIn("npm run build", self.capacitor_config)
@@ -58,6 +66,7 @@ class DependencyLockGuardTests(unittest.TestCase):
         paths = {
             ROOT / ".github/workflows/android-build.yml": 3,
             ROOT / ".github/workflows/ios-build.yml": 1,
+            ROOT / ".github/workflows/ios-readiness.yml": 1,
             ROOT / "codemagic.yaml": 2,
             FRONTEND / "capacitor.config.ts": 6,
         }

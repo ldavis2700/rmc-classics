@@ -66,6 +66,9 @@ jobs:
       - name: Verify campaign URL configuration
         run: node --test tests/test_campaign_configuration.mjs
 
+      - name: Verify locked dependency contracts
+        run: python3 tests/test_dependency_lock_guard.py
+
       - name: Install frontend dependencies
         working-directory: frontend
         run: npm ci
