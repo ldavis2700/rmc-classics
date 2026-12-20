@@ -106,6 +106,23 @@ The rendered suite covers the first six rows with mocked purchase, restore and r
 
 Record each authorized device case with candidate SHA, signed build identifier, backend release/environment, device/OS, case name, timestamp, pass/fail/blocked, expected versus observed balance delta, and a redacted evidence reference. Keep full transaction IDs, customer identifiers and receipts in the approved private provider context. A blocked or unperformed row stays unverified; analytics and a success toast are not financial evidence.
 
+### Uncertain store responses and cross-screen requests — December 19, 2026
+
+Code baseline: `4740ec8f3e869464cc1956a2a51c35c47ef77f57`; [application acceptance](https://github.com/ldavis2700/rmc-classics/actions/runs/50580764903/job/156073191029), [iOS readiness](https://github.com/ldavis2700/rmc-classics/actions/runs/50580764905) and [Android readiness](https://github.com/ldavis2700/rmc-classics/actions/runs/50580764913) passed. This supersedes the older pending hosted-validation note above for the current code, not its unperformed device/provider requirements. The actual-module IAP suite has 30 passing checks (23 top-level tests plus seven subtests) locally; store/network boundaries are synthetic. Documentation-only descendants must cite this code baseline without relabeling its results.
+
+Use the already-authorized isolated signed-device/sandbox scope. Android cases additionally require the existing Play test-track, tester and app-specific provider gates; this checklist does not authorize a purchase or new distribution.
+
+| Case | Required observation; device/provider status remains unverified |
+| --- | --- |
+| Store request rejects without an explicit cancellation flag | Treat payment status as unknown. Show balance/Restore Purchases guidance, never claim either a confirmed charge or a definite non-charge, and dispatch no automatic second purchase. Check private provider transaction evidence before any further purchase. |
+| Switch accounts or log out while that store request is pending, then receive an error | Do not synchronize through the replacement account. Recovery guidance must identify the purchasing account and reconciliation before retry. The mounted UI may discard a stale result; it must not display that result in the replacement account or imply non-charge. |
+| One store request is unresolved; another screen, remount or account switch attempts purchase/restore | Reject the overlapping operation instead of queuing it or opening a second store sheet. Test purchase→purchase, purchase→restore, restore→purchase and restore→restore with isolated delayed-response fixtures. Do not create real duplicate purchases to test dispatch. |
+| Request settles or fails | Release the in-process operation lock. A later explicit recovery remains possible; recovery must not automatically initiate a new purchase. An indefinitely unresolved SDK call keeps store operations blocked; normal gameplay remains available. |
+| Process restart after an uncertain request | The module lock is not durable transaction storage and does not survive restart. Do not infer failure from an unlocked button or missing notice. Reconcile the purchasing account against provider evidence and the authoritative remaining balance before another purchase. |
+| Android consumable configuration | Verify the Android app association/key, exact SKU and non-subscription category, and store-formatted price. Missing/wrong-platform keys must not fall back to iOS. Source mocks prove client selection only; they do not establish a published Play product or successful provider configuration. |
+
+Keep the existing per-case redacted evidence fields above. Mark unsupported failure injection as blocked and retain synthetic coverage separately; never induce failures in production. Neither these checks nor a success toast establishes sales, settlement or a bank deposit.
+
 ## 5. Go-live evidence
 
 Before marking this channel live, retain:
