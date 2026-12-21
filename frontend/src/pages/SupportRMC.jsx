@@ -46,7 +46,11 @@ export default function SupportRMC() {
   useEffect(() => {
     if (window.location.hash !== "#sponsorships") return;
     const frame = window.requestAnimationFrame(() => {
-      document.getElementById("sponsorships")?.scrollIntoView({ behavior: "smooth", block: "start" });
+      const destination = document.getElementById("sponsorships");
+      if (!destination) return;
+      const reducedMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches;
+      destination.focus({ preventScroll: true });
+      destination.scrollIntoView({ behavior: reducedMotion ? "instant" : "smooth", block: "start" });
     });
     return () => window.cancelAnimationFrame(frame);
   }, []);
@@ -86,9 +90,9 @@ export default function SupportRMC() {
       </a>
       <p className="mt-3 text-xs text-[#77749d]">No obligation. Your email opens with a short qualification checklist.</p>
 
-      <section id="sponsorships" className="mt-10 scroll-mt-24 rounded-3xl border border-neon-pink/35 bg-[#16152b] p-6 sm:p-8">
+      <section id="sponsorships" tabIndex={-1} aria-labelledby="sponsorships-heading" className="mt-10 scroll-mt-24 rounded-3xl border border-neon-pink/35 bg-[#16152b] p-6 sm:p-8">
         <p className="font-pixel text-xs text-neon-pink">// FOUNDING SPONSOR</p>
-        <h2 className="mt-2 font-display text-2xl font-black uppercase tracking-tight text-white">
+        <h2 id="sponsorships-heading" className="mt-2 font-display text-2xl font-black uppercase tracking-tight text-white">
           Preview the placement before deciding
         </h2>
         <p className="mt-3 max-w-3xl text-sm leading-relaxed text-[#c9c8e2]">

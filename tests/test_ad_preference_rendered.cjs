@@ -37,3 +37,66 @@ test('support preference remains usable with blocked storage and reports session
   assert.deepEqual(events.map(x=>x[1].preference),['personalized','contextual','personalized']);
  }finally{await act(async()=>root.unmount());container.remove();Object.defineProperty(window,'localStorage',descriptor);window.localStorage.clear();}
 });
+
+function supportPage() {
+ return load('pages/SupportRMC.jsx', {
+  '@/lib/monetization':load('lib/monetization.js'), '@/lib/analytics':{trackEvent:()=>{}},
+  'react-router-dom':{Link:({children})=>React.createElement('span',null,children)},
+  'lucide-react':Object.fromEntries(['Crown','ExternalLink','Mail','ShieldCheck','ShoppingBag'].map(x=>[x,()=>null]))
+ }).default;
+}
+for (const reducedMotion of [true, false, undefined]) {
+ test(`sponsor deep link moves keyboard focus and respects reduced motion (${reducedMotion})`, async()=>{
+  const old={raf:window.requestAnimationFrame,cancel:window.cancelAnimationFrame,media:window.matchMedia,scroll:window.HTMLElement.prototype.scrollIntoView};
+  const pending=new Map(), calls=[];
+  window.history.replaceState(null,'','#sponsorships');
+  window.requestAnimationFrame=callback=>{pending.set(1,callback);return 1;};
+  window.cancelAnimationFrame=id=>pending.delete(id);
+  window.matchMedia=reducedMotion===undefined ? undefined : query=>{
+   assert.equal(query,'(prefers-reduced-motion: reduce)');return {matches:reducedMotion};
+  };
+  window.HTMLElement.prototype.scrollIntoView=function(options){calls.push({node:this,options});};
+  const container=document.createElement('div');document.body.append(container);const root=createRoot(container);
+  try {
+   await act(async()=>root.render(React.createElement(supportPage())));
+   assert.equal(pending.size,1);
+   await act(async()=>pending.get(1)());
+   const target=container.querySelector('#sponsorships');
+   assert.equal(document.activeElement===target,true,'deep link must move focus to the visible destination');
+   assert.equal(target.getAttribute('tabindex'),'-1','destination must not add a regular tab stop');
+   assert.equal(document.getElementById(target.getAttribute('aria-labelledby')).textContent.trim(),'Preview the placement before deciding');
+   assert.equal(calls.length,1);
+   assert.equal(calls[0].node===target,true);
+   assert.deepEqual(calls[0].options,{behavior:reducedMotion?'instant':'smooth',block:'start'});
+  } finally {
+   await act(async()=>root.unmount());container.remove();window.history.replaceState(null,'','/');
+   window.requestAnimationFrame=old.raf;window.cancelAnimationFrame=old.cancel;window.matchMedia=old.media;
+   window.HTMLElement.prototype.scrollIntoView=old.scroll;
+  }
+ });
+}
+test('ordinary support entry leaves focus alone and unmount cancels pending deep-link movement',async()=>{
+ const old={raf:window.requestAnimationFrame,cancel:window.cancelAnimationFrame};
+ const pending=new Map();let requested=0;
+ window.requestAnimationFrame=callback=>{pending.set(++requested,callback);return requested;};
+ window.cancelAnimationFrame=id=>pending.delete(id);
+ const trigger=document.createElement('button');document.body.append(trigger);trigger.focus();
+ const container=document.createElement('div');document.body.append(container);
+ let root=createRoot(container),mounted=true;
+ try {
+  window.history.replaceState(null,'','/');
+  await act(async()=>root.render(React.createElement(supportPage())));
+  assert.equal(requested,0);assert.equal(document.activeElement===trigger,true);
+  await act(async()=>root.unmount());mounted=false;
+  window.history.replaceState(null,'','#sponsorships');
+  root=createRoot(container);mounted=true;
+  await act(async()=>root.render(React.createElement(supportPage())));
+  assert.equal(pending.size,1);
+  await act(async()=>root.unmount());mounted=false;
+  assert.equal(pending.size,0,'unmounted route must cancel pending focus/scroll');
+  assert.equal(document.activeElement===trigger,true);
+ } finally {
+  if(mounted)await act(async()=>root.unmount());container.remove();trigger.remove();
+  window.history.replaceState(null,'','/');window.requestAnimationFrame=old.raf;window.cancelAnimationFrame=old.cancel;
+ }
+});
