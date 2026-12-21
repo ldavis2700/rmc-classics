@@ -20,24 +20,24 @@ export function isNative() {
  * Trigger a haptic tap. Style: "light" | "medium" | "heavy" | "success" | "warning" | "error"
  */
 export async function haptic(style = "light") {
-  if (!isNative()) {
-    // Web fallback - use Vibration API if available (Android Chrome, some iOS PWAs)
-    if (typeof navigator !== "undefined" && navigator.vibrate) {
-      const ms = style === "heavy" ? 25 : style === "medium" ? 15 : 8;
-      navigator.vibrate(ms);
-    }
-    return;
-  }
   try {
+    if (!isNative()) {
+      // Web fallback - use Vibration API if available (Android Chrome, some iOS PWAs)
+      if (typeof navigator !== "undefined" && navigator.vibrate) {
+        const ms = style === "heavy" ? 25 : style === "medium" ? 15 : 8;
+        navigator.vibrate(ms);
+      }
+      return;
+    }
     const { Haptics, ImpactStyle, NotificationType } = await import("@capacitor/haptics");
-    if (style === "success") return Haptics.notification({ type: NotificationType.Success });
-    if (style === "warning") return Haptics.notification({ type: NotificationType.Warning });
-    if (style === "error") return Haptics.notification({ type: NotificationType.Error });
+    if (style === "success") return await Haptics.notification({ type: NotificationType.Success });
+    if (style === "warning") return await Haptics.notification({ type: NotificationType.Warning });
+    if (style === "error") return await Haptics.notification({ type: NotificationType.Error });
     const impact =
       style === "heavy" ? ImpactStyle.Heavy : style === "medium" ? ImpactStyle.Medium : ImpactStyle.Light;
-    return Haptics.impact({ style: impact });
+    return await Haptics.impact({ style: impact });
   } catch {
-    /* plugin missing - no-op */
+    /* Optional feedback: contain plugin rejection and web vibration errors. */
   }
 }
 
