@@ -5,6 +5,13 @@ import { toast } from "sonner";
 import { useAuth } from "@/context/AuthContext";
 
 export default function AccountSettings() {
+  const { user } = useAuth();
+  // A changed account must explicitly enter its own password and confirmation.
+  // Remounting also retires the previous form's pending UI callbacks.
+  return user ? <AccountSettingsForm key={user.id} /> : null;
+}
+
+function AccountSettingsForm() {
   const { user, deleteAccount } = useAuth();
   const navigate = useNavigate();
   const [confirmText, setConfirmText] = useState("");

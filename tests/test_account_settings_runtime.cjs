@@ -1,12 +1,12 @@
 const {test}=require('node:test'), assert=require('node:assert/strict');
 const fs=require('node:fs'),path=require('node:path'),vm=require('node:vm');
 const source=fs.readFileSync(path.join(__dirname,'../frontend/src/pages/AccountSettings.jsx'),'utf8');
-const start=source.indexOf('export default function AccountSettings() {'),end=source.indexOf('\n  return (',start);
+const start=source.indexOf('function AccountSettingsForm() {'),end=source.indexOf('\n  return (',start);
 assert(start>=0&&end>start);
 // Execute actual callbacks with controlled hooks and deferred account transport.
 function harness(){
  const slots=[],effects=[],requests=[],events=[];let cursor=0,ec=0,mounted=true,writes=0,confirm=true;
- const run=vm.runInNewContext('(function(){'+source.slice(start+'export default function AccountSettings() {'.length,end)+';return {onDelete,busy,setConfirmText,setCurrentPassword};})',{
+ const run=vm.runInNewContext('(function(){'+source.slice(start+'function AccountSettingsForm() {'.length,end)+';return {onDelete,busy,setConfirmText,setCurrentPassword};})',{
  useAuth:()=>({user:{id:'fixture'},deleteAccount:password=>new Promise((resolve,reject)=>requests.push({password,resolve,reject}))}),
  useNavigate:()=> (...args)=>events.push(['navigate',...args]),
  toast:{success:msg=>events.push(['success',msg]),error:msg=>events.push(['error',msg])},
