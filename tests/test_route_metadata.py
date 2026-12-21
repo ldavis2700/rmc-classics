@@ -241,7 +241,8 @@ def test_sponsor_inventory_uses_a_truthful_consent_based_inbound_funnel():
     assert 'trackEvent("sponsor_inventory_details_opened"' in SPONSOR_UNIT
     assert 'id="sponsorships"' in SUPPORT_RMC
     assert 'window.location.hash !== "#sponsorships"' in SUPPORT_RMC
-    assert 'document.getElementById("sponsorships")?.scrollIntoView' in SUPPORT_RMC
+    # Focus, reduced motion, scrolling and unmount cancellation are exercised
+    # against the rendered page in test_ad_preference_rendered.cjs.
     assert 'data-testid="founding-sponsor-preview-btn"' in SUPPORT_RMC
     assert 'data-testid="founding-sponsor-copy-email-btn"' in SUPPORT_RMC
     assert 'founding_sponsor_email_copied' in SUPPORT_RMC
