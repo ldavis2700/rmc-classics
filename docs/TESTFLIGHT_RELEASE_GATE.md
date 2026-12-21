@@ -115,6 +115,9 @@ Do not put passwords, tokens or account email addresses in public receipts.
 | Navigate away while pending | If the user leaves Account Settings, a late response must not redirect the new screen or display a stale deletion toast. Confirmed success still invalidates that account's session. |
 | Lost response or timeout | The app says "Unable to confirm account deletion. Reload to check your account before trying again." It must not claim success or automatically repeat deletion. Reopen/reload to check current account state before any new explicitly confirmed attempt. |
 | Recovery and isolation | Revoked credentials clear when the backend rejects the refreshed session; later relaunch does not restore them. A different signed-in account and unrelated account/game/purchase records remain unaffected. |
+| Switch accounts with a filled deletion form | On isolated disposable accounts A and B, fill A's password and DELETE confirmation, then switch to B. Both inputs must be empty, deletion disabled, and B's identity visible. A same-account profile refresh must not clear newly entered current-account values. Never reuse a real user's password or reviewer account. |
+| Switch accounts while deletion is pending | Use an authorized isolated delayed-response fixture. Switch A → B while A's explicitly confirmed deletion is pending, then settle A's request as success, failure and rejection in separate cases. B must receive no stale toast/navigation, credential fields or duplicate deletion dispatch. Independently reconcile A's backend outcome; a suppressed UI callback does not undo an accepted deletion. |
+
 
 Do not induce outages, delay provider traffic or inject failures into production.
 Exercise controlled response loss, server errors and delayed navigation only on
