@@ -218,6 +218,7 @@ jobs:
           path: |
             ${{ runner.temp }}/rmc-recovery-browser.xml
             ${{ runner.temp }}/rmc-persistence.xml
+            ${{ runner.temp }}/rmc-browser-acceptance.progress.json
           if-no-files-found: warn
           retention-days: 7
 

@@ -3,6 +3,7 @@ import importlib.util
 import json
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 import yaml
@@ -41,6 +42,80 @@ class ReceiptTests(unittest.TestCase):
         data = self.complete().finish()
         a.validate(json.loads(self.path.read_text()),self.root,self.env)
         self.assertEqual(len(data['stages']),8)
+    def progress(self):
+        return json.loads(self.path.with_suffix('.progress.json').read_text())
+    def test_progress_records_completed_active_and_pending_stages(self):
+        receipt = a.Acceptance(self.root, self.env)
+        with patch.object(a.subprocess, 'run'):
+            receipt.run(*a.STAGES[0])
+        def observe_running(*args, **kwargs):
+            data = self.progress()
+            self.assertEqual(data['status'], 'running')
+            self.assertEqual([s['status'] for s in data['stages']],
+                             ['passed', 'running'] + ['pending'] * 6)
+            self.assertFalse(self.path.exists())
+            self.assertEqual(data['candidate_commit'], self.env['RMC_CAPTURE_CANDIDATE'])
+            self.assertEqual(data['run_attempt'], '2')
+            with self.assertRaises(ValueError): a.validate(data, self.root, self.env)
+        with patch.object(a.subprocess, 'run', side_effect=observe_running):
+            receipt.run(*a.STAGES[1])
+    def test_hard_process_exit_retains_running_diagnostic_without_acceptance(self):
+        # Exit without unwinding Python: the pre-execution snapshot must survive.
+        command = '''import importlib.util, json, os, sys
+spec = importlib.util.spec_from_file_location('acceptance', sys.argv[1])
+module = importlib.util.module_from_spec(spec); spec.loader.exec_module(module)
+receipt = module.Acceptance(sys.argv[2], json.loads(sys.argv[3]))
+module.subprocess.run = lambda *args, **kwargs: os._exit(23)
+receipt.run(*module.STAGES[0])
+'''
+        result = subprocess.run([sys.executable, '-c', command, str(Path(a.__file__).resolve()),
+                                 str(self.root), json.dumps(self.env)], capture_output=True,
+                                timeout=10)
+        self.assertEqual(result.returncode, 23)
+        data = self.progress()
+        self.assertEqual(data['status'], 'running')
+        self.assertEqual([s['status'] for s in data['stages']], ['running'] + ['pending'] * 7)
+        self.assertFalse(self.path.exists())
+        with self.assertRaises(ValueError): a.validate(data, self.root, self.env)
+    def test_progress_records_bounded_failure_without_exception_content(self):
+        for error, status in ((subprocess.TimeoutExpired(['private-command'], 150), 'timeout'),
+                              (subprocess.CalledProcessError(1, ['private-command']), 'failed'),
+                              (KeyboardInterrupt('private-value'), 'interrupted')):
+            with self.subTest(status=status):
+                receipt = a.Acceptance(self.root, self.env)
+                with patch.object(a.subprocess, 'run', side_effect=error):
+                    with self.assertRaises(type(error)): receipt.run(*a.STAGES[0])
+                data = self.progress()
+                self.assertEqual(data['status'], status)
+                self.assertEqual(data['stages'][0]['status'], status)
+                self.assertGreaterEqual(data['stages'][0]['elapsed_seconds'], 0)
+                self.assertEqual(data['stages'][1]['status'], 'pending')
+                self.assertNotIn('private-', json.dumps(data))
+                self.assertFalse(self.path.exists())
+    def test_progress_replaces_previous_attempt_and_never_validates_as_acceptance(self):
+        self.complete().finish()
+        data = self.progress()
+        self.assertEqual(data['status'], 'completed')
+        self.assertTrue(all(s['status'] == 'passed' for s in data['stages']))
+        with self.assertRaises(ValueError): a.validate(data, self.root, self.env)
+        self.env['GITHUB_RUN_ATTEMPT'] = '3'
+        a.Acceptance(self.root, self.env)
+        data = self.progress()
+        self.assertEqual(data['run_attempt'], '3')
+        self.assertTrue(all(s['status'] == 'pending' for s in data['stages']))
+        self.assertFalse(self.path.exists())
+    def test_progress_marks_incomplete_finish_rejected(self):
+        receipt = a.Acceptance(self.root, self.env)
+        with self.assertRaises(ValueError): receipt.finish()
+        self.assertEqual(self.progress()['status'], 'rejected')
+        self.assertFalse(self.path.exists())
+    def test_workflow_retains_partial_progress_separately_on_failure(self):
+        workflow = Path(__file__).resolve().parents[1] / '.github/workflows/pr-validation.yml'
+        steps = yaml.safe_load(workflow.read_text())['jobs']['validate']['steps']
+        upload = next(s for s in steps if s.get('name') == 'Retain staged recovery browser diagnostics')
+        self.assertEqual(upload['if'], 'always()')
+        self.assertIn('${{ runner.temp }}/rmc-browser-acceptance.progress.json', upload['with']['path'].splitlines())
+        self.assertNotIn('${{ runner.temp }}/rmc-browser-acceptance.json', upload['with']['path'].splitlines())
     def test_ci_requires_receipt_and_identity_before_execution(self):
         for key in ('RMC_BROWSER_ACCEPTANCE', 'RMC_CAPTURE_CANDIDATE',
                     'GITHUB_RUN_ID', 'GITHUB_RUN_ATTEMPT'):

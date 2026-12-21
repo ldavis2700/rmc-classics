@@ -47,6 +47,13 @@ def validate(data, root, env):
         raise ValueError('Browser acceptance incomplete, duplicated, stale, failed or mismatched')
 
 
+def write_atomic(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix('.tmp')
+    temporary.write_text(json.dumps(data, indent=2) + '\n')
+    temporary.replace(path)
+
+
 class Acceptance:
     def __init__(self, root, env):
         self.root, self.env = Path(root), env
@@ -62,22 +69,47 @@ class Acceptance:
         self.failed = False
         self.started_identity = identity(self.root, env)
         self.expected = expected_stages(self.root)
+        self.progress_path = self.path.with_suffix('.progress.json') if self.path else None
+        self.progress_stages = [dict(script=s['script'], timeout_seconds=s['timeout_seconds'],
+                                     source_sha256=s['source_sha256'], status='pending')
+                                for s in self.expected]
+        self.progress('initialized')
+
+    def progress(self, status):
+        # A hard termination may leave "running": its outcome is unknown, not passed.
+        # Never record subprocess output, exception text, credentials or user records.
+        if self.progress_path:
+            write_atomic(self.progress_path, dict(
+                schema=1, scope='isolated-ci-browser-progress-diagnostics',
+                diagnostic_only=True, signed_device_validation=False,
+                production_deployment_verified=False, **self.started_identity,
+                status=status, stages=self.progress_stages))
 
     def run(self, name, timeout):
         index = len(self.stages)
         if self.failed or index >= len(STAGES) or (name, timeout) != STAGES[index]:
             self.failed = True
+            self.progress('rejected')
             raise ValueError('Missing, duplicate, reordered or unexpected browser stage')
         started = time.monotonic()
+        stage = self.progress_stages[index]
+        stage['status'] = 'running'
+        self.progress('running')
         print(f'START: {name}; timeout={timeout}s', flush=True)
         try:
             subprocess.run(['node', 'scripts/' + name], cwd=self.root,
                            env=self.env, check=True, timeout=timeout)
-        except BaseException:
+        except BaseException as error:
             self.failed = True
+            stage['status'] = ('timeout' if isinstance(error, subprocess.TimeoutExpired)
+                               else 'failed' if isinstance(error, Exception) else 'interrupted')
+            stage['elapsed_seconds'] = round(time.monotonic() - started, 3)
+            self.progress(stage['status'])
             raise
         print(f'PASS: {name}; elapsed={time.monotonic() - started:.1f}s', flush=True)
         self.stages.append(self.expected[index])
+        stage.update(status='passed', elapsed_seconds=round(time.monotonic() - started, 3))
+        self.progress('in_progress')
 
     def finish(self):
         if self.failed:
@@ -85,12 +117,15 @@ class Acceptance:
         data = dict(schema=1, scope='isolated-ci-browser-processes',
                     signed_device_validation=False, production_deployment_verified=False,
                     **self.started_identity, stages=self.stages)
-        validate(data, self.root, self.env)
+        try:
+            validate(data, self.root, self.env)
+        except ValueError:
+            self.failed = True
+            self.progress('rejected')
+            raise
         if self.path:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            temporary = self.path.with_suffix('.tmp')
-            temporary.write_text(json.dumps(data, indent=2) + '\n')
-            temporary.replace(self.path)
+            write_atomic(self.path, data)
+        self.progress('completed')
         print('PASS: all eight required browser stages completed; acceptance receipt validated', flush=True)
         return data
 
