@@ -2,6 +2,7 @@ const {test}=require('node:test'),assert=require('node:assert/strict'),fs=requir
 const deps=Module.createRequire(path.resolve(__dirname,'../frontend/package.json'));
 const dom=new (deps('jsdom').JSDOM)('<body></body>',{url:'https://example.test'});
 global.window=dom.window;global.document=dom.window.document;global.IS_REACT_ACT_ENVIRONMENT=true;
+Object.defineProperty(global,'navigator',{configurable:true,value:dom.window.navigator});
 const React=deps('react'),{act}=React,{createRoot}=deps('react-dom/client');
 function load(relative,imports={}){
  const file=path.resolve(__dirname,'../frontend/src',relative);
