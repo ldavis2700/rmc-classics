@@ -39,14 +39,31 @@ export function getActiveCampaign(config = MONETIZATION) {
 
 const AD_PREFERENCE_KEY = "rmc_ad_preference_v1";
 
+// Retain an explicit choice for this tab if browser persistence is unavailable.
+let sessionAdPreference = null;
+
 export function getAdPreference() {
   if (typeof window === "undefined") return "contextual";
-  return window.localStorage.getItem(AD_PREFERENCE_KEY) || "contextual";
+  if (sessionAdPreference !== null) return sessionAdPreference;
+  try {
+    return window.localStorage.getItem(AD_PREFERENCE_KEY) === "personalized" ? "personalized" : "contextual";
+  } catch {
+    return "contextual";
+  }
 }
 
+/** Returns whether the choice was persisted, rather than only retained for this tab. */
 export function setAdPreference(preference) {
-  if (typeof window === "undefined") return;
-  window.localStorage.setItem(AD_PREFERENCE_KEY, preference === "personalized" ? "personalized" : "contextual");
+  if (typeof window === "undefined") return false;
+  const normalized = preference === "personalized" ? "personalized" : "contextual";
+  try {
+    window.localStorage.setItem(AD_PREFERENCE_KEY, normalized);
+    sessionAdPreference = null;
+    return true;
+  } catch {
+    sessionAdPreference = normalized;
+    return false;
+  }
 }
 
 export const REVENUE_CHANNELS = [

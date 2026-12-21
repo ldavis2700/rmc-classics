@@ -41,6 +41,7 @@ function sponsorPreviewLink() {
 export default function SupportRMC() {
   const [preference, setPreference] = useState(getAdPreference());
   const [copyStatus, setCopyStatus] = useState("");
+  const [preferenceStatus, setPreferenceStatus] = useState("");
 
   useEffect(() => {
     if (window.location.hash !== "#sponsorships") return;
@@ -51,8 +52,9 @@ export default function SupportRMC() {
   }, []);
 
   const updatePreference = (value) => {
-    setAdPreference(value);
+    const persisted = setAdPreference(value);
     setPreference(value);
+    setPreferenceStatus(persisted ? "Preference saved." : "Preference applies to this tab only. Browser storage is unavailable.");
     trackEvent("ad_preference_updated", { preference: value });
   };
 
@@ -199,12 +201,13 @@ export default function SupportRMC() {
             </p>
           </div>
         </div>
-        <div className="mt-5 flex flex-wrap gap-3" role="group" aria-label="Advertising preference">
+        <div className="mt-5 flex flex-wrap gap-3" role="group" aria-label="Advertising preference" aria-describedby="ad-preference-status">
           {["contextual", "personalized"].map((value) => (
             <button
               key={value}
               type="button"
               onClick={() => updatePreference(value)}
+              aria-pressed={preference === value}
               className={`rounded-full border px-5 py-2.5 text-xs font-black uppercase tracking-widest ${
                 preference === value
                   ? "border-neon-cyan/50 bg-neon-cyan/10 text-neon-cyan"
@@ -215,6 +218,7 @@ export default function SupportRMC() {
             </button>
           ))}
         </div>
+        <p id="ad-preference-status" className="mt-3 text-xs text-[#a3a1c6]" role="status" aria-live="polite">{preferenceStatus}</p>
       </section>
 
     </div>

@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 
 const source = await readFile(new URL("../frontend/src/lib/monetization.js", import.meta.url), "utf8");
-const { getActiveCampaign } = await import("data:text/javascript;base64," + Buffer.from(source).toString("base64"));
+const { getActiveCampaign, getAdPreference, setAdPreference } = await import("data:text/javascript;base64," + Buffer.from(source).toString("base64"));
 const sponsor = { sponsorEnabled: true, sponsorName: " Example ", sponsorUrl: " https://example.com/offer?ref=rmc#details ", sponsorCopy: "Example offer" };
 const affiliate = { affiliateEnabled: true, affiliateName: "Partner", affiliateUrl: "https://partner.example/offer" };
 
@@ -53,4 +53,40 @@ for (const value of [undefined, "", " ", "/interest", "//example.com", "http://e
 test("pilot accepts and normalizes a valid HTTPS override, retaining path/query/fragment", async () => {
   assert.equal(await withPilotOverride(" HTTPS://PILOT.EXAMPLE/interest?campaign=rmc#join "), "https://pilot.example/interest?campaign=rmc#join");
   assert.equal(await withPilotOverride(defaultPilot), defaultPilot);
+});
+
+test("advertising preference handles unavailable storage and preserves explicit session choices", () => {
+  const previousWindow = globalThis.window;
+  try {
+    delete globalThis.window;
+    assert.equal(getAdPreference(), "contextual");
+    globalThis.window = { get localStorage() { throw new Error("blocked"); } };
+    assert.equal(getAdPreference(), "contextual");
+    assert.equal(setAdPreference("personalized"), false);
+    assert.equal(getAdPreference(), "personalized");
+    assert.equal(setAdPreference("contextual"), false);
+    assert.equal(getAdPreference(), "contextual");
+    let saved = "personalized";
+    globalThis.window = { localStorage: { getItem: () => saved, setItem: (_key, value) => { saved = value; } } };
+    assert.equal(setAdPreference("contextual"), true);
+    assert.equal(saved, "contextual");
+    for (const value of [null, "", "unknown", "PERSONALIZED", "true"]) {
+      saved = value;
+      assert.equal(getAdPreference(), "contextual");
+    }
+    saved = "personalized";
+    assert.equal(getAdPreference(), "personalized");
+    window.localStorage.setItem = () => { throw new Error("quota"); };
+    assert.equal(setAdPreference("contextual"), false);
+    assert.equal(getAdPreference(), "contextual");
+    assert.equal(saved, "personalized", "failed opt-out persistence must not be reported as saved");
+    window.localStorage.setItem = (_key, value) => { saved = value; };
+    assert.equal(setAdPreference("invalid"), true);
+    assert.equal(saved, "contextual");
+    window.localStorage.getItem = () => { throw new Error("blocked read"); };
+    assert.equal(getAdPreference(), "contextual");
+  } finally {
+    if (previousWindow === undefined) delete globalThis.window;
+    else globalThis.window = previousWindow;
+  }
 });
