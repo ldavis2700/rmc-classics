@@ -41,18 +41,24 @@ function sponsorPreviewLink() {
 export default function SupportRMC() {
   const [preference, setPreference] = useState(getAdPreference());
   const [copyStatus, setCopyStatus] = useState("");
+  const [preferenceStatus, setPreferenceStatus] = useState("");
 
   useEffect(() => {
     if (window.location.hash !== "#sponsorships") return;
     const frame = window.requestAnimationFrame(() => {
-      document.getElementById("sponsorships")?.scrollIntoView({ behavior: "smooth", block: "start" });
+      const destination = document.getElementById("sponsorships");
+      if (!destination) return;
+      const reducedMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches;
+      destination.focus({ preventScroll: true });
+      destination.scrollIntoView({ behavior: reducedMotion ? "instant" : "smooth", block: "start" });
     });
     return () => window.cancelAnimationFrame(frame);
   }, []);
 
   const updatePreference = (value) => {
-    setAdPreference(value);
+    const persisted = setAdPreference(value);
     setPreference(value);
+    setPreferenceStatus(persisted ? "Preference saved." : "Preference applies to this tab only. Browser storage is unavailable.");
     trackEvent("ad_preference_updated", { preference: value });
   };
 
@@ -84,9 +90,9 @@ export default function SupportRMC() {
       </a>
       <p className="mt-3 text-xs text-[#77749d]">No obligation. Your email opens with a short qualification checklist.</p>
 
-      <section id="sponsorships" className="mt-10 scroll-mt-24 rounded-3xl border border-neon-pink/35 bg-[#16152b] p-6 sm:p-8">
+      <section id="sponsorships" tabIndex={-1} aria-labelledby="sponsorships-heading" className="mt-10 scroll-mt-24 rounded-3xl border border-neon-pink/35 bg-[#16152b] p-6 sm:p-8">
         <p className="font-pixel text-xs text-neon-pink">// FOUNDING SPONSOR</p>
-        <h2 className="mt-2 font-display text-2xl font-black uppercase tracking-tight text-white">
+        <h2 id="sponsorships-heading" className="mt-2 font-display text-2xl font-black uppercase tracking-tight text-white">
           Preview the placement before deciding
         </h2>
         <p className="mt-3 max-w-3xl text-sm leading-relaxed text-[#c9c8e2]">
@@ -109,7 +115,7 @@ export default function SupportRMC() {
           {[
             ["Contextual by default", "Placement is based on the RMC CLASSICS experience—not sensitive traits or cross-app tracking."],
             ["Reviewed before launch", "Creative and destination links require approval. No campaign activates from this inquiry."],
-            ["Truthful measurement", "We can report first-party placement activity, but we do not promise traffic, clicks, conversions, or revenue."],
+            ["Truthful measurement", "Where measurement is available, reports cover first-party placement activity. We do not promise traffic, clicks, conversions, or revenue."],
           ].map(([title, detail]) => (
             <article key={title} className="rounded-2xl border border-white/10 bg-white/5 p-5">
               <h3 className="font-display text-base font-black uppercase text-white">{title}</h3>
@@ -164,7 +170,7 @@ export default function SupportRMC() {
                 onClick={() => trackEvent("freeze_pack_store_clicked", { placement: "support_rmc" })}
                 className="mt-4 inline-flex items-center gap-2 text-xs font-black uppercase tracking-widest text-neon-cyan"
               >
-                <ShoppingBag className="h-3.5 w-3.5" /> Open the iOS store
+                <ShoppingBag className="h-3.5 w-3.5" /> Check availability in Profile
               </Link>
             ) : channel.action === "founding_pilot" ? (
               <a
@@ -199,12 +205,13 @@ export default function SupportRMC() {
             </p>
           </div>
         </div>
-        <div className="mt-5 flex flex-wrap gap-3" role="group" aria-label="Advertising preference">
+        <div className="mt-5 flex flex-wrap gap-3" role="group" aria-label="Advertising preference" aria-describedby="ad-preference-status">
           {["contextual", "personalized"].map((value) => (
             <button
               key={value}
               type="button"
               onClick={() => updatePreference(value)}
+              aria-pressed={preference === value}
               className={`rounded-full border px-5 py-2.5 text-xs font-black uppercase tracking-widest ${
                 preference === value
                   ? "border-neon-cyan/50 bg-neon-cyan/10 text-neon-cyan"
@@ -215,6 +222,7 @@ export default function SupportRMC() {
             </button>
           ))}
         </div>
+        <p id="ad-preference-status" className="mt-3 text-xs text-[#a3a1c6]" role="status" aria-live="polite">{preferenceStatus}</p>
       </section>
 
     </div>

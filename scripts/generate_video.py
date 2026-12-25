@@ -1,61 +1,49 @@
-"""Record a ~20 second App Preview video (1080x1920, portrait) walking through key screens.
+"""Record guest browser-reference footage; never signed-device or Apple evidence.
 
-Apple App Preview requirements:
-  Format: .mov (H.264/HEVC) or .mp4
-  Resolution: 1080x1920 (portrait) for iPhone 6.5"/6.7"
-  Duration: 15-30 seconds
-  No black bars, native mobile UI look
-
-Pipeline:
-  1. Playwright records webm at 1080x1920 while driving the app
-  2. ffmpeg trims to 20s and re-encodes to H.264 mp4 (App-Store-uploadable)
-
-Output: /app/frontend/appstore-assets/app-preview.mp4
-Usage:  python3 scripts/generate_video.py
+Set VIDEO_BASE_URL to an authorized test origin and VIDEO_OUT_DIR to a new
+output directory. No account credentials are used. Failures produce no completion
+receipt. Inspect every scene and verify store requirements separately.
 """
 from __future__ import annotations
 import os
+import hashlib
+import json
+from urllib.parse import urlsplit
 import shutil
 import subprocess
 from pathlib import Path
 
-from playwright.sync_api import sync_playwright
-
-BASE_URL = os.environ.get(
-    "SCREENSHOT_BASE_URL",
-    "https://childhood-games-5.preview.emergentagent.com",
-)
-OUT_DIR = Path("/app/frontend/appstore-assets")
-TMP_DIR = OUT_DIR / "_video_tmp"
-FINAL_MP4 = OUT_DIR / "app-preview.mp4"
-
-LOGIN_EMAIL = "admin@rmc.com"
-LOGIN_PASSWORD = "admin123"
-
-# iPhone-scale CSS viewport; ffmpeg will upscale to 1080x1920 at the end.
+BASE_URL = OUT_DIR = TMP_DIR = FINAL_MP4 = None
 CSS_W, CSS_H = 390, 844
 
 
-def login(page):
-    page.goto(f"{BASE_URL}/login", wait_until="domcontentloaded")
-    page.wait_for_timeout(400)
-    try:
-        for sel in ["input[type='email']", "[data-testid='login-email']"]:
-            if page.locator(sel).count():
-                page.locator(sel).fill(LOGIN_EMAIL)
-                break
-        for sel in ["input[type='password']", "[data-testid='login-password']"]:
-            if page.locator(sel).count():
-                page.locator(sel).fill(LOGIN_PASSWORD)
-                break
-        for sel in ["[data-testid='login-submit']", "button[type='submit']"]:
-            if page.locator(sel).count():
-                page.locator(sel).first.click()
-                break
-        page.wait_for_url(f"{BASE_URL}/", timeout=5000)
-        page.wait_for_timeout(400)
-    except Exception as e:
-        print(f"login skipped: {e}")
+def configure(env):
+    global BASE_URL, OUT_DIR, TMP_DIR, FINAL_MP4
+    if any(not env.get(k, "").strip() for k in ("VIDEO_BASE_URL", "VIDEO_OUT_DIR")):
+        raise ValueError("Set VIDEO_BASE_URL and VIDEO_OUT_DIR explicitly.")
+    url = env["VIDEO_BASE_URL"].rstrip("/")
+    parsed = urlsplit(url)
+    if (parsed.scheme not in ("https", "http") or not parsed.hostname
+            or parsed.username or parsed.password or parsed.query or parsed.fragment
+            or parsed.path or
+            (parsed.scheme == "http" and parsed.hostname not in ("localhost", "127.0.0.1", "::1"))):
+        raise ValueError("Use an HTTPS origin, or HTTP localhost, without credentials or paths.")
+    out = Path(env["VIDEO_OUT_DIR"])
+    if out.exists():
+        raise ValueError("Choose a new output directory; existing footage is never overwritten.")
+    BASE_URL, OUT_DIR = url, out
+    TMP_DIR, FINAL_MP4 = out / "_video_tmp", out / "browser-reference.mp4"
+
+
+def navigate(page, path, selector):
+    target = f"{BASE_URL}{path}"
+    response = page.goto(target, wait_until="domcontentloaded", timeout=20000)
+    expected, actual = urlsplit(target), urlsplit(page.url)
+    if (response is None or not response.ok
+            or (actual.scheme, actual.netloc, actual.path) !=
+               (expected.scheme, expected.netloc, expected.path)):
+        raise RuntimeError("Video navigation did not reach the expected origin and route")
+    page.wait_for_selector(selector, timeout=5000)
 
 
 def scroll_slow(page, distance=400, ms=1500):
@@ -67,14 +55,14 @@ def scroll_slow(page, distance=400, ms=1500):
 
 
 def record():
-    OUT_DIR.mkdir(parents=True, exist_ok=True)
-    if TMP_DIR.exists():
-        shutil.rmtree(TMP_DIR)
-    TMP_DIR.mkdir(parents=True)
+    configure(os.environ)
+    OUT_DIR.mkdir(parents=True, exist_ok=False)
+    TMP_DIR.mkdir()
+    from playwright.sync_api import sync_playwright
 
     with sync_playwright() as p:
         browser = p.chromium.launch(
-            executable_path="/usr/bin/google-chrome",
+            executable_path=shutil.which("google-chrome") or shutil.which("chromium"),
             headless=True,
         )
         context = browser.new_context(
@@ -97,43 +85,37 @@ def record():
         # === Video timeline — Tumble Tower is the hero moment, early in the reel ===
 
         # Scene 1: HERO (2s)
-        page.goto(f"{BASE_URL}/", wait_until="domcontentloaded")
+        navigate(page, '/', "[data-testid='hero-tag']")
         page.wait_for_timeout(2000)
 
         # Scene 2: TUMBLE TOWER — physics collapse hero moment (7s)
-        page.goto(f"{BASE_URL}/play/jenga", wait_until="domcontentloaded")
+        navigate(page, '/play/jenga', "[data-testid='jenga-canvas']")
         page.wait_for_timeout(2000)  # tower renders + settles
-        try:
-            canvas = page.locator("[data-testid='jenga-canvas']")
-            box = canvas.bounding_box()
-            if box:
-                # Tap a lower block (will cause a dramatic collapse)
-                page.mouse.click(box["x"] + box["width"] * 0.5, box["y"] + box["height"] * 0.78)
-                page.wait_for_timeout(700)
-                page.locator("[data-testid='jenga-pull-btn']").click()
-                page.wait_for_timeout(3500)  # let physics play out + TIMBER overlay
-            else:
-                page.wait_for_timeout(4000)
-        except Exception as e:
-            print(f"  jenga scene interaction skipped: {e}")
-            page.wait_for_timeout(4000)
+        canvas = page.locator("[data-testid='jenga-canvas']")
+        box = canvas.bounding_box()
+        if not box:
+            raise RuntimeError("Tumble Tower canvas is not visible")
+        page.mouse.click(box["x"] + box["width"] * 0.5, box["y"] + box["height"] * 0.78)
+        page.wait_for_timeout(700)
+        page.locator("[data-testid='jenga-pull-btn']").click()
+        page.wait_for_timeout(3500)
 
         # Scene 3: LIBRARY brief scroll (2.5s)
-        page.goto(f"{BASE_URL}/library", wait_until="domcontentloaded")
+        navigate(page, '/library', "[data-testid='game-card-chess']")
         page.wait_for_timeout(700)
         scroll_slow(page, distance=350, ms=1200)
         page.wait_for_timeout(200)
 
         # Scene 4: CHESS (2s)
-        page.goto(f"{BASE_URL}/play/chess", wait_until="domcontentloaded")
+        navigate(page, '/play/chess', "[data-testid='chess-board']")
         page.wait_for_timeout(2000)
 
         # Scene 5: MEMORY MATCH (2s)
-        page.goto(f"{BASE_URL}/play/memory", wait_until="domcontentloaded")
+        navigate(page, '/play/memory', "[data-testid='memory-board']")
         page.wait_for_timeout(2000)
 
         # Scene 6: LEADERBOARD (2s)
-        page.goto(f"{BASE_URL}/leaderboard", wait_until="domcontentloaded")
+        navigate(page, '/leaderboard', "[data-testid='leaderboard-list']")
         page.wait_for_timeout(2000)
 
         context.close()
@@ -141,21 +123,21 @@ def record():
 
     # Find the recorded webm
     webms = list(TMP_DIR.glob("*.webm"))
-    if not webms:
-        raise RuntimeError("No webm recording produced")
+    if len(webms) != 1:
+        raise RuntimeError("Expected exactly one webm recording")
     raw = webms[0]
     print(f"Raw recording: {raw} ({raw.stat().st_size / 1024 / 1024:.1f} MB)")
 
     # Trim first 1s (about:blank flash) + take next 20s, re-encode to H.264 mp4
     cmd = [
-        "ffmpeg", "-y",
+        "ffmpeg", "-n",
         "-ss", "1",
         "-i", str(raw),
         "-t", "20",             # 20-second clip
         "-c:v", "libx264",
         "-preset", "medium",
         "-crf", "22",
-        "-pix_fmt", "yuv420p",  # App Store compatible
+        "-pix_fmt", "yuv420p",  # Standard playback format
         "-vf", "scale=-2:1920:flags=lanczos,pad=1080:1920:(ow-iw)/2:0:black,setsar=1",
         "-r", "30",             # 30 fps
         "-movflags", "+faststart",
@@ -163,17 +145,29 @@ def record():
         str(FINAL_MP4),
     ]
     print(f"\n$ {' '.join(cmd)}")
-    result = subprocess.run(cmd, capture_output=True, text=True)
+    result = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
     if result.returncode != 0:
         print("FFMPEG STDERR:", result.stderr[-1500:])
         raise RuntimeError("ffmpeg failed")
 
+    if not FINAL_MP4.is_file() or FINAL_MP4.stat().st_size == 0:
+        raise RuntimeError("ffmpeg produced no usable output")
     shutil.rmtree(TMP_DIR, ignore_errors=True)
     size_mb = FINAL_MP4.stat().st_size / 1024 / 1024
-    print(f"\nApp Preview video: {FINAL_MP4} ({size_mb:.1f} MB)")
-    print("Duration: 20s · Resolution: 1080x1920 · H.264 · yuv420p · 30fps · Silent")
-    print("Upload directly to App Store Connect → App Previews (iPhone 6.5\"/6.7\")")
+    print(f"\nBrowser reference video: {FINAL_MP4} ({size_mb:.1f} MB)")
+    print("Encoding target: 20s · 1080x1920 · H.264 · 30fps · Silent; inspect output separately")
+    (OUT_DIR / "capture-receipt.json").write_text(json.dumps({
+        "capture_type": "chromium_guest_browser_reference",
+        "base_url": BASE_URL,
+        "signed_device_verified": False,
+        "production_deployment_verified": False,
+        "resubmission_ready": False,
+        "files_sha256": {FINAL_MP4.name: hashlib.sha256(FINAL_MP4.read_bytes()).hexdigest()},
+        "limitations": "Trimmed, scaled and padded browser footage; manually inspect all scenes. Not Apple upload acceptance.",
+    }, indent=2) + "\n")
+    print("Browser reference only; not signed-device evidence or verified Apple upload media.")
 
 
 if __name__ == "__main__":
     record()
+
