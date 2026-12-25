@@ -357,3 +357,37 @@ answers and reviewer-visible release behavior. Record the app/version, feature
 evidence, current answers and any proposed correction in HAE-12 before saving.
 Do not infer either answer from generic messaging, AI usage or a game category.
 No questionnaire answer has been verified or changed by this source update.
+
+## First consumable and refund acceptance — December 25, 2026
+
+Before activating paid Streak Freeze credits or treating a sandbox result as release
+evidence, verify the app-specific Apple server-notification destination and
+RevenueCat In-App Purchase Key configuration through their authenticated
+provider views. Record only configuration presence, destination identity, and
+redacted evidence; never copy or export private keys. Confirm whether
+`rmc.freeze.pack5` is the first consumable of its IAP type. If it is, include
+that IAP with a new app version for App Review, following
+[Apple's first-IAP submission requirement](https://developer.apple.com/help/app-store-connect/manage-submissions-to-app-review/submit-an-in-app-purchase/).
+
+Run the existing sandbox-only acceptance procedure on an isolated test account
+and exact candidate/backend pair. It must demonstrate:
+
+1. One valid five-credit purchase grants exactly five credits.
+2. Duplicate notifications, retries and replay do not grant duplicate credits.
+3. Remaining credits stay associated with the same account after reinstall and
+   sign-in on another device.
+4. An approved sandbox refund/revocation is reconciled according to the
+   documented balance policy; replaying that event is idempotent.
+5. Gross purchases, refunds, processor/platform fees, pending proceeds, settled
+   payouts and confirmed bank receipts are recorded separately.
+
+Before paid activation, document the refund/revocation behavior for already-spent
+credits, including whether the balance may become negative and how subsequent
+purchases or play are handled. This is a product/accounting policy decision;
+do not invent it from provider defaults. If the behavior cannot be established
+without an owner decision, keep paid activation disabled and surface that one
+decision with the verified alternatives.
+
+Do not make production purchases/refunds, change provider notification or key
+settings, or treat sandbox events as revenue. A green CI job or successful
+unsigned archive does not satisfy any item above.
