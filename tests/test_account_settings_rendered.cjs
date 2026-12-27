@@ -58,3 +58,25 @@ for(const outcome of ['success','failure','reject']) test('SPA route exit ignore
   assert.equal(container.textContent,'');
  }finally{await act(async()=>root.unmount());container.remove();}
 });
+
+
+test('rapid duplicate delete clicks dispatch only one request while pending',async()=>{
+ user={id:'double-click',email:'double-click@example.invalid'};requests=[];events=[];window.confirm=()=>true;
+ const container=document.createElement('div');document.body.append(container);const root=createRoot(container);
+ try{
+  await act(async()=>root.render(React.createElement(Settings)));
+  await act(async()=>{
+   fill(container.querySelector('[data-testid="delete-account-password-input"]'),'synthetic-password');
+   fill(container.querySelector('[data-testid="delete-account-confirm-input"]'),'DELETE');
+  });
+  const button=container.querySelector('[data-testid="delete-account-button']);
+  await act(async()=>{button.click();button.click();});
+  assert.equal(requests.length,1);
+  assert.equal(requests[0].password,'synthetic-password');
+  assert.equal(button.disabled,true);
+  assert.deepEqual(events,[]);
+  await act(async()=>requests[0].resolve({ok:false,error:'synthetic retryable failure'}));
+  assert.equal(container.querySelector('[data-testid="delete-account-button']).disabled,false);
+  assert.deepEqual(events,['error']);
+ }finally{await act(async()=>root.unmount());container.remove();}
+});
