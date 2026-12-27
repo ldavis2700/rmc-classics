@@ -82,3 +82,23 @@ App Store Connect's private fields. Do not reuse the removed legacy passwords.
 This document neither submits an app nor authorizes submission. Keep the draft
 release gates until native compilation, signing, production acceptance and device
 receipts support the candidate. Apple approval is a later, separate result.
+
+
+## Apple forward-compatibility and age-rating gate — checked December 26, 2026
+
+This section supplements the candidate-specific gates above; it is not an App Store Connect attestation.
+
+### Required age-rating declarations
+
+Apple requires every app to answer the **Shared Location** and **Dating and Relationships** content-descriptor questions by **January 12, 2027**, and requires the answers when submitting an app update or changing the age-rating questionnaire. Determine each answer from the actual RMC feature set and reviewer-visible behavior. Do not infer Shared Location from ordinary game invitations, nor Dating and Relationships from generic messaging or AI. Verify the answers in the authenticated RMC App Store Connect record before saving; do not guess or change the rating without evidence.
+
+### April 2027 upload requirements
+
+For any App Store Connect upload starting April 2027, the iOS candidate must be built with the **iOS 27 SDK or later** and target **iOS 15 or later**. The exact uploaded `.app` must also contain at least one launch-screen configuration key in `Info.plist`: `UILaunchStoryboardName`, `UILaunchStoryboards`, `UILaunchScreen`, or `UILaunchScreens`. An iOS 27 SDK upload without one is rejected with ITMS-90870.
+
+Before an April-or-later submission, use an authorized, already-budgeted Xcode 27+ archive preflight with upload disabled. Inspect the actual archive's SDK, `MinimumOSVersion`, and launch-screen plist key/storyboard payload; then run signed-device acceptance on that same candidate. The December 8, 2026 unsigned archive receipt (iOS 15.0, iOS SDK 26.5, `UILaunchStoryboardName`, storyboard resource present) is historical evidence only and does not satisfy the future SDK requirement or prove the current candidate. Do not change the toolchain, launch a paid build, upload, or alter App Store Connect settings without the applicable authorization.
+
+Official Apple references checked December 26, 2026:
+- https://developer.apple.com/help/app-store-connect/release-notes/ (November 19 age-rating update; January 12, 2027 deadline)
+- https://developer.apple.com/app-store/submitting/ (April 2027 SDK and deployment-target requirements)
+- https://developer.apple.com/documentation/technotes/tn3208-preparing-your-apps-launch-screen-to-meet-app-store-requirements (iOS 27 launch-screen validation)
