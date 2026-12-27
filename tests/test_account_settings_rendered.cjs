@@ -69,14 +69,14 @@ test('rapid duplicate delete clicks dispatch only one request while pending',asy
    fill(container.querySelector('[data-testid="delete-account-password-input"]'),'synthetic-password');
    fill(container.querySelector('[data-testid="delete-account-confirm-input"]'),'DELETE');
   });
-  const button=container.querySelector('[data-testid="delete-account-button']);
+  const button=container.querySelector('[data-testid="delete-account-button"]');
   await act(async()=>{button.click();button.click();});
   assert.equal(requests.length,1);
   assert.equal(requests[0].password,'synthetic-password');
   assert.equal(button.disabled,true);
   assert.deepEqual(events,[]);
   await act(async()=>requests[0].resolve({ok:false,error:'synthetic retryable failure'}));
-  assert.equal(container.querySelector('[data-testid="delete-account-button']).disabled,false);
+  assert.equal(container.querySelector('[data-testid="delete-account-button"]').disabled,false);
   assert.deepEqual(events,['error']);
  }finally{await act(async()=>root.unmount());container.remove();}
 });
