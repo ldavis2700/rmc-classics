@@ -52,6 +52,38 @@ All items below must pass on the same 40-character commit SHA:
 
 The readiness result proves source/build viability only. It is not the signed candidate.
 
+## February 15, 2027 Google Play quality requirements
+
+Google's December 9, 2026 product-requirements announcement sets February 15, 2027
+enforcement for both memory usage and DEX optimization. Read the live
+[Memory Usage Optimization requirements](https://support.google.com/googleplay/android-developer/answer/18852573)
+before each release because the thresholds and reporting guidance may change.
+
+- **Memory:** verify Android vitals daily P90 Anonymous RSS + Swap by physical-RAM
+  tier and app state (foreground, user-perceived service, background and cached),
+  plus bitmap P90 for user-perceived service, background and cached states. Google
+  evaluates a rolling 7-day window. The official table distinguishes app and game
+  thresholds; mobile and tablet devices are in scope. Local profiler/emulator
+  results are useful diagnostics only and must never be described as Play vitals.
+- **DEX:** use the category actually selected for this listing in Play Console.
+  Apps with more than 10 MB DEX and games with more than 50 MB DEX must reach at
+  least 25% in each applicable optimization, shrinking and obfuscation metric.
+  Only metrics available for the bundle are evaluated. Do not alter category to
+  evade a threshold; Google says category must accurately reflect core function.
+- **RMC evidence:** the independently inspected unsigned readiness AAB for prior
+  candidate `667559b36b25345750e90764d4452b749ee34ee1` contained 16,651,392
+  uncompressed DEX bytes. If Play classifies RMC as an app, that measurement is
+  above the 10 MB trigger; if it classifies RMC as a game, it is below the 50 MB
+  trigger. The authenticated Play category, uploaded-bundle App Bundle Explorer
+  metrics and Android vitals are not available in this repository pass, so
+  applicability/compliance remains **unverified**. This prior unsigned artifact
+  is not a Play upload and does not establish compliance for a later signed AAB.
+
+Before public rollout, retain the Play category, uploaded bundle/version identity,
+App Bundle Explorer DEX/optimization values, and Android vitals P90 evidence.
+Do not infer them from the unsigned CI artifact or local device profiling.
+
+
 ## Signed candidate gate
 
 Build the signed release AAB from the already-validated exact commit using the owner-controlled upload key. The build must fail closed if purchases/restores are enabled and `REACT_APP_REVENUECAT_ANDROID_KEY` is absent or does not begin with `goog_`. Never substitute `REACT_APP_REVENUECAT_IOS_KEY` or an `appl_` key. Run the repository gate in the same environment immediately before the frontend build:
