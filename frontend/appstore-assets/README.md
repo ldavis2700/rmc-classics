@@ -35,6 +35,28 @@ reusing artwork; this audit does not claim the old pixels contain a given count.
   32 such PNGs; HAE-12 receipt e176dbc2-505c-4911-ab2b-39a3a8f6bf72 records
   independent hash/dimension checks, not signed-device acceptance.
 
+## Current Apple screenshot requirements — checked December 26, 2026
+
+Apple's current [App Store Connect screenshot specifications](https://developer.apple.com/help/app-store-connect/reference/app-information/screenshot-specifications)
+require at least one iPhone screenshot for the Dynamic Island medium display
+(accepted portrait sizes include 1179 × 2556 and 1206 × 2622). If the app
+supports iPadOS, at least one screenshot for the iPad 13-inch display is also
+required. Follow Apple's live specification for the exact accepted sizes and
+orientation; do not infer compatibility from legacy asset folder names.
+
+Forward compatibility: starting in April 2027, an app using the iOS 27.1 SDK
+or later must include iPhone Duo screenshots. Apple's current specification
+lists separate outer- and inner-display dimensions. Capture those from the
+actual supported device or simulator on the exact release candidate; do not
+mock up, stretch or relabel existing phone/tablet images as iPhone Duo captures.
+
+For every required size, retain the original image, dimensions, capture
+timestamp, device/simulator and OS, candidate commit, version/build, and
+matching backend deployment. Review all captures for truthful gameplay,
+current game count, complete visible controls, and private table codes or
+personal information. These requirements are a release checklist, not proof
+that any current RMC screenshot already meets them.
+
 ## Release evidence still required
 
 Use the exact signed release candidate and verified compatible backend. Retain
