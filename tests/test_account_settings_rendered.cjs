@@ -34,3 +34,27 @@ for(const outcome of ['success','failure','reject']) test('account switch clears
   assert.equal(input('password').value,'new-synthetic-password');assert.equal(container.querySelector('button').disabled,false);
  }finally{await act(async()=>root.unmount());container.remove();}
 });
+
+
+for(const outcome of ['success','failure','reject']) test('SPA route exit ignores late account deletion '+outcome,async()=>{
+ user={id:'route-exit',email:'route-exit@example.invalid'};requests=[];events=[];window.confirm=()=>true;
+ const container=document.createElement('div');document.body.append(container);const root=createRoot(container);
+ try{
+  await act(async()=>root.render(React.createElement(Settings)));
+  await act(async()=>{
+   fill(container.querySelector('[data-testid="delete-account-password-input"]'),'synthetic-password');
+   fill(container.querySelector('[data-testid="delete-account-confirm-input"]'),'DELETE');
+  });
+  await act(async()=>container.querySelector('[data-testid="delete-account-button"]').click());
+  assert.equal(requests.length,1);
+  // A React Router navigation away unmounts the page while the server request is pending.
+  await act(async()=>root.render(null));
+  await act(async()=>{
+   if(outcome==='reject')requests[0].reject(Error('synthetic offline'));
+   else requests[0].resolve({ok:outcome==='success',error:'synthetic failure'});
+   await Promise.resolve();
+  });
+  assert.deepEqual(events,[]);
+  assert.equal(container.textContent,'');
+ }finally{await act(async()=>root.unmount());container.remove();}
+});
