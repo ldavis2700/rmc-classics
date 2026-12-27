@@ -44,11 +44,19 @@ supports iPadOS, at least one screenshot for the iPad 13-inch display is also
 required. Follow Apple's live specification for the exact accepted sizes and
 orientation; do not infer compatibility from legacy asset folder names.
 
-Forward compatibility: starting in April 2027, an app using the iOS 27.1 SDK
-or later must include iPhone Duo screenshots. Apple's current specification
-lists separate outer- and inner-display dimensions. Capture those from the
-actual supported device or simulator on the exact release candidate; do not
-mock up, stretch or relabel existing phone/tablet images as iPhone Duo captures.
+Forward compatibility: Apple's current screenshot-specifications page says
+that, starting in April 2027, iPhone Duo screenshots are required for apps
+using the iOS 27.1 SDK or later. Apple's October 5, 2026 App Store Connect
+release note states more broadly that any apps or games submitted from April
+2027 need to include iPhone Duo screenshots. These two official Apple pages
+describe different scopes; do not narrow the release gate based on the more
+specific SDK wording alone. Conservatively prepare authentic iPhone Duo assets
+for any April 2027-or-later submission, and confirm the applicable requirement
+in the live App Store Connect upload flow before submission. Apple's current
+specification lists separate outer- and inner-display dimensions. Capture those
+from the actual supported device or simulator on the exact release candidate;
+do not mock up, stretch or relabel existing phone/tablet images as iPhone Duo
+captures.
 
 For every required size, retain the original image, dimensions, capture
 timestamp, device/simulator and OS, candidate commit, version/build, and
