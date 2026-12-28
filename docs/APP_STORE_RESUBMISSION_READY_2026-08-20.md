@@ -82,3 +82,15 @@ Paste/adapt this concise note into App Review Information:
 - Physical-device evidence is attached.
 
 Do not describe RMC Classics as App Store accepted until Apple returns an approval decision. Completing this checklist makes the build **resubmission-ready**, not pre-approved.
+
+
+## December 28, 2026 addendum — Apple age-rating declarations
+
+This file remains a historical remediation checklist, not a live App Store Connect attestation. Before any RMC app-version submission, verify the current App Store Connect age-rating questionnaire against the exact candidate's reviewer-visible behavior:
+
+- **Shared Location:** declare whether the app shares a person's real-world location with another person or group. Do not treat ordinary table/game invitations or generic profile data as location sharing without evidence of actual location-sharing behavior.
+- **Dating and Relationships:** declare whether the app enables dating/relationship connections between real people, or a virtual companion engaging in sexual or romantic content. Do not infer this from ordinary multiplayer or friend features.
+- Apple states these declarations are required with an app update or age-rating questionnaire change, and all apps must complete them by **January 12, 2027**. Apps that include Dating and Relationships receive a minimum 18+ rating.
+- Do not preselect answers from this document. Inspect the actual current app, enabled/paid features and App Store Connect version record, then save only evidence-supported answers in the authenticated provider UI. Record the resulting rating and date in the canonical release receipt.
+
+Official source: https://developer.apple.com/news/?id=yxkh08us
