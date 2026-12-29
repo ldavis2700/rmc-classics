@@ -94,3 +94,11 @@ This file remains a historical remediation checklist, not a live App Store Conne
 - Do not preselect answers from this document. Inspect the actual current app, enabled/paid features and App Store Connect version record, then save only evidence-supported answers in the authenticated provider UI. Record the resulting rating and date in the canonical release receipt.
 
 Official source: https://developer.apple.com/news/?id=yxkh08us
+
+## December 28, 2026 addendum — Apple social-media capability declaration
+
+Apple's July 9, 2026 guidance defines a social-media capability as redistributing, amplifying, or interacting with user-generated content through a social feed or similar discovery method that visibly spreads content to many users. The questionnaire response is required for App Store updates beginning September 2026. See https://developer.apple.com/news/?id=tlur8uvi and Apple's definitions at https://developer.apple.com/help/app-store-connect/reference/app-information/age-ratings-values-and-definitions.
+
+The current source review of `frontend/src/pages/Friends.jsx` shows a private friends-list surface (friend names and game statistics, online status, add/remove, Report/Block, and a link to 1:1 battles); `frontend/src/pages/Battles.jsx` describes invite-based 1:1 play; and `frontend/src/pages/Home.jsx` links to a global game leaderboard. These observations alone do not establish whether the full candidate has a social feed or similar discovery surface that spreads user-generated content. Do not infer a yes/no answer from friend lists, multiplayer, invites, a leaderboard, or safety controls in isolation.
+
+Before answering the social-media question in App Store Connect, inspect every reviewer-visible and enabled candidate route and any remote-configurable feature for user-created posts, comments, reactions, reshares, public profiles, or discovery surfaces; determine whether they redistribute, amplify, or enable interaction with user-generated content visible to many users. Record the inspected build/commit and evidence, then save only the answer supported by the actual candidate behavior. Do not select the under-13-disabled option unless the candidate actually enforces age gating (including Apple's required age-range check) before enabling the social-media capability. No questionnaire response is attested by this source review.
