@@ -1,5 +1,3 @@
-const DEFAULT_FOUNDING_PILOT_URL = "https://rmc-classics-founding-pilot-ashy.vercel.app/";
-
 function validatedHttpsUrl(rawUrl) {
   if (typeof rawUrl !== "string" || /[\u0000-\u001f\u007f\\]/.test(rawUrl)) return null;
   const url = rawUrl.trim();
@@ -14,7 +12,7 @@ function validatedHttpsUrl(rawUrl) {
 }
 
 export const MONETIZATION = {
-  foundingPilotUrl: validatedHttpsUrl(process.env.REACT_APP_FOUNDING_PILOT_URL) || DEFAULT_FOUNDING_PILOT_URL,
+  foundingPilotUrl: validatedHttpsUrl(process.env.REACT_APP_FOUNDING_PILOT_URL),
   sponsorEnabled: process.env.REACT_APP_SPONSOR_ENABLED === "true",
   sponsorName: process.env.REACT_APP_SPONSOR_NAME || "",
   sponsorCopy: process.env.REACT_APP_SPONSOR_COPY || "",
