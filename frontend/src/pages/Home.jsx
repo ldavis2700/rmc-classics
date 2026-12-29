@@ -23,6 +23,9 @@ export default function Home() {
   const [showFoundingMemberOffer, setShowFoundingMemberOffer] = useState(false);
 
   useEffect(() => {
+    // Do not expose or measure an interest offer until its destination is explicitly configured.
+    if (!MONETIZATION.foundingPilotUrl) return;
+
     const cohortKey = "rmc_founding_member_cohort_v1";
     const dismissedKey = "rmc_founding_member_dismissed_v1";
     let cohort = window.localStorage.getItem(cohortKey);
