@@ -29,7 +29,6 @@ jest.mock("framer-motion", () => ({
 
 const originalConfig = { ...MONETIZATION };
 const originalOverride = process.env.REACT_APP_FOUNDING_PILOT_URL;
-const fallback = "https://rmc-classics-founding-pilot-ashy.vercel.app/";
 const cohortKey = "rmc_founding_member_cohort_v1";
 const dismissedKey = "rmc_founding_member_dismissed_v1";
 const preferenceKey = "rmc_ad_preference_v1";
@@ -80,18 +79,12 @@ describe.each([
   ["Home", Home, "founding_member_interest_clicked", { experiment, placement: "home", signed_in: false }],
   ["Support RMC", SupportRMC, "founding_pilot_opened", { placement: "support_rmc" }],
 ])("%s pilot link", (_name, Page, eventName, payload) => {
-  test.each([
-    ["missing", undefined, fallback],
-    ["script", "javascript:alert(1)", fallback],
-    ["credentials", "https://user:secret@example.com/", fallback],
-    ["insecure", "http://example.com/", fallback],
-    ["valid", "  https://EXAMPLE.com/pilot?from=rmc#interest  ", "https://example.com/pilot?from=rmc#interest"],
-  ])("%s override renders safely and records only an explicit click", async (_case, override, expected) => {
-    configureOverride(override);
+  test("valid override renders safely and records only an explicit click", async () => {
+    configureOverride("  https://EXAMPLE.com/pilot?from=rmc#interest  ");
     await render(Page);
     const link = pilotLink();
     expect(link).toBeDefined();
-    expect(link.getAttribute("href")).toBe(expected);
+    expect(link.getAttribute("href")).toBe("https://example.com/pilot?from=rmc#interest");
     expect(link.getAttribute("target")).toBe("_blank");
     expect(link.getAttribute("rel").split(" ").sort()).toEqual(["noopener", "noreferrer"]);
     expect(trackEvent.mock.calls).toEqual(Page === Home ? [
@@ -112,6 +105,21 @@ describe.each([
     expect(openSpy).not.toHaveBeenCalled();
     expect(window.location.href).toBe(initialLocation);
   });
+
+  test.each([
+    ["missing", undefined],
+    ["script", "javascript:alert(1)"],
+    ["credentials", "https://user:secret@example.com/"],
+    ["insecure", "http://example.com/"],
+  ])("%s destination keeps the pilot CTA hidden", async (_case, override) => {
+    configureOverride(override);
+    await render(Page);
+    expect(pilotLink()).toBeUndefined();
+    expect(trackEvent).not.toHaveBeenCalled();
+    expect(openSpy).not.toHaveBeenCalled();
+    expect(localStorage.getItem(cohortKey)).toBe("treatment");
+    expect(localStorage.getItem(dismissedKey)).toBeNull();
+  });;
 });
 
 test.each([
@@ -130,7 +138,7 @@ test.each([
 });
 
 test("Home dismissal survives remount without outbound click", async () => {
-  configureOverride(undefined);
+  configureOverride("https://example.com/pilot");
   await render(Home);
   await click(container.querySelector('[aria-label="Dismiss Founding Member preview"]'));
   expect(pilotLink()).toBeUndefined();
@@ -148,7 +156,7 @@ test("Home dismissal survives remount without outbound click", async () => {
 });
 
 test("Home explicit interest preserves signed-in attribution", async () => {
-  configureOverride(undefined);
+  configureOverride("https://example.com/pilot");
   useAuth.mockReturnValue({ user: { id: "test-user" } });
   await render(Home);
   await click(pilotLink());
