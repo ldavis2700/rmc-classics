@@ -173,7 +173,7 @@ export default function SupportRMC() {
                 <ShoppingBag className="h-3.5 w-3.5" /> Check availability in Profile
               </Link>
             ) : channel.action === "founding_pilot" ? (
-              <a
+              MONETIZATION.foundingPilotUrl ? <a
                 href={MONETIZATION.foundingPilotUrl}
                 target="_blank"
                 rel="noopener noreferrer"
@@ -181,7 +181,7 @@ export default function SupportRMC() {
                 className="mt-4 inline-flex items-center gap-2 text-xs font-black uppercase tracking-widest text-neon-cyan"
               >
                 <ExternalLink className="h-3.5 w-3.5" /> View founding pilot
-              </a>
+              </a> : null
             ) : (
               <a
                 href={interestLink(`RMC CLASSICS: ${channel.name}`, channel.name)}
