@@ -31,7 +31,6 @@ test("normalizes valid HTTPS and preserves non-secret query and fragment", () =>
   assert.equal(getActiveCampaign({ ...sponsor, sponsorCopy: null }).copy, "");
 });
 
-const defaultPilot = "https://rmc-classics-founding-pilot-ashy.vercel.app/";
 let importSequence = 0;
 async function withPilotOverride(value) {
   const original = process.env.REACT_APP_FOUNDING_PILOT_URL;
@@ -46,13 +45,12 @@ async function withPilotOverride(value) {
   }
 }
 for (const value of [undefined, "", " ", "/interest", "//example.com", "http://example.com", "javascript:alert(1)", "data:text/html,test", "mailto:test@example.com", "https://", "https://user:pass@example.com", "https://user@example.com", "https://example.com\\evil", "https://exa\nmple.com", "https://example.com/\tpath", "https://example.com/\u007f", "https://[broken"]) {
-  test("pilot override safely falls back: " + JSON.stringify(value), async () => {
-    assert.equal(await withPilotOverride(value), defaultPilot);
+  test("pilot override stays disabled without a valid explicit destination: " + JSON.stringify(value), async () => {
+    assert.equal(await withPilotOverride(value), null);
   });
 }
 test("pilot accepts and normalizes a valid HTTPS override, retaining path/query/fragment", async () => {
   assert.equal(await withPilotOverride(" HTTPS://PILOT.EXAMPLE/interest?campaign=rmc#join "), "https://pilot.example/interest?campaign=rmc#join");
-  assert.equal(await withPilotOverride(defaultPilot), defaultPilot);
 });
 
 test("advertising preference handles unavailable storage and preserves explicit session choices", () => {
