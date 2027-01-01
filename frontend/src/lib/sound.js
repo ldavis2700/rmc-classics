@@ -23,39 +23,47 @@ function getCtx() {
 }
 
 function beep(freq = 440, duration = 0.12, type = "square", volume = 0.06) {
-  if (!enabled) return;
-  const audio = getCtx();
-  if (!audio) return;
-  const osc = audio.createOscillator();
-  const gain = audio.createGain();
-  osc.type = type;
-  osc.frequency.value = freq;
-  gain.gain.setValueAtTime(volume, audio.currentTime);
-  gain.gain.exponentialRampToValueAtTime(0.0001, audio.currentTime + duration);
-  osc.connect(gain);
-  gain.connect(audio.destination);
-  osc.start();
-  osc.stop(audio.currentTime + duration);
-}
-
-function sequence(notes) {
-  if (!enabled) return;
-  const audio = getCtx();
-  if (!audio) return;
-  let t = audio.currentTime;
-  notes.forEach(({ freq, dur = 0.11, type = "square", vol = 0.06 }) => {
+  try {
+    if (!enabled) return;
+    const audio = getCtx();
+    if (!audio) return;
     const osc = audio.createOscillator();
     const gain = audio.createGain();
     osc.type = type;
     osc.frequency.value = freq;
-    gain.gain.setValueAtTime(vol, t);
-    gain.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    gain.gain.setValueAtTime(volume, audio.currentTime);
+    gain.gain.exponentialRampToValueAtTime(0.0001, audio.currentTime + duration);
     osc.connect(gain);
     gain.connect(audio.destination);
-    osc.start(t);
-    osc.stop(t + dur);
-    t += dur * 0.95;
-  });
+    osc.start();
+    osc.stop(audio.currentTime + duration);
+  } catch {
+    // Optional sound must never interrupt a game action or navigation.
+  }
+}
+
+function sequence(notes) {
+  try {
+    if (!enabled) return;
+    const audio = getCtx();
+    if (!audio) return;
+    let t = audio.currentTime;
+    notes.forEach(({ freq, dur = 0.11, type = "square", vol = 0.06 }) => {
+      const osc = audio.createOscillator();
+      const gain = audio.createGain();
+      osc.type = type;
+      osc.frequency.value = freq;
+      gain.gain.setValueAtTime(vol, t);
+      gain.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+      osc.connect(gain);
+      gain.connect(audio.destination);
+      osc.start(t);
+      osc.stop(t + dur);
+      t += dur * 0.95;
+    });
+  } catch {
+    // Optional sound must never interrupt a game action or navigation.
+  }
 }
 
 export const sfx = {

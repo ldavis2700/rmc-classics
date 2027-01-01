@@ -37,5 +37,8 @@ def test_blocked_accounts_cannot_join_direct_battles():
 
 def test_block_immediately_ends_existing_direct_battle():
     body = functions()["block_user"]
+    assert "await cancel_pair_battle_admissions" in body
+    body = functions()["cancel_pair_battle_admissions"]
     assert "_battle_rooms.items()" in body
     assert "_battle_rooms.pop" in body
+

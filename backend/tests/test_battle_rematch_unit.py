@@ -1,5 +1,6 @@
 """Exercise actual rematch handlers without live players or MongoDB."""
 import ast
+from uuid import UUID
 import asyncio
 from copy import deepcopy
 from datetime import datetime, timezone
@@ -19,7 +20,7 @@ class HTTPError(Exception):
 def load_rematch(rooms, broadcast=None):
     source = Path(__file__).parents[1] / "server.py"
     tree = ast.parse(source.read_text())
-    names = {"rematch_battle", "_public_room", "_empty_board"}
+    names = {"rematch_battle", "_public_room", "_empty_board", "_new_battle_identity"}
     nodes = [n for n in tree.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
              and n.name in names]
     for node in nodes:
@@ -27,7 +28,7 @@ def load_rematch(rooms, broadcast=None):
         if node.name == "rematch_battle":
             node.args.defaults = []
     broadcast = broadcast if broadcast is not None else AsyncMock()
-    new_id = Mock(return_value=SimpleNamespace(hex="def456000000"))
+    new_id = Mock(return_value=UUID("def45600-0000-4000-8000-000000000000"))
     scope = {"_battle_rooms": rooms, "HTTPException": HTTPError,
              "broadcast_battle_state": broadcast, "uuid": SimpleNamespace(uuid4=new_id),
              "datetime": datetime, "timezone": timezone, "BATTLE_COLS": 7, "BATTLE_ROWS": 6}
@@ -92,6 +93,22 @@ def test_simultaneous_player_requests_and_retry_share_one_rematch():
         assert rooms["ABC123"]["rematch_id"] == result["id"]
         broadcast.assert_awaited_once()
         new_id.assert_called_once()
+    asyncio.run(scenario())
+
+
+def test_missing_linked_rematch_is_not_reported_as_the_old_finished_game():
+    async def scenario():
+        old = {**ended_room(), "rematch_id": "DEF456"}
+        rooms = {"ABC123": old}
+        before = deepcopy(rooms)
+        rematch, broadcast, new_id = load_rematch(rooms)
+        for player in ("host", "guest"):
+            with pytest.raises(HTTPError) as error:
+                await rematch("ABC123", {"id": player})
+            assert error.value.status_code == 410
+            assert rooms == before
+        broadcast.assert_not_awaited()
+        new_id.assert_not_called()
     asyncio.run(scenario())
 
 

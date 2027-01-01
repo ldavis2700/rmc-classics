@@ -74,6 +74,12 @@ export default function Login() {
             {busy ? "..." : "▶ Log in"}
           </button>
         </form>
+        <p className="mt-4 text-center text-sm text-[#a3a1c6]">
+          Trouble signing in?{" "}
+          <Link to="/support" data-testid="login-account-help" className="font-semibold text-neon-cyan hover:underline">
+            Get account help
+          </Link>
+        </p>
         <p className="mt-6 text-center text-sm text-[#a3a1c6]">
           New player?{" "}
           <Link to="/register" state={{ from: returnTo }} data-testid="link-register" className="font-semibold text-neon-cyan hover:underline">

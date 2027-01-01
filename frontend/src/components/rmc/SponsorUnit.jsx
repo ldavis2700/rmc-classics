@@ -1,15 +1,11 @@
 import { useEffect } from "react";
 import { Link } from "react-router-dom";
 import { ExternalLink, Handshake } from "lucide-react";
-import { MONETIZATION, getAdPreference } from "@/lib/monetization";
+import { getActiveCampaign, getAdPreference } from "@/lib/monetization";
 import { trackEvent } from "@/lib/analytics";
 
 export default function SponsorUnit({ placement = "home" }) {
-  const campaign = MONETIZATION.sponsorEnabled
-    ? { type: "sponsor", name: MONETIZATION.sponsorName, copy: MONETIZATION.sponsorCopy, url: MONETIZATION.sponsorUrl }
-    : MONETIZATION.affiliateEnabled
-      ? { type: "affiliate", name: MONETIZATION.affiliateName, copy: MONETIZATION.affiliateCopy, url: MONETIZATION.affiliateUrl }
-      : null;
+  const campaign = getActiveCampaign();
 
   useEffect(() => {
     if (!campaign?.name || !campaign?.url) return;
@@ -24,20 +20,20 @@ export default function SponsorUnit({ placement = "home" }) {
     const openInventoryDetails = () => {
       trackEvent("sponsor_inventory_details_opened", {
         placement,
-        inventory_status: "available",
+        inventory_status: "inquiry_only",
       });
     };
 
     return (
       <aside className="mt-8 rounded-2xl border border-neon-pink/30 bg-white/5 p-5" data-testid="sponsor-inventory-available">
         <p className="text-[10px] font-bold uppercase tracking-[0.24em] text-[#7a789e]">
-          Sponsor inventory available
+          Explore sponsorship
         </p>
         <div className="mt-2 flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
           <div>
-            <h3 className="font-display text-lg font-black uppercase text-white">Reach RMC CLASSICS players</h3>
+            <h3 className="font-display text-lg font-black uppercase text-white">Plan a potential RMC CLASSICS partnership</h3>
             <p className="mt-1 text-sm text-[#a3a1c6]">
-              Direct-sold sponsor and affiliate placements are available. No sponsor is shown until a real partner campaign is configured.
+              Request details about a potential sponsor or affiliate placement. Availability and scope require confirmation; this inquiry does not activate a campaign.
             </p>
           </div>
           <Link
