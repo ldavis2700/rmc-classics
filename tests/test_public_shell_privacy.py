@@ -207,3 +207,25 @@ assert.equal(calls[0][2].page_location,'https://rmcclassics.com/battle');
 assert.ok(!JSON.stringify(calls).includes('SECRET'));assert.ok(!JSON.stringify(calls).includes('PRIVATE'));
 assert.equal(product.page_location,'SECRET');assert.equal(posthogPayload,product);
 """, str(source)], check=True, capture_output=True, text=True)
+
+
+def test_static_privacy_policy_matches_current_in_app_disclosures():
+    # The public .html URL may be used directly by reviewers and customers.
+    # Keep its substantive disclosures aligned with the canonical React route.
+    policy = (PUBLIC_INDEX.parent / "privacy.html").read_text(encoding="utf-8")
+    for required in (
+        "Last updated:</strong> December 2, 2026",
+        "bcrypt-hashed password",
+        "Online tables:",
+        "24 hours after creation or the latest move",
+        "PostHog automatic interaction capture, automatic page views, and session recording are disabled",
+        "Google Analytics may record page views when enabled",
+        "stable RMC account ID with RevenueCat",
+        "Restore Purchases",
+        "Profile → Account Settings → Delete Account",
+        "Limited transaction and safety evidence may be retained",
+        "personalized advertising is off by default",
+        "hello@rmcclassics.com",
+    ):
+        assert required in policy, required
+    assert "Effective Date:</strong> August 1, 2026" not in policy
