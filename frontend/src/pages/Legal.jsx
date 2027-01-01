@@ -29,7 +29,7 @@ function Shell({ eyebrow, title, children, lastUpdated = LAST_UPDATED }) {
 
 export function Privacy() {
   return (
-    <Shell eyebrow="PRIVACY POLICY" title="Your data, in plain English" lastUpdated="December 2, 2026">
+    <Shell eyebrow="PRIVACY POLICY" title="Your data, in plain English" lastUpdated="January 1, 2027">
       <p>
         RMC CLASSICS ("we", "us") builds a nostalgic collection of classic games at{" "}
         <a href="https://rmcclassics.com">rmcclassics.com</a>. This policy explains what we collect,
@@ -54,7 +54,7 @@ export function Privacy() {
           after creation or the latest move. Account deletion removes associated table records.
         </li>
         <li>
-          <b>Device data:</b> anonymous device type and screen size for responsive rendering.
+          <b>Device data:</b> basic device type and screen size for responsive rendering, plus crash and diagnostic information where enabled.
         </li>
         <li>
           <b>Analytics:</b> We use PostHog for usage events and Google Analytics when configured. Events help us understand feature use, purchase flows, and app reliability. Analytics providers may receive browser, device, and network metadata and use browser identifiers; these events are not necessarily anonymous. PostHog automatic interaction capture, automatic page views, and session recording are disabled. Google Analytics may record page views when enabled. Events include voluntary share completions
@@ -74,7 +74,7 @@ export function Privacy() {
       <h2>What we do NOT collect</h2>
       <ul>
         <li>We do not collect location, contacts, camera, microphone, or health data.</li>
-        <li>We do not sell personal information to third parties.</li>
+        <li>We do not sell personal information.</li>
         <li>We do not track you across other apps or websites.</li>
         <li>We do not use sensitive traits, precise location, contacts, health data, or children's data for advertising.</li>
       </ul>
@@ -90,20 +90,22 @@ export function Privacy() {
 
       <h2>Data storage & security</h2>
       <p>
-        The app uses MongoDB to store account and gameplay data.
-        Passwords are hashed with bcrypt. We use industry-standard JWT for session tokens.
+        RMC CLASSICS uses MongoDB to store account and gameplay data. Passwords are hashed with bcrypt and session tokens use JWT. We use safeguards intended to protect information, but no internet transmission or electronic storage system can be guaranteed completely secure.
       </p>
 
       <h2>Your rights</h2>
       <ul>
         <li>
-          <b>Access:</b> View your data on the Profile screen at any time.
+          <b>Access:</b> View available account and gameplay information on the Profile screen.
         </li>
         <li>
           <b>Delete:</b> Permanently delete your account and associated personal account data from inside the app at Profile → Account Settings → Delete Account. Limited transaction and safety evidence may be retained under a non-identifying reference when necessary for purchase integrity, disputes, fraud prevention, accounting, or moderation. It is no longer linked to an active profile or email. If you cannot access your account, contact support for assistance.
         </li>
         <li>
           <b>Export:</b> Request a copy of your data by email.
+        </li>
+        <li>
+          <b>Advertising:</b> Contextual advertising is the default; you can change your personalization preference on the Support RMC page.
         </li>
       </ul>
 
